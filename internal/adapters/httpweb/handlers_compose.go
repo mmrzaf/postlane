@@ -1,0 +1,404 @@
+package httpweb
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/mail"
+	"strings"
+
+	"postlane/internal/application/mailbox"
+	"postlane/internal/application/submission"
+	"postlane/internal/domain/addressing"
+)
+
+type composePageData struct {
+	Title              string
+	Domain             string
+	Username           string
+	DisplayName        string
+	IsAdmin            bool
+	CSRF               string
+	Folder             mailbox.Folder
+	Counts             mailbox.FolderCounts
+	Senders            []submission.SenderIdentity
+	From               string
+	To                 string
+	CC                 string
+	BCC                string
+	Subject            string
+	Body               string
+	InReplyTo          string
+	References         string
+	ForwardMessageID   string
+	ForwardAttachments []mailbox.AttachmentMeta
+	Error              string
+}
+
+func (s *Server) handleComposePage(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	data, err := s.newComposePageData(r, session.Account.ID, session.Account.Username, session.Account.DisplayName)
+	if err != nil {
+		s.logger.Error("prepare compose page", "error", err, "account_id", session.Account.ID)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	data.IsAdmin = session.Account.Role == "admin"
+	data.CSRF = s.ensureCSRFCookie(w, r)
+
+	if replyAllID := strings.TrimSpace(r.URL.Query().Get("reply_all")); replyAllID != "" {
+		message, err := s.mailbox.Open(r.Context(), session.Account.ID, replyAllID)
+		if err != nil {
+			s.handleMailboxError(w, r, err)
+			return
+		}
+		populateReplyAll(&data, message)
+	} else if replyID := strings.TrimSpace(r.URL.Query().Get("reply")); replyID != "" {
+		message, err := s.mailbox.Open(r.Context(), session.Account.ID, replyID)
+		if err != nil {
+			s.handleMailboxError(w, r, err)
+			return
+		}
+		populateReply(&data, message)
+	}
+	if forwardID := strings.TrimSpace(r.URL.Query().Get("forward")); forwardID != "" {
+		message, err := s.mailbox.Open(r.Context(), session.Account.ID, forwardID)
+		if err != nil {
+			s.handleMailboxError(w, r, err)
+			return
+		}
+		populateForward(&data, message)
+	}
+	s.render(w, http.StatusOK, "compose", data)
+}
+
+func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	data, err := s.newComposePageData(r, session.Account.ID, session.Account.Username, session.Account.DisplayName)
+	if err != nil {
+		s.logger.Error("prepare compose submission", "error", err, "account_id", session.Account.ID)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	data.IsAdmin = session.Account.Role == "admin"
+	data.CSRF = s.ensureCSRFCookie(w, r)
+	data.From = strings.TrimSpace(r.Form.Get("from"))
+	data.To = strings.TrimSpace(r.Form.Get("to"))
+	data.CC = strings.TrimSpace(r.Form.Get("cc"))
+	data.BCC = strings.TrimSpace(r.Form.Get("bcc"))
+	data.Subject = r.Form.Get("subject")
+	data.Body = r.Form.Get("body")
+	data.InReplyTo = strings.TrimSpace(r.Form.Get("in_reply_to"))
+	data.References = strings.TrimSpace(r.Form.Get("references"))
+	data.ForwardMessageID = strings.TrimSpace(r.Form.Get("forward_message_id"))
+
+	attachments, err := readComposeAttachments(r, s.cfg.MaxMessageBytes)
+	if err != nil {
+		data.Error = err.Error()
+		s.render(w, http.StatusBadRequest, "compose", data)
+		return
+	}
+	if data.ForwardMessageID != "" {
+		forwarded, metas, err := s.forwardedAttachments(r, session.Account.ID, data.ForwardMessageID, s.cfg.MaxMessageBytes)
+		if err != nil {
+			if errors.Is(err, submission.ErrMessageTooLarge) {
+				data.Error = "Forwarded attachments exceed the message size limit."
+				s.render(w, http.StatusBadRequest, "compose", data)
+				return
+			}
+			s.handleMailboxError(w, r, err)
+			return
+		}
+		data.ForwardAttachments = metas
+		attachments = append(forwarded, attachments...)
+	}
+
+	_, err = s.submission.SubmitCompose(r.Context(), submission.ComposeInput{
+		AccountID:   session.Account.ID,
+		From:        data.From,
+		To:          []string{data.To},
+		CC:          []string{data.CC},
+		BCC:         []string{data.BCC},
+		Subject:     data.Subject,
+		TextBody:    data.Body,
+		Attachments: attachments,
+		InReplyTo:   data.InReplyTo,
+		References:  data.References,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, submission.ErrUnauthorizedSender):
+			data.Error = "That From address is not authorized for your account."
+		case errors.Is(err, submission.ErrNoRecipients), errors.Is(err, submission.ErrInvalidRecipient), errors.Is(err, submission.ErrRecipientRejected):
+			data.Error = "Enter at least one valid recipient address."
+		case errors.Is(err, submission.ErrTooManyRecipients):
+			data.Error = "This message has too many recipients."
+		case errors.Is(err, submission.ErrMessageTooLarge):
+			data.Error = "The encoded message is larger than the server limit."
+		case errors.Is(err, submission.ErrInvalidMessage):
+			data.Error = "The message contains invalid header data."
+		default:
+			s.logger.Error("queue composed message", "error", err, "account_id", session.Account.ID)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		s.render(w, http.StatusBadRequest, "compose", data)
+		return
+	}
+	s.metric("webmail_messages_submitted_total")
+	http.Redirect(w, r, "/mail/sent", http.StatusSeeOther)
+}
+
+func (s *Server) newComposePageData(r *http.Request, accountID, username, displayName string) (composePageData, error) {
+	senders, err := s.submission.ListSenders(r.Context(), accountID)
+	if err != nil {
+		return composePageData{}, err
+	}
+	counts, err := s.mailbox.Counts(r.Context(), accountID)
+	if err != nil {
+		return composePageData{}, err
+	}
+	data := composePageData{
+		Title: "Compose", Domain: s.cfg.Domain, Username: username, DisplayName: displayName,
+		Counts: counts, Senders: senders,
+	}
+	for _, sender := range senders {
+		if data.From == "" || sender.Default {
+			data.From = sender.Address
+		}
+		if sender.Default {
+			break
+		}
+	}
+	return data, nil
+}
+
+func populateReply(data *composePageData, message mailbox.MessageDetail) {
+	data.Title = "Reply"
+	data.From = preferredReplySender(data.Senders, message.EnvelopeRecipient, data.From)
+	data.To = replyAddress(message)
+	data.Subject = prefixedSubject(message.Subject, "Re:")
+	data.InReplyTo = strings.TrimSpace(message.InternetMessageID)
+	data.References = strings.TrimSpace(message.InternetMessageID)
+	data.Body = "\n\n" + quoteMessage(message)
+}
+
+func populateReplyAll(data *composePageData, message mailbox.MessageDetail) {
+	populateReply(data, message)
+	data.Title = "Reply all"
+	seen := map[string]struct{}{}
+	for _, primary := range mailboxAddresses(data.To) {
+		seen[strings.ToLower(primary)] = struct{}{}
+	}
+	var cc []string
+	for _, recipient := range message.Recipients {
+		if recipient.Type != "to" && recipient.Type != "cc" {
+			continue
+		}
+		address := mailboxAddress(recipient.Address)
+		if address == "" || isOwnReplyAddress(address, data.Senders, message.EnvelopeRecipient) {
+			continue
+		}
+		key := strings.ToLower(address)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		cc = append(cc, address)
+	}
+	data.CC = strings.Join(cc, ", ")
+}
+
+func populateForward(data *composePageData, message mailbox.MessageDetail) {
+	data.Title = "Forward"
+	data.Subject = prefixedSubject(message.Subject, "Fwd:")
+	data.ForwardMessageID = message.MailboxID
+	data.ForwardAttachments = append([]mailbox.AttachmentMeta(nil), message.Attachments...)
+	data.Body = "\n\n---------- Forwarded message ----------\n" +
+		"From: " + nonemptyString(message.From, message.EnvelopeSender) + "\n" +
+		"Subject: " + nonemptyString(message.Subject, "(no subject)") + "\n\n" + message.TextBody
+}
+
+func preferredReplySender(senders []submission.SenderIdentity, envelopeRecipient, fallback string) string {
+	candidate := strings.TrimSpace(envelopeRecipient)
+	for _, sender := range senders {
+		if strings.EqualFold(sender.Address, candidate) {
+			return sender.Address
+		}
+	}
+	local, domain, _, err := addressing.ParseAddress(candidate)
+	if err == nil {
+		if base, _, ok := addressing.SplitPlusAddress(local); ok {
+			baseAddress := base + "@" + domain
+			for _, sender := range senders {
+				if strings.EqualFold(sender.Address, baseAddress) {
+					return sender.Address
+				}
+			}
+		}
+	}
+	return fallback
+}
+
+func replyAddress(message mailbox.MessageDetail) string {
+	for _, value := range []string{message.ReplyTo, message.From} {
+		if parsed, err := mail.ParseAddressList(value); err == nil && len(parsed) > 0 {
+			values := make([]string, 0, len(parsed))
+			for _, address := range parsed {
+				values = append(values, address.String())
+			}
+			return strings.Join(values, ", ")
+		}
+	}
+	return strings.TrimSpace(message.EnvelopeSender)
+}
+
+func mailboxAddresses(value string) []string {
+	parsed, err := mail.ParseAddressList(value)
+	if err != nil {
+		if single := mailboxAddress(value); single != "" {
+			return []string{single}
+		}
+		return nil
+	}
+	out := make([]string, 0, len(parsed))
+	for _, address := range parsed {
+		if normalized, err := addressing.NormalizeMailbox(address.Address); err == nil {
+			out = append(out, normalized)
+		}
+	}
+	return out
+}
+
+func mailboxAddress(value string) string {
+	if parsed, err := mail.ParseAddress(value); err == nil {
+		if normalized, err := addressing.NormalizeMailbox(parsed.Address); err == nil {
+			return normalized
+		}
+	}
+	if normalized, err := addressing.NormalizeMailbox(strings.TrimSpace(value)); err == nil {
+		return normalized
+	}
+	return ""
+}
+
+func isOwnReplyAddress(value string, senders []submission.SenderIdentity, envelopeRecipient string) bool {
+	candidate := mailboxAddress(value)
+	if candidate == "" {
+		return false
+	}
+	for _, sender := range senders {
+		if strings.EqualFold(candidate, sender.Address) {
+			return true
+		}
+	}
+	envelope := mailboxAddress(envelopeRecipient)
+	if envelope != "" && strings.EqualFold(candidate, envelope) {
+		return true
+	}
+	local, domain, _, err := addressing.ParseAddress(candidate)
+	if err == nil {
+		if base, _, ok := addressing.SplitPlusAddress(local); ok {
+			baseAddress := base + "@" + domain
+			for _, sender := range senders {
+				if strings.EqualFold(baseAddress, sender.Address) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func prefixedSubject(subject, prefix string) string {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return prefix
+	}
+	if strings.HasPrefix(strings.ToLower(subject), strings.ToLower(prefix)) {
+		return subject
+	}
+	return prefix + " " + subject
+}
+
+func quoteMessage(message mailbox.MessageDetail) string {
+	body := message.TextBody
+	if strings.TrimSpace(body) == "" {
+		body = "(message has no plain-text body)"
+	}
+	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
+	for i := range lines {
+		lines[i] = "> " + lines[i]
+	}
+	return fmt.Sprintf("On %s, %s wrote:\n%s", message.ReceivedAt.Local().Format("02 Jan 2006 15:04"), nonemptyString(message.From, message.EnvelopeSender), strings.Join(lines, "\n"))
+}
+
+func (s *Server) forwardedAttachments(r *http.Request, accountID, mailboxID string, maxBytes int64) ([]submission.AttachmentInput, []mailbox.AttachmentMeta, error) {
+	message, err := s.mailbox.Open(r.Context(), accountID, mailboxID)
+	if err != nil {
+		return nil, nil, err
+	}
+	attachments := make([]submission.AttachmentInput, 0, len(message.Attachments))
+	var total int64
+	for _, meta := range message.Attachments {
+		if meta.SizeBytes < 0 || total+meta.SizeBytes > maxBytes {
+			return nil, nil, submission.ErrMessageTooLarge
+		}
+		attachment, err := s.mailbox.Attachment(r.Context(), accountID, meta.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		total += int64(len(attachment.Content))
+		if total > maxBytes {
+			return nil, nil, submission.ErrMessageTooLarge
+		}
+		attachments = append(attachments, submission.AttachmentInput{Filename: attachment.Filename, ContentType: attachment.ContentType, Content: attachment.Content})
+	}
+	return attachments, append([]mailbox.AttachmentMeta(nil), message.Attachments...), nil
+}
+
+func readComposeAttachments(r *http.Request, maxBytes int64) ([]submission.AttachmentInput, error) {
+	if r.MultipartForm == nil {
+		return nil, nil
+	}
+	files := r.MultipartForm.File["attachments"]
+	attachments := make([]submission.AttachmentInput, 0, len(files))
+	var total int64
+	for _, header := range files {
+		file, err := header.Open()
+		if err != nil {
+			return nil, errors.New("Could not read an attachment.")
+		}
+		remaining := maxBytes - total
+		if remaining <= 0 {
+			file.Close()
+			return nil, errors.New("Attachments exceed the message size limit.")
+		}
+		content, readErr := io.ReadAll(io.LimitReader(file, remaining+1))
+		closeErr := file.Close()
+		if readErr != nil || closeErr != nil {
+			return nil, errors.New("Could not read an attachment.")
+		}
+		if int64(len(content)) > remaining {
+			return nil, errors.New("Attachments exceed the message size limit.")
+		}
+		total += int64(len(content))
+		contentType := strings.TrimSpace(header.Header.Get("Content-Type"))
+		if contentType == "" {
+			contentType = "application/octet-stream"
+		}
+		attachments = append(attachments, submission.AttachmentInput{Filename: header.Filename, ContentType: contentType, Content: content})
+	}
+	return attachments, nil
+}
+
+func nonemptyString(value, fallback string) string {
+	if strings.TrimSpace(value) != "" {
+		return value
+	}
+	return fallback
+}
