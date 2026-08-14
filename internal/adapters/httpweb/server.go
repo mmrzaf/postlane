@@ -1,0 +1,265 @@
+package httpweb
+
+import (
+	"context"
+	"embed"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+
+	"postlane/internal/application/abuse"
+	appauth "postlane/internal/application/auth"
+	appdiagnostics "postlane/internal/application/diagnostics"
+	appidentity "postlane/internal/application/identity"
+	"postlane/internal/application/mailbox"
+	"postlane/internal/application/operations"
+	"postlane/internal/application/submission"
+)
+
+//go:embed web/templates/*.html web/static/*
+var webFiles embed.FS
+
+type Config struct {
+	ListenAddress     string
+	PublicOrigin      string
+	Domain            string
+	SecureCookies     bool
+	TrustedProxyCIDRs []netip.Prefix
+	ReadHeaderTimeout time.Duration
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	IdleTimeout       time.Duration
+	MaxMessageBytes   int64
+	MaxHeaderBytes    int
+	MetricsToken      string
+	Hostname          string
+	OutboundMode      string
+	DKIMEnabled       bool
+	DKIMSelector      string
+	CatchAllEnabled   bool
+	CatchAllAccount   string
+}
+
+type Counter interface{ Inc(string) }
+
+type Dependencies struct {
+	Auth        *appauth.Service
+	Mailbox     *mailbox.Service
+	Submission  *submission.Service
+	Identity    *appidentity.Service
+	Operations  *operations.Service
+	Diagnostics *appdiagnostics.Service
+	Credentials *abuse.CredentialGate
+	Metrics     Counter
+	Logger      *slog.Logger
+}
+
+type Server struct {
+	cfg         Config
+	auth        *appauth.Service
+	mailbox     *mailbox.Service
+	submission  *submission.Service
+	identity    *appidentity.Service
+	operations  *operations.Service
+	diagnostics *appdiagnostics.Service
+	credentials *abuse.CredentialGate
+	metrics     Counter
+	logger      *slog.Logger
+	templates   *template.Template
+	static      http.Handler
+}
+
+func NewServer(cfg Config, deps Dependencies) (*Server, error) {
+	if strings.TrimSpace(cfg.ListenAddress) == "" {
+		return nil, errors.New("http listen address is required")
+	}
+	if strings.TrimSpace(cfg.PublicOrigin) == "" {
+		return nil, errors.New("http public origin is required")
+	}
+	origin, err := url.Parse(cfg.PublicOrigin)
+	if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || origin.Host == "" || (origin.Path != "" && origin.Path != "/") || origin.RawQuery != "" || origin.Fragment != "" {
+		return nil, errors.New("http public origin must be an http(s) origin without path, query, or fragment")
+	}
+	cfg.PublicOrigin = strings.TrimRight(origin.String(), "/")
+	if strings.TrimSpace(cfg.Domain) == "" {
+		return nil, errors.New("mail domain is required")
+	}
+	if deps.Auth == nil || deps.Mailbox == nil || deps.Submission == nil || deps.Identity == nil || deps.Operations == nil || deps.Diagnostics == nil || deps.Credentials == nil || deps.Metrics == nil || deps.Logger == nil {
+		return nil, errors.New("http dependencies are required")
+	}
+	if cfg.MaxMessageBytes < 1024 {
+		return nil, errors.New("http max message bytes must be at least 1024")
+	}
+	if cfg.MaxHeaderBytes == 0 {
+		cfg.MaxHeaderBytes = 64 * 1024
+	}
+	if cfg.MaxHeaderBytes < 8*1024 || cfg.MaxHeaderBytes > 1024*1024 {
+		return nil, errors.New("http max header bytes must be between 8 KiB and 1 MiB")
+	}
+
+	templates, err := template.New("webmail").Funcs(template.FuncMap{
+		"formatTime":  func(v time.Time) string { return v.Local().Format("02 Jan 2006 15:04") },
+		"formatBytes": formatBytes,
+		"initial": func(value string) string {
+			value = strings.TrimSpace(value)
+			if value == "" {
+				return "U"
+			}
+			for _, r := range value {
+				return strings.ToUpper(string(r))
+			}
+			return "U"
+		},
+		"count": func(v mailbox.FolderCounts, folder string) int { return v[mailbox.Folder(folder)] },
+		"slice": func(values ...string) []string { return values },
+		"formatDuration": func(v time.Duration) string {
+			if v < time.Minute {
+				return v.Round(time.Second).String()
+			}
+			if v < 24*time.Hour {
+				return v.Round(time.Minute).String()
+			}
+			return fmt.Sprintf("%.1f days", v.Hours()/24)
+		},
+		"statusClass": func(v any) string {
+			value := strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
+			switch value {
+			case "pass", "active", "enabled", "delivered", "info":
+				return "good"
+			case "warn", "deferred", "processing", "pending":
+				return "warn"
+			case "fail", "failed", "disabled", "spam", "error":
+				return "bad"
+			default:
+				return "neutral"
+			}
+		},
+		"folderTitle": func(v mailbox.Folder) string {
+			if v == "" {
+				return "Inbox"
+			}
+			value := string(v)
+			if value == "" {
+				return "Inbox"
+			}
+			return strings.ToUpper(value[:1]) + value[1:]
+		},
+	}).ParseFS(webFiles, "web/templates/*.html")
+	if err != nil {
+		return nil, fmt.Errorf("parse web templates: %w", err)
+	}
+	staticFS, err := fs.Sub(webFiles, "web/static")
+	if err != nil {
+		return nil, fmt.Errorf("open static assets: %w", err)
+	}
+
+	return &Server{
+		cfg: cfg, auth: deps.Auth, mailbox: deps.Mailbox, submission: deps.Submission,
+		identity: deps.Identity, operations: deps.Operations, diagnostics: deps.Diagnostics,
+		credentials: deps.Credentials, metrics: deps.Metrics, logger: deps.Logger,
+		templates: templates, static: http.FileServer(http.FS(staticFS)),
+	}, nil
+}
+
+func (s *Server) Run(ctx context.Context) error {
+	listener, err := net.Listen("tcp", s.cfg.ListenAddress)
+	if err != nil {
+		return fmt.Errorf("listen http %s: %w", s.cfg.ListenAddress, err)
+	}
+
+	server := &http.Server{
+		Handler:           s.routes(),
+		ReadHeaderTimeout: s.cfg.ReadHeaderTimeout,
+		ReadTimeout:       s.cfg.ReadTimeout,
+		WriteTimeout:      s.cfg.WriteTimeout,
+		IdleTimeout:       s.cfg.IdleTimeout,
+		MaxHeaderBytes:    s.cfg.MaxHeaderBytes,
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+	}()
+
+	s.logger.Info("webmail listening", "address", listener.Addr().String())
+	err = server.Serve(listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		err = nil
+	}
+	if ctx.Err() != nil {
+		<-shutdownDone
+	}
+	if err != nil {
+		return fmt.Errorf("serve webmail: %w", err)
+	}
+	return nil
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("GET /assets/app.css", http.StripPrefix("/assets/", s.static))
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /readyz", s.handleReady)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.Handle("POST /login", s.csrf(http.HandlerFunc(s.handleLogin)))
+
+	mux.Handle("GET /", s.requireSession(http.HandlerFunc(s.handleRoot)))
+	mux.Handle("POST /logout", s.requireSession(s.csrf(http.HandlerFunc(s.handleLogout))))
+	mux.Handle("GET /compose", s.requireSession(http.HandlerFunc(s.handleComposePage)))
+	mux.Handle("POST /compose", s.requireSession(s.csrf(http.HandlerFunc(s.handleComposeSubmit))))
+	mux.Handle("GET /mail/{folder}", s.requireSession(http.HandlerFunc(s.handleMailbox)))
+	mux.Handle("GET /messages/{id}", s.requireSession(http.HandlerFunc(s.handleMessage)))
+	mux.Handle("GET /messages/{id}/html", s.requireSession(http.HandlerFunc(s.handleMessageHTML)))
+	mux.Handle("GET /attachments/{id}", s.requireSession(http.HandlerFunc(s.handleAttachment)))
+	mux.Handle("POST /messages/{id}/read", s.requireSession(s.csrf(http.HandlerFunc(s.handleSetRead))))
+	mux.Handle("POST /messages/{id}/star", s.requireSession(s.csrf(http.HandlerFunc(s.handleSetStar))))
+	mux.Handle("POST /messages/{id}/move", s.requireSession(s.csrf(http.HandlerFunc(s.handleMove))))
+	mux.Handle("POST /messages/{id}/delete", s.requireSession(s.csrf(http.HandlerFunc(s.handleDelete))))
+
+	adminGET := func(handler http.HandlerFunc) http.Handler { return s.requireSession(s.requireAdmin(handler)) }
+	adminPOST := func(handler http.HandlerFunc) http.Handler { return s.requireSession(s.requireAdmin(s.csrf(handler))) }
+	mux.Handle("GET /admin", adminGET(s.handleAdminDashboard))
+	mux.Handle("GET /admin/accounts", adminGET(s.handleAdminAccounts))
+	mux.Handle("POST /admin/accounts", adminPOST(s.handleAdminAccountCreate))
+	mux.Handle("POST /admin/accounts/{username}/status", adminPOST(s.handleAdminAccountStatus))
+	mux.Handle("POST /admin/accounts/{username}/password", adminPOST(s.handleAdminAccountPassword))
+	mux.Handle("GET /admin/addresses", adminGET(s.handleAdminAddresses))
+	mux.Handle("POST /admin/addresses", adminPOST(s.handleAdminAddressCreate))
+	mux.Handle("POST /admin/addresses/{address}/status", adminPOST(s.handleAdminAddressStatus))
+	mux.Handle("POST /admin/address-assign", adminPOST(s.handleAdminAddressAssign))
+	mux.Handle("POST /admin/addresses/{address}/unassign", adminPOST(s.handleAdminAddressUnassign))
+	mux.Handle("POST /admin/addresses/{address}/delete", adminPOST(s.handleAdminAddressDelete))
+	mux.Handle("GET /admin/queue", adminGET(s.handleAdminQueue))
+	mux.Handle("GET /admin/queue/{id}", adminGET(s.handleAdminQueueDetail))
+	mux.Handle("POST /admin/queue/{id}/retry", adminPOST(s.handleAdminQueueRetry))
+	mux.Handle("GET /admin/diagnostics", adminGET(s.handleAdminDiagnostics))
+	mux.Handle("GET /admin/logs", adminGET(s.handleAdminLogs))
+
+	return s.instrument(s.recoverer(s.securityHeaders(mux)))
+}
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for value := n / unit; value >= unit && exp < 3; value /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %cB", float64(n)/float64(div), "KMGT"[exp])
+}
