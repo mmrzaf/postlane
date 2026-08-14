@@ -1,0 +1,95 @@
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17.10-alpine3.24}
+    environment:
+      POSTGRES_DB: postlane
+      POSTGRES_USER: postlane
+      POSTGRES_PASSWORD: ${POSTLANE_POSTGRES_PASSWORD:?set POSTLANE_POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postlane -d postlane"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  postlane:
+    image: ${POSTLANE_IMAGE:?set POSTLANE_IMAGE to a tagged Postlane image}
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://postlane:${POSTLANE_POSTGRES_PASSWORD}@postgres:5432/postlane?sslmode=disable
+      POSTLANE_SMTP_LISTEN: :2525
+      POSTLANE_SUBMISSION_LISTEN: :2587
+      POSTLANE_HTTP_LISTEN: :8080
+      POSTLANE_SMTP_TLS_CERT: /run/tls/fullchain.pem
+      POSTLANE_SMTP_TLS_KEY: /run/tls/privkey.pem
+      POSTLANE_SUBMISSION_TLS_CERT: /run/tls/fullchain.pem
+      POSTLANE_SUBMISSION_TLS_KEY: /run/tls/privkey.pem
+      POSTLANE_DKIM_PRIVATE_KEY: /run/secrets/dkim.pem
+    ports:
+      - "${POSTLANE_SMTP_PUBLISH:-25}:2525"
+      - "${POSTLANE_SUBMISSION_PUBLISH:-587}:2587"
+    volumes:
+      - ${POSTLANE_TLS_DIR:?set POSTLANE_TLS_DIR}:/run/tls:ro
+      - ${POSTLANE_SECRETS_DIR:?set POSTLANE_SECRETS_DIR}:/run/secrets:ro
+      - ${POSTLANE_BACKUP_DIR:-./backups}:/var/lib/postlane/backups
+    group_add:
+      - "${POSTLANE_SECRETS_GID:?set POSTLANE_SECRETS_GID}"
+    networks:
+      - frontend
+      - database
+    depends_on:
+      postgres:
+        condition: service_healthy
+    init: true
+    stop_grace_period: 30s
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/readyz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginx:stable-alpine}
+    environment:
+      POSTLANE_HOSTNAME: ${POSTLANE_HOSTNAME:?set POSTLANE_HOSTNAME}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${POSTLANE_TLS_DIR:?set POSTLANE_TLS_DIR}:/run/tls:ro
+    networks:
+      - frontend
+    depends_on:
+      postlane:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+networks:
+  frontend:
+    ipam:
+      config:
+        - subnet: ${POSTLANE_FRONTEND_SUBNET:-172.30.50.0/24}
+  database:
+    internal: true
+
+volumes:
+  postgres-data:
