@@ -1,0 +1,86 @@
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17.10-alpine3.24}
+    environment:
+      POSTGRES_DB: postlane
+      POSTGRES_USER: postlane
+      POSTGRES_PASSWORD: postlane
+    ports:
+      - "127.0.0.1:${POSTLANE_POSTGRES_HOST_PORT:-5432}:5432"
+    volumes:
+      - postlane-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postlane -d postlane"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  mailpit:
+    profiles: ["server"]
+    image: ${MAILPIT_IMAGE:-axllent/mailpit:latest}
+    ports:
+      - "127.0.0.1:${MAILPIT_HTTP_HOST_PORT:-8025}:8025"
+      - "127.0.0.1:${MAILPIT_SMTP_HOST_PORT:-1025}:1025"
+    restart: unless-stopped
+
+  postlane:
+    profiles: ["server"]
+    build:
+      context: .
+      args:
+        GO_IMAGE: ${GO_IMAGE:-golang:1.26-bookworm}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-alpine:3.24}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+        ALPINE_MIRROR: ${ALPINE_MIRROR:-}
+        VERSION: ${POSTLANE_VERSION:-dev}
+        COMMIT: ${POSTLANE_COMMIT:-unknown}
+        BUILD_DATE: ${POSTLANE_BUILD_DATE:-unknown}
+    image: postlane:${POSTLANE_VERSION:-dev}
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgres://postlane:postlane@postgres:5432/postlane?sslmode=disable
+      POSTLANE_SMTP_LISTEN: :2525
+      POSTLANE_SUBMISSION_LISTEN: :2587
+      POSTLANE_HTTP_LISTEN: :8080
+      POSTLANE_PUBLIC_ORIGIN: http://127.0.0.1:${POSTLANE_HTTP_HOST_PORT:-8080}
+      POSTLANE_HTTP_SECURE_COOKIES: "false"
+
+      # Safe development default: external recipients are captured by Mailpit.
+      POSTLANE_OUTBOUND_MODE: ${POSTLANE_OUTBOUND_MODE:-relay}
+      POSTLANE_RELAY_HOST: ${POSTLANE_RELAY_HOST:-mailpit}
+      POSTLANE_RELAY_PORT: ${POSTLANE_RELAY_PORT:-1025}
+      POSTLANE_RELAY_REQUIRE_TLS: ${POSTLANE_RELAY_REQUIRE_TLS:-false}
+      POSTLANE_DKIM_ENABLED: ${POSTLANE_DKIM_ENABLED:-false}
+      POSTLANE_AUTH_DEFER_TEMPERROR: ${POSTLANE_AUTH_DEFER_TEMPERROR:-false}
+      POSTLANE_DMARC_ENFORCE: ${POSTLANE_DMARC_ENFORCE:-false}
+      POSTLANE_DNSBL_ZONES: ${POSTLANE_DNSBL_ZONES:-}
+    command: ["serve"]
+    ports:
+      - "127.0.0.1:${POSTLANE_SMTP_HOST_PORT:-2525}:2525"
+      - "127.0.0.1:${POSTLANE_SUBMISSION_HOST_PORT:-2587}:2587"
+      - "127.0.0.1:${POSTLANE_HTTP_HOST_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    init: true
+    stop_grace_period: 30s
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    volumes:
+      - postlane-backups:/var/lib/postlane/backups
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    restart: unless-stopped
+
+volumes:
+  postlane-postgres:
+  postlane-backups:
