@@ -1,0 +1,89 @@
+{{define "admin-nav"}}
+<aside class="admin-sidebar">
+  <a class="brand-lockup sidebar-brand" href="/admin">
+    <div class="brand-mark">M</div>
+    <div><strong>{{.Domain}}</strong><span>Administration</span></div>
+  </a>
+  <nav class="admin-nav" aria-label="Administration">
+    <a class="{{if eq .Section "dashboard"}}active{{end}}" href="/admin">Overview</a>
+    <a class="{{if eq .Section "accounts"}}active{{end}}" href="/admin/accounts">Accounts</a>
+    <a class="{{if eq .Section "addresses"}}active{{end}}" href="/admin/addresses">Addresses</a>
+    <a class="{{if eq .Section "queue"}}active{{end}}" href="/admin/queue">Delivery queue</a>
+    <a class="{{if eq .Section "diagnostics"}}active{{end}}" href="/admin/diagnostics">Diagnostics</a>
+    <a class="{{if eq .Section "logs"}}active{{end}}" href="/admin/logs">Recent logs</a>
+  </nav>
+  <div class="admin-sidebar-footer">
+    <a href="/mail/inbox">← Back to webmail</a>
+    <span>{{.Username}}</span>
+  </div>
+</aside>
+{{end}}
+
+{{define "admin-flash"}}
+  {{if .Flash}}<div class="flash success">{{.Flash}}</div>{{end}}
+  {{if .Error}}<div class="flash error">{{.Error}}</div>{{end}}
+{{end}}
+
+{{define "admin-dashboard"}}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin · {{.Domain}}</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div class="admin-shell">{{template "admin-nav" .}}<main class="admin-main">
+<header class="admin-header"><div><p class="eyebrow">Operations</p><h1>Overview</h1></div><span class="muted">Uptime {{formatDuration .Summary.Uptime}}</span></header>
+{{template "admin-flash" .}}
+<section class="stat-grid">
+  <div class="stat"><span>Active accounts</span><strong>{{.Summary.AccountsActive}}</strong><small>{{.Summary.AccountsDisabled}} disabled</small></div>
+  <div class="stat"><span>Addresses</span><strong>{{.Summary.AddressesEnabled}}</strong><small>{{.Summary.AddressesTotal}} total</small></div>
+  <div class="stat"><span>Messages</span><strong>{{.Summary.MessagesTotal}}</strong><small>{{.Summary.MessagesInbound}} inbound · {{.Summary.MessagesOutbound}} outbound</small></div>
+  <div class="stat"><span>Queue attention</span><strong>{{.Summary.QueueDeferred}}</strong><small>{{.Summary.QueueFailed}} failed · {{.Summary.QueueProcessing}} processing</small></div>
+</section>
+<div class="admin-grid two">
+<section class="admin-card"><div class="card-head"><h2>Storage</h2></div><dl class="kv"><div><dt>PostgreSQL database</dt><dd>{{formatBytes .Summary.DatabaseBytes}}</dd></div><div><dt>Raw messages</dt><dd>{{formatBytes .Summary.RawMessageBytes}}</dd></div><div><dt>Attachments</dt><dd>{{formatBytes .Summary.AttachmentBytes}}</dd></div><div><dt>Active sessions</dt><dd>{{.Summary.SessionsActive}}</dd></div></dl></section>
+<section class="admin-card"><div class="card-head"><h2>Mail configuration</h2></div><dl class="kv"><div><dt>Outbound</dt><dd>{{.OutboundMode}}</dd></div><div><dt>DKIM</dt><dd>{{if .DKIMEnabled}}enabled · {{.DKIMSelector}}{{else}}disabled{{end}}</dd></div><div><dt>Catch-all</dt><dd>{{if .CatchAllEnabled}}{{.CatchAllAccount}}{{else}}off{{end}}</dd></div><div><dt>Spam last 24h</dt><dd>{{.Summary.SecurityLast24h.Spam}} / {{.Summary.SecurityLast24h.Evaluated}}</dd></div></dl></section>
+</div>
+<section class="admin-card"><div class="card-head"><h2>Authentication last 24 hours</h2><a href="/admin/diagnostics">Run diagnostics</a></div><div class="stat-strip"><div><span>DMARC pass</span><b>{{.Summary.SecurityLast24h.DMARCPass}}</b></div><div><span>DMARC fail</span><b>{{.Summary.SecurityLast24h.DMARCFail}}</b></div><div><span>SPF fail</span><b>{{.Summary.SecurityLast24h.SPFFail}}</b></div><div><span>DKIM fail</span><b>{{.Summary.SecurityLast24h.DKIMFail}}</b></div><div><span>Temp errors</span><b>{{.Summary.SecurityLast24h.AuthErrors}}</b></div></div></section>
+</main></div></body></html>
+{{end}}
+
+{{define "admin-accounts"}}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Accounts · {{.Domain}}</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div class="admin-shell">{{template "admin-nav" .}}<main class="admin-main"><header class="admin-header"><div><p class="eyebrow">Identity</p><h1>Accounts</h1></div></header>{{template "admin-flash" .}}
+<section class="admin-card"><div class="card-head"><h2>Create account</h2></div><form class="admin-form form-grid" method="post" action="/admin/accounts"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><label>Username<input name="username" required maxlength="64"></label><label>Display name<input name="display_name" required maxlength="200"></label><label>Initial address<input name="address" placeholder="alice@{{.Domain}}" required></label><label>Role<select name="role"><option value="user">User</option><option value="admin">Administrator</option></select></label><label class="wide">Temporary password<input type="password" name="password" minlength="12" required autocomplete="new-password"></label><div class="form-action"><button class="primary" type="submit">Create account</button></div></form></section>
+<section class="admin-card"><div class="table-wrap"><table class="admin-table"><thead><tr><th>Account</th><th>Role</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead><tbody>{{range .Accounts}}<tr><td><strong>{{.DisplayName}}</strong><small>{{.Username}}</small></td><td>{{.Role}}</td><td><span class="status {{statusClass .Status}}">{{.Status}}</span></td><td>{{formatTime .CreatedAt}}</td><td class="actions"><form method="post" action="/admin/accounts/{{.Username}}/status"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="status" value="{{if eq .Status "active"}}disabled{{else}}active{{end}}"><button class="secondary" type="submit">{{if eq .Status "active"}}Disable{{else}}Enable{{end}}</button></form><details><summary>Reset password</summary><form class="inline-reset" method="post" action="/admin/accounts/{{.Username}}/password"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="password" name="password" minlength="12" required placeholder="New password"><button class="secondary" type="submit">Reset</button></form></details></td></tr>{{end}}</tbody></table></div></section>
+</main></div></body></html>
+{{end}}
+
+{{define "admin-addresses"}}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Addresses · {{.Domain}}</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div class="admin-shell">{{template "admin-nav" .}}<main class="admin-main"><header class="admin-header"><div><p class="eyebrow">Routing</p><h1>Addresses</h1></div></header>{{template "admin-flash" .}}
+<section class="admin-card"><form class="compact-create" method="post" action="/admin/addresses"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><input name="address" placeholder="support@{{.Domain}}" required><button class="primary" type="submit">Add address</button></form></section>
+<section class="admin-card"><div class="table-wrap"><table class="admin-table"><thead><tr><th>Address</th><th>Account</th><th>Receive</th><th>Send</th><th>Default</th><th>Actions</th></tr></thead><tbody>{{range .Bindings}}<tr><td><strong>{{.Address.LocalPart}}@{{$.Domain}}</strong><small>{{if .Address.Enabled}}enabled{{else}}disabled{{end}}</small></td><td>{{if .AccountUsername}}{{.AccountUsername}}{{else}}<span class="muted">unassigned</span>{{end}}</td><td>{{if .CanReceive}}yes{{else}}—{{end}}</td><td>{{if .CanSend}}yes{{else}}—{{end}}</td><td>{{if .IsDefaultSender}}yes{{else}}—{{end}}</td><td class="actions"><form method="post" action="/admin/addresses/{{.Address.LocalPart}}@{{$.Domain}}/status"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="enabled" value="{{if .Address.Enabled}}false{{else}}true{{end}}"><button class="secondary" type="submit">{{if .Address.Enabled}}Disable{{else}}Enable{{end}}</button></form>{{if .AccountUsername}}<form method="post" action="/admin/addresses/{{.Address.LocalPart}}@{{$.Domain}}/unassign"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="username" value="{{.AccountUsername}}"><button class="secondary" type="submit">Unassign</button></form>{{else}}<form method="post" action="/admin/addresses/{{.Address.LocalPart}}@{{$.Domain}}/delete"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="danger" type="submit">Delete</button></form>{{end}}</td></tr>{{end}}</tbody></table></div></section>
+<section class="admin-card"><div class="card-head"><h2>Assign an address</h2></div><form class="admin-form form-grid" method="post" action="/admin/address-assign"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><label>Address<input name="address" placeholder="support@{{.Domain}}" required></label><label>Account<select name="username" required>{{range .Accounts}}<option value="{{.Username}}">{{.Username}}</option>{{end}}</select></label><label class="check"><input type="checkbox" name="receive" checked> Receive</label><label class="check"><input type="checkbox" name="send" checked> Send</label><label class="check"><input type="checkbox" name="default"> Default sender</label><div class="form-action"><button class="primary" type="submit">Save assignment</button></div></form><p class="muted small">Address assignment uses the existing address. Create it above first.</p></section>
+</main></div></body></html>
+{{end}}
+
+{{define "admin-queue"}}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Delivery queue · {{.Domain}}</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div class="admin-shell">{{template "admin-nav" .}}<main class="admin-main"><header class="admin-header"><div><p class="eyebrow">Outbound</p><h1>Delivery queue</h1></div><form class="inline-filter" method="get" action="/admin/queue"><select name="status"><option value="">All statuses</option>{{range $v := (slice "pending" "processing" "deferred" "delivered" "failed")}}<option value="{{$v}}" {{if eq $.Status $v}}selected{{end}}>{{$v}}</option>{{end}}</select><button class="secondary" type="submit">Apply</button></form></header>{{template "admin-flash" .}}
+<section class="admin-card"><div class="table-wrap"><table class="admin-table"><thead><tr><th>Recipient</th><th>Subject</th><th>Status</th><th>Attempts</th><th>Updated</th></tr></thead><tbody>{{range .Jobs}}<tr><td><a href="/admin/queue/{{.ID}}"><strong>{{.Recipient}}</strong><small>{{.Sender}}</small></a></td><td>{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</td><td><span class="status {{statusClass .Status}}">{{.Status}}</span></td><td>{{.AttemptCount}} <small>gen {{.RetryGeneration}}</small></td><td>{{formatTime .UpdatedAt}}</td></tr>{{else}}<tr><td colspan="5" class="empty-cell">No delivery jobs matched.</td></tr>{{end}}</tbody></table></div></section>
+</main></div></body></html>
+{{end}}
+
+{{define "admin-queue-detail"}}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Delivery job · {{.Domain}}</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div class="admin-shell">{{template "admin-nav" .}}<main class="admin-main"><header class="admin-header"><div><a class="back-link" href="/admin/queue">← Queue</a><h1>{{.Detail.Job.Recipient}}</h1></div>{{if or (eq .Detail.Job.Status "failed") (eq .Detail.Job.Status "deferred")}}<form method="post" action="/admin/queue/{{.Detail.Job.ID}}/retry"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="primary" type="submit">Retry now</button></form>{{end}}</header>{{template "admin-flash" .}}
+<section class="admin-card"><dl class="kv"><div><dt>Status</dt><dd><span class="status {{statusClass .Detail.Job.Status}}">{{.Detail.Job.Status}}</span></dd></div><div><dt>Sender</dt><dd>{{.Detail.Job.Sender}}</dd></div><div><dt>Subject</dt><dd>{{.Detail.Job.Subject}}</dd></div><div><dt>Trace</dt><dd><code>{{.Detail.Job.TraceID}}</code></dd></div><div><dt>Attempts</dt><dd>{{.Detail.Job.AttemptCount}} · generation {{.Detail.Job.RetryGeneration}}</dd></div><div><dt>Last error</dt><dd>{{if .Detail.Job.LastError}}{{.Detail.Job.LastError}}{{else}}—{{end}}</dd></div></dl></section>
+<section class="admin-card"><div class="card-head"><h2>Attempt history</h2></div><div class="table-wrap"><table class="admin-table"><thead><tr><th>Generation</th><th>Attempt</th><th>Outcome</th><th>Remote</th><th>SMTP</th><th>Finished</th></tr></thead><tbody>{{range .Detail.Attempts}}<tr><td>{{.Generation}}</td><td>{{.AttemptNumber}}</td><td>{{.Outcome}}</td><td>{{.RemoteHost}}</td><td>{{if .SMTPCode}}{{.SMTPCode}}{{else}}—{{end}}</td><td>{{formatTime .FinishedAt}}</td></tr>{{else}}<tr><td colspan="6" class="empty-cell">No attempts recorded yet.</td></tr>{{end}}</tbody></table></div></section>
+</main></div></body></html>
+{{end}}
+
+{{define "admin-diagnostics"}}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Diagnostics · {{.Domain}}</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div class="admin-shell">{{template "admin-nav" .}}<main class="admin-main"><header class="admin-header"><div><p class="eyebrow">DNS & TLS</p><h1>Diagnostics</h1></div><a class="secondary" href="/admin/diagnostics">Run again</a></header><p class="muted">Checks run from this server against the public hostname. A NAT/firewall hairpin can make an otherwise public endpoint appear unreachable here.</p>
+<div class="check-list">{{range .Report.Checks}}<section class="check-row"><span class="check-icon {{statusClass .Status}}">{{if eq .Status "pass"}}✓{{else if eq .Status "warn"}}!{{else}}×{{end}}</span><div><div class="check-title"><strong>{{.Name}}</strong><span>{{formatDuration .Duration}}</span></div><p>{{.Summary}}</p>{{if .Detail}}<small>{{.Detail}}</small>{{end}}</div></section>{{end}}</div>
+</main></div></body></html>
+{{end}}
+
+{{define "admin-logs"}}
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Recent logs · {{.Domain}}</title><link rel="stylesheet" href="/assets/app.css"></head>
+<body><div class="admin-shell">{{template "admin-nav" .}}<main class="admin-main"><header class="admin-header"><div><p class="eyebrow">Process memory</p><h1>Recent logs</h1></div></header><p class="muted">This is a bounded convenience view. Structured process output remains the durable log source.</p><section class="log-list">{{range .Entries}}<article class="log-row"><time>{{formatTime .Time}}</time><span class="log-level {{statusClass .Level}}">{{.Level}}</span><div><strong>{{.Message}}</strong>{{if .Attributes}}<p>{{range .Attributes}}<code>{{.Key}}={{.Value}}</code> {{end}}</p>{{end}}</div></article>{{else}}<div class="empty-state"><p>No recent log entries.</p></div>{{end}}</section>
+</main></div></body></html>
+{{end}}
