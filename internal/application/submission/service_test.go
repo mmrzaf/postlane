@@ -1,0 +1,218 @@
+package submission
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+
+	"postlane/internal/application/routing"
+	domainmail "postlane/internal/domain/mail"
+)
+
+type testSenders struct{}
+
+func (testSenders) ListSenders(context.Context, string) ([]SenderIdentity, error) {
+	return []SenderIdentity{{Address: "support@example.com", LocalPart: "support", Default: true}}, nil
+}
+func (testSenders) AuthorizeSender(_ context.Context, accountID, address string) (string, string, error) {
+	if accountID != "acct-1" || !strings.EqualFold(address, "support@example.com") {
+		return "", "", ErrUnauthorizedSender
+	}
+	return "addr-1", "support@example.com", nil
+}
+
+type testRecipientRouter struct {
+	routes map[string]routing.ResolvedRecipient
+	err    error
+}
+
+func (r testRecipientRouter) ResolveRecipient(_ context.Context, address string) (routing.ResolvedRecipient, error) {
+	if r.err != nil {
+		return routing.ResolvedRecipient{}, r.err
+	}
+	resolved, ok := r.routes[strings.ToLower(address)]
+	if !ok {
+		return routing.ResolvedRecipient{}, routing.ErrRecipientNotFound
+	}
+	return resolved, nil
+}
+
+func externalOnlyRouter() testRecipientRouter {
+	return testRecipientRouter{routes: map[string]routing.ResolvedRecipient{}}
+}
+
+type testSubmissionRepo struct{ stored StoredMessage }
+
+func (r *testSubmissionRepo) StoreOutbound(_ context.Context, message StoredMessage) (SubmitResult, error) {
+	r.stored = message
+	return SubmitResult{MessageID: "db-message-1", TraceID: message.TraceID, RecipientCount: len(message.EnvelopeRecipients)}, nil
+}
+
+type recordingBuilder struct{ input domainmail.BuildInput }
+
+func (b *recordingBuilder) Build(input domainmail.BuildInput) ([]byte, error) {
+	b.input = input
+	return []byte("From: support@example.com\r\nTo: Bob <bob@example.net>\r\nSubject: hello\r\nMessage-ID: <generated@example.com>\r\n\r\nbody\r\n"), nil
+}
+
+type fixedParser struct{ parsed domainmail.Parsed }
+
+func (p fixedParser) Parse([]byte) (domainmail.Parsed, error) { return p.parsed, nil }
+
+type prefixSigner struct{}
+
+func (prefixSigner) Sign(raw []byte) ([]byte, error) {
+	return append([]byte("DKIM-Signature: test\r\n"), raw...), nil
+}
+
+func TestSubmitComposeKeepsBCCOutOfHeadersButPersistsHiddenRecipient(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	builder := &recordingBuilder{}
+	parser := fixedParser{parsed: domainmail.Parsed{
+		InternetMessageID: "<generated@example.com>", FromHeader: "support@example.com", Subject: "hello", TextBody: "body",
+		Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "bob@example.net"}},
+	}}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), builder, parser, prefixSigner{}, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := service.SubmitCompose(context.Background(), ComposeInput{
+		AccountID: "acct-1", From: "support@example.com",
+		To: []string{"Bob <bob@example.net>"}, CC: []string{"cc@example.org"}, BCC: []string{"secret@example.org"},
+		Subject: "hello", TextBody: "body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.RecipientCount != 3 {
+		t.Fatalf("recipient count=%d", result.RecipientCount)
+	}
+	if got := strings.Join(builder.input.To, ","); strings.Contains(strings.ToLower(got), "secret@example.org") {
+		t.Fatalf("bcc leaked into To: %q", got)
+	}
+	if got := strings.Join(builder.input.CC, ","); strings.Contains(strings.ToLower(got), "secret@example.org") {
+		t.Fatalf("bcc leaked into Cc: %q", got)
+	}
+	if len(repo.stored.HiddenRecipients) != 1 || repo.stored.HiddenRecipients[0] != "secret@example.org" {
+		t.Fatalf("hidden recipients=%v", repo.stored.HiddenRecipients)
+	}
+	if !strings.HasPrefix(string(repo.stored.RawMessage), "DKIM-Signature:") {
+		t.Fatal("signed raw message was not stored")
+	}
+}
+
+func TestSubmitRawRejectsFromHeaderDifferentFromAuthorizedEnvelopeSender(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, fixedParser{parsed: domainmail.Parsed{FromHeader: "attacker@example.net"}}, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.SubmitRaw(context.Background(), RawInput{
+		AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"bob@example.net"},
+		RawMessage: []byte("From: attacker@example.net\r\nTo: bob@example.net\r\n\r\nbody\r\n"),
+	})
+	if !errors.Is(err, ErrUnauthorizedSender) {
+		t.Fatalf("error=%v", err)
+	}
+	if repo.stored.TraceID != "" {
+		t.Fatal("message was stored despite sender mismatch")
+	}
+}
+
+func TestSubmitRawRejectsBccHeader(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, fixedParser{parsed: domainmail.Parsed{FromHeader: "support@example.com"}}, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.SubmitRaw(context.Background(), RawInput{
+		AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"bob@example.net"},
+		RawMessage: []byte("From: support@example.com\r\nBcc: hidden@example.net\r\n\r\nbody\r\n"),
+	})
+	if !errors.Is(err, ErrInvalidMessage) {
+		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestSubmitRawAllowsNullReversePathWithAuthorizedSingleFrom(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, fixedParser{parsed: domainmail.Parsed{FromHeader: "Support <support@example.com>"}}, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.SubmitRaw(context.Background(), RawInput{
+		AccountID: "acct-1", EnvelopeSender: "", Recipients: []string{"bob@example.net"},
+		RawMessage: []byte("From: Support <support@example.com>\r\nTo: bob@example.net\r\n\r\nbody\r\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.stored.EnvelopeSender != "" || repo.stored.SenderAddressID != "addr-1" {
+		t.Fatalf("stored=%+v", repo.stored)
+	}
+}
+
+func TestSubmitRawNullReversePathStillRejectsUnauthorizedFrom(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, fixedParser{parsed: domainmail.Parsed{FromHeader: "attacker@example.net"}}, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.SubmitRaw(context.Background(), RawInput{
+		AccountID: "acct-1", EnvelopeSender: "", Recipients: []string{"bob@example.net"},
+		RawMessage: []byte("From: attacker@example.net\r\nTo: bob@example.net\r\n\r\nbody\r\n"),
+	})
+	if !errors.Is(err, ErrUnauthorizedSender) {
+		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestSubmitComposeClassifiesLocalAndExternalRecipients(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	builder := &recordingBuilder{}
+	parser := fixedParser{parsed: domainmail.Parsed{
+		InternetMessageID: "<generated@example.com>", FromHeader: "support@example.com", Subject: "hello", TextBody: "body",
+		Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "local+tag@example.com"}, {Type: domainmail.RecipientTo, Address: "external@example.net"}},
+	}}
+	router := testRecipientRouter{routes: map[string]routing.ResolvedRecipient{
+		"local+tag@example.com": {
+			EnvelopeAddress: "local+tag@example.com", CanonicalAddress: "local@example.com", AddressID: "addr-local", PlusTag: "tag",
+			Targets: []routing.AccountRoute{{ID: "acct-local", Username: "local", Active: true}},
+		},
+	}}
+	service, err := NewService(testSenders{}, repo, router, builder, parser, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = service.SubmitCompose(context.Background(), ComposeInput{
+		AccountID: "acct-1", From: "support@example.com", To: []string{"local+tag@example.com", "external@example.net"}, Subject: "hello", TextBody: "body",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repo.stored.ExternalRecipients) != 1 || repo.stored.ExternalRecipients[0] != "external@example.net" {
+		t.Fatalf("external=%v", repo.stored.ExternalRecipients)
+	}
+	if len(repo.stored.LocalDeliveries) != 1 {
+		t.Fatalf("local=%+v", repo.stored.LocalDeliveries)
+	}
+	delivery := repo.stored.LocalDeliveries[0]
+	if delivery.AccountID != "acct-local" || delivery.DeliveryAddressID != "addr-local" || delivery.EnvelopeRecipient != "local+tag@example.com" {
+		t.Fatalf("delivery=%+v", delivery)
+	}
+}
+
+func TestCheckRecipientRejectsUnknownLocalAddressButAllowsExternal(t *testing.T) {
+	service, err := NewService(testSenders{}, &testSubmissionRepo{}, externalOnlyRouter(), &recordingBuilder{}, fixedParser{}, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := service.CheckRecipient(context.Background(), "User@EXAMPLE.NET"); err != nil || got != "User@example.net" {
+		t.Fatalf("external got=%q err=%v", got, err)
+	}
+	if _, err := service.CheckRecipient(context.Background(), "missing@example.com"); !errors.Is(err, ErrRecipientRejected) {
+		t.Fatalf("local error=%v", err)
+	}
+}
