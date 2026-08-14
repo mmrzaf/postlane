@@ -1,0 +1,25 @@
+# Binaries
+/bin/
+/postlane
+
+# Local configuration / secrets
+.env
+.env.*
+!.env.example
+!deploy/.env.example
+
+# CI scratch
+.postlane-ci.env
+
+# IDE / editor
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Coverage / test artifacts
+coverage.out
+*.test
+
+# Local data
+/data/

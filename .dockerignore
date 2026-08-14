@@ -1,0 +1,9 @@
+.git
+.gitignore
+.postlane-ci.env
+.env
+.env.*
+bin
+data
+coverage.out
+*.test
