@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: Verify formatting
+        run: test -z "$(gofmt -l .)"
+      - name: Verify module checksums
+        run: go mod verify
+      - name: Vet
+        run: go vet ./...
+      - name: Unit tests with race detector
+        run: go test -race ./...
+      - name: Vulnerability scan
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
+      - name: Fuzz smoke corpus
+        run: |
+          go test ./internal/domain/addressing -run=^$ -fuzz=FuzzNormalizeDomain -fuzztime=5s
+          go test ./internal/adapters/smtp -run=^$ -fuzz=FuzzParseSMTPPath -fuzztime=5s
+          go test ./internal/platform/mime -run=^$ -fuzz=FuzzParser -fuzztime=5s
+          go test ./internal/adapters/httpweb -run=^$ -fuzz=FuzzHTMLIsolation -fuzztime=5s
+      - name: Build
+        run: |
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags="-s -w -X postlane/internal/platform/buildinfo.Version=ci -X postlane/internal/platform/buildinfo.Commit=${GITHUB_SHA}" \
+            ./cmd/postlane
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.10
+        env:
+          POSTGRES_DB: postlane_test
+          POSTGRES_USER: postlane
+          POSTGRES_PASSWORD: postlane
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postlane -d postlane_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+          cache: true
+      - name: Integration tests with race detector
+        env:
+          TEST_DATABASE_URL: postgres://postlane:postlane@127.0.0.1:5432/postlane_test?sslmode=disable
+        run: go test -race -tags=integration ./...
+
+  container:
+    runs-on: ubuntu-latest
+    needs: [unit, integration]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build runtime image
+        run: |
+          VERSION="${GITHUB_REF_NAME:-ci}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          docker build \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$BUILD_DATE" \
+            -t postlane:ci .
+      - name: Verify runtime image
+        run: docker run --rm postlane:ci version
