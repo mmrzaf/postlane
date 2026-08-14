@@ -1,0 +1,524 @@
+package httpweb
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"postlane/internal/application/abuse"
+	appauth "postlane/internal/application/auth"
+	appdiag "postlane/internal/application/diagnostics"
+	appidentity "postlane/internal/application/identity"
+	"postlane/internal/application/mailbox"
+	"postlane/internal/application/operations"
+	"postlane/internal/application/routing"
+	"postlane/internal/application/submission"
+	domainidentity "postlane/internal/domain/identity"
+	domainmail "postlane/internal/domain/mail"
+	"postlane/internal/platform/observability"
+)
+
+type webPasswordVerifier struct{}
+
+func (webPasswordVerifier) Hash(password string) (string, error) { return "hash:" + password, nil }
+func (webPasswordVerifier) Compare(password, encoded string) (bool, error) {
+	return encoded == "hash:"+password, nil
+}
+func (webPasswordVerifier) NeedsRehash(string) bool { return false }
+
+type webAuthRepo struct {
+	credentials domainidentity.Credentials
+	sessions    map[string]appauth.SessionRecord
+}
+
+func (r *webAuthRepo) FindCredentialsByUsername(_ context.Context, username string) (domainidentity.Credentials, error) {
+	if username != r.credentials.Account.Username {
+		return domainidentity.Credentials{}, domainidentity.ErrAccountNotFound
+	}
+	return r.credentials, nil
+}
+func (r *webAuthRepo) UpdatePasswordHash(context.Context, string, string) error { return nil }
+func (r *webAuthRepo) CreateSession(_ context.Context, s appauth.SessionRecord) error {
+	r.sessions[string(s.TokenHash)] = s
+	return nil
+}
+func (r *webAuthRepo) FindSessionByTokenHash(_ context.Context, h []byte, now time.Time) (appauth.SessionRecord, error) {
+	s, ok := r.sessions[string(h)]
+	if !ok || !s.ExpiresAt.After(now) {
+		return appauth.SessionRecord{}, appauth.ErrSessionNotFound
+	}
+	return s, nil
+}
+func (r *webAuthRepo) RevokeSessionByTokenHash(_ context.Context, h []byte) error {
+	delete(r.sessions, string(h))
+	return nil
+}
+func (r *webAuthRepo) RevokeSessionsByAccountID(_ context.Context, accountID string) error {
+	for key, session := range r.sessions {
+		if session.Account.ID == accountID {
+			delete(r.sessions, key)
+		}
+	}
+	return nil
+}
+func (r *webAuthRepo) DeleteExpiredSessions(context.Context, time.Time) error { return nil }
+
+type webRecipientRouter struct{}
+
+func (webRecipientRouter) ResolveRecipient(_ context.Context, address string) (routing.ResolvedRecipient, error) {
+	return routing.ResolvedRecipient{}, routing.ErrRecipientNotFound
+}
+
+type webSubmissionRepo struct{}
+
+func (webSubmissionRepo) ListSenders(context.Context, string) ([]submission.SenderIdentity, error) {
+	return []submission.SenderIdentity{{Address: "alice@example.com", LocalPart: "alice", Default: true}}, nil
+}
+func (webSubmissionRepo) AuthorizeSender(_ context.Context, accountID, address string) (string, string, error) {
+	if accountID != "account-1" || address != "alice@example.com" {
+		return "", "", submission.ErrUnauthorizedSender
+	}
+	return "address-1", address, nil
+}
+func (webSubmissionRepo) StoreOutbound(context.Context, submission.StoredMessage) (submission.SubmitResult, error) {
+	return submission.SubmitResult{MessageID: "message-out", TraceID: "trace-out", RecipientCount: 1}, nil
+}
+
+type webMessageBuilder struct{}
+
+func (webMessageBuilder) Build(domainmail.BuildInput) ([]byte, error) {
+	return []byte("From: alice@example.com\r\nTo: bob@example.net\r\nSubject: test\r\nMessage-ID: <test@example.com>\r\n\r\nbody\r\n"), nil
+}
+
+type webMessageParser struct{}
+
+func (webMessageParser) Parse(raw []byte) (domainmail.Parsed, error) {
+	return domainmail.Parsed{FromHeader: "alice@example.com", Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "bob@example.net"}}, Subject: "test", InternetMessageID: "<test@example.com>", TextBody: "body"}, nil
+}
+
+type webMailboxRepo struct{}
+
+func (webMailboxRepo) ListMessages(_ context.Context, accountID string, opts mailbox.ListOptions) (mailbox.Page, error) {
+	if accountID != "account-1" {
+		return mailbox.Page{}, mailbox.ErrMessageNotFound
+	}
+	return mailbox.Page{Messages: []mailbox.MessageSummary{{MailboxID: "mailbox-1", MessageID: "message-1", Correspondent: "Alice <alice@example.net>", Subject: "Hello", Preview: "Test message", Folder: opts.Folder, ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}}, Total: 1, Limit: opts.Limit, Offset: opts.Offset}, nil
+}
+func (webMailboxRepo) GetMessage(_ context.Context, accountID, mailboxID string) (mailbox.MessageDetail, error) {
+	if accountID != "account-1" || mailboxID != "mailbox-1" {
+		return mailbox.MessageDetail{}, mailbox.ErrMessageNotFound
+	}
+	return mailbox.MessageDetail{MailboxID: "mailbox-1", MessageID: "message-1", From: "Alice <alice@example.net>", Subject: "Hello", TextBody: "Plain body", HTMLBody: "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">", Folder: mailbox.FolderInbox, EnvelopeRecipient: "support@example.com", ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}, nil
+}
+func (webMailboxRepo) GetAttachment(context.Context, string, string) (mailbox.Attachment, error) {
+	return mailbox.Attachment{}, mailbox.ErrAttachmentNotFound
+}
+func (webMailboxRepo) FolderCounts(context.Context, string) (mailbox.FolderCounts, error) {
+	return mailbox.FolderCounts{mailbox.FolderInbox: 1}, nil
+}
+func (webMailboxRepo) SetRead(context.Context, string, string, bool) error               { return nil }
+func (webMailboxRepo) SetStarred(context.Context, string, string, bool) error            { return nil }
+func (webMailboxRepo) MoveMessage(context.Context, string, string, mailbox.Folder) error { return nil }
+
+type webIdentityRepo struct{ account domainidentity.Account }
+
+func (r *webIdentityRepo) BootstrapAccountWithAddress(context.Context, string, string, string, string) (domainidentity.Account, domainidentity.Address, error) {
+	return domainidentity.Account{}, domainidentity.Address{}, nil
+}
+func (r *webIdentityRepo) CreateAccountWithAddress(context.Context, string, string, string, domainidentity.Role, string) (domainidentity.Account, domainidentity.Address, error) {
+	return domainidentity.Account{}, domainidentity.Address{}, nil
+}
+func (r *webIdentityRepo) ListAccounts(context.Context) ([]domainidentity.Account, error) {
+	return []domainidentity.Account{r.account}, nil
+}
+func (r *webIdentityRepo) FindAccountByUsername(_ context.Context, username string) (domainidentity.Account, error) {
+	if username != r.account.Username {
+		return domainidentity.Account{}, domainidentity.ErrAccountNotFound
+	}
+	return r.account, nil
+}
+func (r *webIdentityRepo) SetAccountStatus(context.Context, string, domainidentity.Status) error {
+	return nil
+}
+func (r *webIdentityRepo) UpdatePasswordHash(context.Context, string, string) error { return nil }
+func (r *webIdentityRepo) CreateAddress(context.Context, string) (domainidentity.Address, error) {
+	return domainidentity.Address{ID: "addr-1", LocalPart: "alice", Enabled: true}, nil
+}
+func (r *webIdentityRepo) SetAddressEnabled(context.Context, string, bool) error { return nil }
+func (r *webIdentityRepo) DeleteAddress(context.Context, string, bool) error     { return nil }
+func (r *webIdentityRepo) ListAddressBindings(context.Context) ([]domainidentity.AddressBinding, error) {
+	return nil, nil
+}
+func (r *webIdentityRepo) AssignAddress(context.Context, string, string, bool, bool, bool) error {
+	return nil
+}
+func (r *webIdentityRepo) UnassignAddress(context.Context, string, string) error { return nil }
+
+type webOperationsRepo struct{}
+
+func (webOperationsRepo) Summary(context.Context, time.Time) (operations.Summary, error) {
+	return operations.Summary{}, nil
+}
+func (webOperationsRepo) ListQueue(context.Context, operations.QueueFilter) ([]operations.QueueJob, error) {
+	return nil, nil
+}
+func (webOperationsRepo) QueueJob(context.Context, string) (operations.JobDetail, error) {
+	return operations.JobDetail{}, operations.ErrJobNotFound
+}
+func (webOperationsRepo) RetryQueueJob(context.Context, string, time.Time) error { return nil }
+func (webOperationsRepo) Ping(context.Context) error                             { return nil }
+
+type webLogSource struct{}
+
+func (webLogSource) Recent(int) []operations.LogEntry { return nil }
+
+type webDiagResolver struct{}
+
+func (webDiagResolver) LookupTXT(context.Context, string) ([]string, error) {
+	return []string{"v=spf1 -all"}, nil
+}
+func (webDiagResolver) LookupMX(context.Context, string) ([]*net.MX, error) {
+	return []*net.MX{{Host: "mail.example.com.", Pref: 10}}, nil
+}
+func (webDiagResolver) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	return []net.IPAddr{{IP: net.ParseIP("203.0.113.10")}}, nil
+}
+func (webDiagResolver) LookupAddr(context.Context, string) ([]string, error) {
+	return []string{"mail.example.com."}, nil
+}
+
+type webTLSProbe struct{}
+
+func (webTLSProbe) ProbeSMTP(context.Context, string, int) (appdiag.TLSInfo, error) {
+	return appdiag.TLSInfo{Version: "TLS 1.3"}, nil
+}
+func (webTLSProbe) ProbeHTTPS(context.Context, string, int) (appdiag.TLSInfo, error) {
+	return appdiag.TLSInfo{Version: "TLS 1.3"}, nil
+}
+
+type webDKIMInspector struct{}
+
+func (webDKIMInspector) Inspect(string) (appdiag.DKIMKeyInfo, error) {
+	return appdiag.DKIMKeyInfo{Bits: 2048, PublicRecord: "v=DKIM1; k=rsa; p=test"}, nil
+}
+
+func newWebTestServer(t *testing.T) (*Server, http.Handler) {
+	t.Helper()
+	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
+	authRepo := &webAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret-password"}, sessions: map[string]appauth.SessionRecord{}}
+	authService, err := appauth.NewService(authRepo, authRepo, webPasswordVerifier{}, 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mailboxService, err := mailbox.NewService(webMailboxRepo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submissionService, err := submission.NewService(webSubmissionRepo{}, webSubmissionRepo{}, webRecipientRouter{}, webMessageBuilder{}, webMessageParser{}, nil, submission.Options{Domain: "example.com", MaxBytes: 25 << 20, MaxRecipients: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentialGate, err := abuse.NewCredentialGate(abuse.CredentialOptions{AttemptRate: 100, AttemptWindow: time.Minute, FailureLimit: 10, FailureWindow: time.Minute, BlockDuration: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	identityService, err := appidentity.NewService(&webIdentityRepo{account: account}, webPasswordVerifier{}, "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	metrics := observability.NewMetrics()
+	operationsService, err := operations.NewService(webOperationsRepo{}, metrics, webLogSource{}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	diagnosticsService, err := appdiag.NewService(webDiagResolver{}, webTLSProbe{}, webDKIMInspector{}, appdiag.Options{Domain: "example.com", Hostname: "mail.example.com", SMTPPort: 25, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", SecureCookies: true, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return server, server.routes()
+}
+
+func TestClientIPTrustsOnlyConfiguredProxyAndWalksTrustedChain(t *testing.T) {
+	server, _ := newWebTestServer(t)
+	server.cfg.TrustedProxyCIDRs = []netip.Prefix{netip.MustParsePrefix("127.0.0.0/8")}
+	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/login", nil)
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.7")
+	if got := server.clientIP(req); got != "203.0.113.7" {
+		t.Fatalf("clientIP=%q", got)
+	}
+
+	// When the XFF chain also contains another explicitly trusted proxy, walk
+	// through it to the first untrusted client hop.
+	req.Header.Set("X-Forwarded-For", "198.51.100.99, 127.0.0.2")
+	if got := server.clientIP(req); got != "198.51.100.99" {
+		t.Fatalf("multi-proxy clientIP=%q", got)
+	}
+
+	req.RemoteAddr = "198.51.100.10:12345"
+	if got := server.clientIP(req); got != "198.51.100.10" {
+		t.Fatalf("untrusted proxy header was accepted: %q", got)
+	}
+}
+
+func TestLoginAndMailboxFlow(t *testing.T) {
+	t.Parallel()
+	_, handler := newWebTestServer(t)
+	login := httptest.NewRecorder()
+	handler.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "https://mail.example.com/login", nil))
+	if login.Code != http.StatusOK {
+		t.Fatalf("login status=%d", login.Code)
+	}
+	var csrf *http.Cookie
+	for _, c := range login.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrf = c
+		}
+	}
+	if csrf == nil || csrf.Value == "" {
+		t.Fatal("csrf cookie missing")
+	}
+
+	form := url.Values{"username": {"alice"}, "password": {"secret-password"}, "csrf_token": {csrf.Value}, "next": {"/mail/inbox"}}
+	req := httptest.NewRequest(http.MethodPost, "https://mail.example.com/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://mail.example.com")
+	req.AddCookie(csrf)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("login post status=%d body=%s", response.Code, response.Body.String())
+	}
+	var session *http.Cookie
+	for _, c := range response.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			session = c
+		}
+	}
+	if session == nil || session.Value == "" {
+		t.Fatal("session cookie missing")
+	}
+
+	inboxReq := httptest.NewRequest(http.MethodGet, "https://mail.example.com/mail/inbox", nil)
+	inboxReq.AddCookie(session)
+	inboxReq.AddCookie(csrf)
+	inbox := httptest.NewRecorder()
+	handler.ServeHTTP(inbox, inboxReq)
+	if inbox.Code != http.StatusOK {
+		t.Fatalf("inbox status=%d body=%s", inbox.Code, inbox.Body.String())
+	}
+	if !strings.Contains(inbox.Body.String(), "Hello") || !strings.Contains(inbox.Body.String(), "Alice") {
+		t.Fatalf("unexpected inbox html: %s", inbox.Body.String())
+	}
+}
+
+func TestLoginRejectsMissingCSRF(t *testing.T) {
+	t.Parallel()
+	_, handler := newWebTestServer(t)
+	form := url.Values{"username": {"alice"}, "password": {"secret-password"}}
+	req := httptest.NewRequest(http.MethodPost, "https://mail.example.com/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status=%d", response.Code)
+	}
+}
+
+func TestHTMLMessageIsSandboxedAndBlocksRemoteResources(t *testing.T) {
+	t.Parallel()
+	server, handler := newWebTestServer(t)
+	login, err := server.auth.Login(context.Background(), "alice", "secret-password", "test", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/messages/mailbox-1/html", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: login.SessionToken})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d", response.Code)
+	}
+	policy := response.Header().Get("Content-Security-Policy")
+	if !strings.Contains(policy, "sandbox") || !strings.Contains(policy, "img-src 'none'") {
+		t.Fatalf("unsafe CSP: %q", policy)
+	}
+	body := response.Body.String()
+	if strings.Contains(strings.ToLower(body), "http-equiv") || strings.Contains(strings.ToLower(body), "<base") {
+		t.Fatalf("navigation metadata was not removed: %s", body)
+	}
+	if !strings.Contains(body, "tracker.invalid/pixel") {
+		t.Fatal("expected non-executing original HTML content to remain")
+	}
+}
+
+func TestReplyAddressPrefersReplyTo(t *testing.T) {
+	t.Parallel()
+	message := mailbox.MessageDetail{
+		ReplyTo:        "Help Desk <replies@example.net>",
+		From:           "Sender <sender@example.net>",
+		EnvelopeSender: "bounce@example.net",
+	}
+	if got := replyAddress(message); got != "\"Help Desk\" <replies@example.net>" {
+		t.Fatalf("replyAddress()=%q", got)
+	}
+}
+
+func TestPopulateReplyAllUsesReplyToAndExcludesOwnAddresses(t *testing.T) {
+	t.Parallel()
+	data := composePageData{
+		From: "alice@example.com",
+		Senders: []submission.SenderIdentity{
+			{Address: "alice@example.com", Default: true},
+			{Address: "support@example.com"},
+		},
+	}
+	message := mailbox.MessageDetail{
+		ReplyTo:           "Team <reply@example.net>",
+		From:              "Sender <sender@example.net>",
+		EnvelopeRecipient: "support+ticket@example.com",
+		Subject:           "Question",
+		InternetMessageID: "<question@example.net>",
+		Recipients: []mailbox.Recipient{
+			{Type: "to", Address: "support+ticket@example.com"},
+			{Type: "to", Address: "other@example.net"},
+			{Type: "cc", Address: "reply@example.net"},
+			{Type: "cc", Address: "alice@example.com"},
+		},
+	}
+	populateReplyAll(&data, message)
+	if data.From != "support@example.com" {
+		t.Fatalf("From=%q", data.From)
+	}
+	if data.To != "\"Team\" <reply@example.net>" {
+		t.Fatalf("To=%q", data.To)
+	}
+	if data.CC != "other@example.net" {
+		t.Fatalf("CC=%q", data.CC)
+	}
+}
+
+func TestAdminRequiresAdministratorRole(t *testing.T) {
+	t.Parallel()
+	_, handler := newWebTestServer(t)
+	// Login as the regular test account.
+	login := httptest.NewRecorder()
+	handler.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "https://mail.example.com/login", nil))
+	var csrf *http.Cookie
+	for _, c := range login.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrf = c
+		}
+	}
+	form := url.Values{"username": {"alice"}, "password": {"secret-password"}, "csrf_token": {csrf.Value}}
+	req := httptest.NewRequest(http.MethodPost, "https://mail.example.com/login", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", "https://mail.example.com")
+	req.AddCookie(csrf)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	var session *http.Cookie
+	for _, c := range response.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			session = c
+		}
+	}
+	adminReq := httptest.NewRequest(http.MethodGet, "https://mail.example.com/admin", nil)
+	adminReq.AddCookie(session)
+	admin := httptest.NewRecorder()
+	handler.ServeHTTP(admin, adminReq)
+	if admin.Code != http.StatusForbidden {
+		t.Fatalf("status=%d body=%s", admin.Code, admin.Body.String())
+	}
+}
+
+func TestMetricsRequiresBearerToken(t *testing.T) {
+	t.Parallel()
+	_, handler := newWebTestServer(t)
+	unauthorized := httptest.NewRecorder()
+	handler.ServeHTTP(unauthorized, httptest.NewRequest(http.MethodGet, "https://mail.example.com/metrics", nil))
+	if unauthorized.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized status=%d", unauthorized.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/metrics", nil)
+	req.Header.Set("Authorization", "Bearer 0123456789abcdefghijklmnop")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusOK {
+		t.Fatalf("metrics status=%d body=%s", response.Code, response.Body.String())
+	}
+	if !strings.Contains(response.Body.String(), "postlane_http_requests_total") {
+		t.Fatalf("metrics body=%s", response.Body.String())
+	}
+}
+
+func TestHealthAndReadiness(t *testing.T) {
+	t.Parallel()
+	_, handler := newWebTestServer(t)
+	for _, path := range []string{"/healthz", "/readyz"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "https://mail.example.com"+path, nil))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%s", path, response.Code, response.Body.String())
+		}
+	}
+}
+
+func TestSecurityHeadersHardenDynamicResponses(t *testing.T) {
+	t.Parallel()
+	_, handler := newWebTestServer(t)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "https://mail.example.com/login", nil))
+	if got := response.Header().Get("Strict-Transport-Security"); got == "" {
+		t.Fatal("missing HSTS on HTTPS deployment")
+	}
+	if got := response.Header().Get("X-Frame-Options"); got != "DENY" {
+		t.Fatalf("X-Frame-Options=%q", got)
+	}
+	if got := response.Header().Get("Cache-Control"); !strings.Contains(got, "no-store") {
+		t.Fatalf("Cache-Control=%q", got)
+	}
+	if got := response.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
+		t.Fatalf("COOP=%q", got)
+	}
+}
+
+func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
+	input := "<<metA>metA>"
+	out := isolateMessageHTML(input)
+	if navigationMetadata.MatchString(out) {
+		t.Fatalf("navigation metadata survived/synthesized: %q", out)
+	}
+	if !strings.Contains(out, strippedNavigationMetadata) {
+		t.Fatalf("strip marker missing: %q", out)
+	}
+}
+
+func TestHTMLMessageRemainsFrameableOnlySameOrigin(t *testing.T) {
+	t.Parallel()
+	server, handler := newWebTestServer(t)
+	login, err := server.auth.Login(context.Background(), "alice", "secret-password", "test", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/messages/mailbox-1/html", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: login.SessionToken})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if got := response.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+		t.Fatalf("X-Frame-Options=%q", got)
+	}
+}
