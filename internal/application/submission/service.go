@@ -1,0 +1,382 @@
+package submission
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/mail"
+	"strings"
+	"time"
+
+	"postlane/internal/application/routing"
+	"postlane/internal/domain/addressing"
+	domainmail "postlane/internal/domain/mail"
+)
+
+type Service struct {
+	senders       SenderAuthorizer
+	repo          Repository
+	router        RecipientRouter
+	builder       MessageBuilder
+	parser        MessageParser
+	signer        MessageSigner
+	domain        string
+	maxBytes      int64
+	maxRecipients int
+	now           func() time.Time
+}
+
+type Options struct {
+	Domain        string
+	MaxBytes      int64
+	MaxRecipients int
+}
+
+func NewService(senders SenderAuthorizer, repo Repository, router RecipientRouter, builder MessageBuilder, parser MessageParser, signer MessageSigner, opts Options) (*Service, error) {
+	if senders == nil || repo == nil || router == nil || builder == nil || parser == nil {
+		return nil, errors.New("submission dependencies are required")
+	}
+	domain, err := addressing.NormalizeDomain(opts.Domain)
+	if err != nil {
+		return nil, fmt.Errorf("submission domain: %w", err)
+	}
+	if opts.MaxBytes < 1024 {
+		return nil, errors.New("submission max bytes must be at least 1024")
+	}
+	if opts.MaxRecipients <= 0 || opts.MaxRecipients > 10_000 {
+		return nil, errors.New("submission max recipients must be between 1 and 10000")
+	}
+	return &Service{
+		senders: senders, repo: repo, router: router, builder: builder, parser: parser, signer: signer,
+		domain: domain, maxBytes: opts.MaxBytes, maxRecipients: opts.MaxRecipients,
+		now: func() time.Time { return time.Now().UTC() },
+	}, nil
+}
+
+func (s *Service) ListSenders(ctx context.Context, accountID string) ([]SenderIdentity, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return nil, ErrUnauthorizedSender
+	}
+	return s.senders.ListSenders(ctx, accountID)
+}
+
+func (s *Service) CheckSender(ctx context.Context, accountID, from string) (string, error) {
+	_, canonical, err := s.senders.AuthorizeSender(ctx, accountID, from)
+	if err != nil {
+		return "", ErrUnauthorizedSender
+	}
+	return canonical, nil
+}
+
+func (s *Service) CheckRecipient(ctx context.Context, input string) (string, error) {
+	canonical, err := addressing.NormalizeMailbox(input)
+	if err != nil {
+		return "", ErrInvalidRecipient
+	}
+	_, domain, _, err := addressing.ParseAddress(canonical)
+	if err != nil {
+		return "", ErrInvalidRecipient
+	}
+	if domain != s.domain {
+		return canonical, nil
+	}
+	resolved, err := s.router.ResolveRecipient(ctx, canonical)
+	if err != nil {
+		if isRoutingRecipientError(err) {
+			return "", ErrRecipientRejected
+		}
+		return "", fmt.Errorf("resolve local recipient: %w", err)
+	}
+	return resolved.EnvelopeAddress, nil
+}
+
+func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (SubmitResult, error) {
+	if strings.TrimSpace(input.AccountID) == "" {
+		return SubmitResult{}, ErrUnauthorizedSender
+	}
+	senderID, from, err := s.senders.AuthorizeSender(ctx, input.AccountID, input.From)
+	if err != nil {
+		return SubmitResult{}, ErrUnauthorizedSender
+	}
+
+	toHeaders, toEnvelope, err := normalizeAddressValues(input.To)
+	if err != nil {
+		return SubmitResult{}, ErrInvalidRecipient
+	}
+	ccHeaders, ccEnvelope, err := normalizeAddressValues(input.CC)
+	if err != nil {
+		return SubmitResult{}, ErrInvalidRecipient
+	}
+	_, bccEnvelope, err := normalizeAddressValues(input.BCC)
+	if err != nil {
+		return SubmitResult{}, ErrInvalidRecipient
+	}
+	recipients := uniqueAddresses(append(append(toEnvelope, ccEnvelope...), bccEnvelope...))
+	if len(recipients) == 0 {
+		return SubmitResult{}, ErrNoRecipients
+	}
+	if len(recipients) > s.maxRecipients {
+		return SubmitResult{}, ErrTooManyRecipients
+	}
+	if len(input.Subject) > 998 || len(input.InReplyTo) > 998 || len(input.References) > 4000 {
+		return SubmitResult{}, ErrInvalidMessage
+	}
+
+	now := s.now()
+	messageID, err := newInternetMessageID(s.domain)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("generate message id: %w", err)
+	}
+	buildAttachments := make([]domainmail.BuildAttachment, 0, len(input.Attachments))
+	for _, attachment := range input.Attachments {
+		buildAttachments = append(buildAttachments, domainmail.BuildAttachment{Filename: attachment.Filename, ContentType: attachment.ContentType, Content: attachment.Content})
+	}
+	raw, err := s.builder.Build(domainmail.BuildInput{
+		From: from, To: toHeaders, CC: ccHeaders, Subject: input.Subject, TextBody: input.TextBody,
+		Attachments: buildAttachments, MessageID: messageID, DateHeader: now.Format(time.RFC1123Z),
+		InReplyTo: strings.TrimSpace(input.InReplyTo), References: strings.TrimSpace(input.References),
+	})
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("build outbound message: %w", err)
+	}
+	if int64(len(raw)) > s.maxBytes {
+		return SubmitResult{}, ErrMessageTooLarge
+	}
+	parsed, err := s.parser.Parse(raw)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("parse generated outbound message: %w", err)
+	}
+	external, local, err := s.classifyRecipients(ctx, recipients)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	return s.signAndStore(ctx, StoredMessage{
+		SubmitterAccountID: input.AccountID,
+		SenderAddressID:    senderID,
+		EnvelopeSender:     from,
+		Parsed:             parsed,
+		RawMessage:         raw,
+		EnvelopeRecipients: recipients,
+		ExternalRecipients: external,
+		LocalDeliveries:    local,
+		HiddenRecipients:   append([]string(nil), bccEnvelope...),
+		SubmittedAt:        now,
+	})
+}
+
+func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, error) {
+	if strings.TrimSpace(input.AccountID) == "" {
+		return SubmitResult{}, ErrUnauthorizedSender
+	}
+	if int64(len(input.RawMessage)) > s.maxBytes {
+		return SubmitResult{}, ErrMessageTooLarge
+	}
+	recipients := make([]string, 0, len(input.Recipients))
+	for _, recipient := range input.Recipients {
+		canonical, err := addressing.NormalizeMailbox(recipient)
+		if err != nil {
+			return SubmitResult{}, ErrInvalidRecipient
+		}
+		recipients = append(recipients, canonical)
+	}
+	recipients = uniqueAddresses(recipients)
+	if len(recipients) == 0 {
+		return SubmitResult{}, ErrNoRecipients
+	}
+	if len(recipients) > s.maxRecipients {
+		return SubmitResult{}, ErrTooManyRecipients
+	}
+
+	parsed, err := s.parser.Parse(input.RawMessage)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("parse submitted message: %w", ErrInvalidMessage)
+	}
+
+	var senderID, envelopeSender string
+	if strings.TrimSpace(input.EnvelopeSender) == "" {
+		from, err := singleFromMailbox(parsed.FromHeader)
+		if err != nil {
+			return SubmitResult{}, err
+		}
+		senderID, _, err = s.senders.AuthorizeSender(ctx, input.AccountID, from)
+		if err != nil {
+			return SubmitResult{}, ErrUnauthorizedSender
+		}
+		// Preserve the authenticated submission's null reverse-path. The From
+		// header still has to name exactly one address authorized for the account.
+		envelopeSender = ""
+	} else {
+		var err error
+		senderID, envelopeSender, err = s.senders.AuthorizeSender(ctx, input.AccountID, input.EnvelopeSender)
+		if err != nil {
+			return SubmitResult{}, ErrUnauthorizedSender
+		}
+		if err := requireAuthorizedFromHeader(parsed.FromHeader, envelopeSender); err != nil {
+			return SubmitResult{}, err
+		}
+	}
+	if containsHeader(input.RawMessage, "bcc") {
+		return SubmitResult{}, fmt.Errorf("%w: submitted messages must not contain a Bcc header", ErrInvalidMessage)
+	}
+
+	external, local, err := s.classifyRecipients(ctx, recipients)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	return s.signAndStore(ctx, StoredMessage{
+		SubmitterAccountID: input.AccountID,
+		SenderAddressID:    senderID,
+		EnvelopeSender:     envelopeSender,
+		Parsed:             parsed,
+		RawMessage:         append([]byte(nil), input.RawMessage...),
+		EnvelopeRecipients: recipients,
+		ExternalRecipients: external,
+		LocalDeliveries:    local,
+		SubmittedAt:        s.now(),
+	})
+}
+
+func (s *Service) classifyRecipients(ctx context.Context, recipients []string) ([]string, []routing.MailboxDelivery, error) {
+	external := make([]string, 0, len(recipients))
+	resolvedLocal := make([]routing.ResolvedRecipient, 0, len(recipients))
+	for _, recipient := range recipients {
+		_, domain, _, err := addressing.ParseAddress(recipient)
+		if err != nil {
+			return nil, nil, ErrInvalidRecipient
+		}
+		if domain != s.domain {
+			external = append(external, recipient)
+			continue
+		}
+		resolved, err := s.router.ResolveRecipient(ctx, recipient)
+		if err != nil {
+			if isRoutingRecipientError(err) {
+				return nil, nil, ErrRecipientRejected
+			}
+			return nil, nil, fmt.Errorf("resolve local recipient %q: %w", recipient, err)
+		}
+		resolvedLocal = append(resolvedLocal, resolved)
+	}
+	return external, routing.BuildMailboxDeliveries(resolvedLocal), nil
+}
+
+func isRoutingRecipientError(err error) bool {
+	return errors.Is(err, routing.ErrRecipientNotLocal) ||
+		errors.Is(err, routing.ErrRecipientNotFound) ||
+		errors.Is(err, routing.ErrRecipientDisabled) ||
+		errors.Is(err, routing.ErrRecipientUnavailable)
+}
+
+func (s *Service) signAndStore(ctx context.Context, stored StoredMessage) (SubmitResult, error) {
+	traceID, err := newTraceID()
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("generate trace id: %w", err)
+	}
+	stored.TraceID = traceID
+	if s.signer != nil {
+		stored.RawMessage, err = s.signer.Sign(stored.RawMessage)
+		if err != nil {
+			return SubmitResult{}, fmt.Errorf("sign outbound message: %w", err)
+		}
+	}
+	if int64(len(stored.RawMessage)) > s.maxBytes {
+		return SubmitResult{}, ErrMessageTooLarge
+	}
+	result, err := s.repo.StoreOutbound(ctx, stored)
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("store outbound message: %w", err)
+	}
+	return result, nil
+}
+
+func normalizeAddressValues(values []string) ([]string, []string, error) {
+	var headers []string
+	var envelope []string
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		parsed, err := mail.ParseAddressList(value)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, addr := range parsed {
+			canonical, err := addressing.NormalizeMailbox(addr.Address)
+			if err != nil {
+				return nil, nil, err
+			}
+			addr.Address = canonical
+			headers = append(headers, addr.String())
+			envelope = append(envelope, canonical)
+		}
+	}
+	return headers, envelope, nil
+}
+
+func uniqueAddresses(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		key := strings.ToLower(value)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, value)
+	}
+	return out
+}
+
+func requireAuthorizedFromHeader(fromHeader, envelopeSender string) error {
+	from, err := singleFromMailbox(fromHeader)
+	if err != nil || !strings.EqualFold(from, envelopeSender) {
+		return fmt.Errorf("%w: From header must match authenticated envelope sender", ErrUnauthorizedSender)
+	}
+	return nil
+}
+
+func singleFromMailbox(fromHeader string) (string, error) {
+	addresses, err := mail.ParseAddressList(fromHeader)
+	if err != nil || len(addresses) != 1 {
+		return "", fmt.Errorf("%w: From header must contain exactly one mailbox", ErrInvalidSender)
+	}
+	from, err := addressing.NormalizeMailbox(addresses[0].Address)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid From mailbox", ErrInvalidSender)
+	}
+	return from, nil
+}
+
+func containsHeader(raw []byte, name string) bool {
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	headers, _, _ := strings.Cut(text, "\n\n")
+	for _, line := range strings.Split(headers, "\n") {
+		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
+			continue
+		}
+		field, _, ok := strings.Cut(line, ":")
+		if ok && strings.EqualFold(strings.TrimSpace(field), name) {
+			return true
+		}
+	}
+	return false
+}
+
+func newTraceID() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return "msg_" + hex.EncodeToString(raw), nil
+}
+
+func newInternetMessageID(domain string) (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return "<" + hex.EncodeToString(raw) + "@" + domain + ">", nil
+}

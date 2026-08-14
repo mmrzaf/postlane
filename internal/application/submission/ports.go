@@ -1,0 +1,33 @@
+package submission
+
+import (
+	"context"
+
+	"postlane/internal/application/routing"
+	"postlane/internal/domain/mail"
+)
+
+type SenderAuthorizer interface {
+	ListSenders(ctx context.Context, accountID string) ([]SenderIdentity, error)
+	AuthorizeSender(ctx context.Context, accountID, address string) (senderAddressID string, canonicalAddress string, err error)
+}
+
+type RecipientRouter interface {
+	ResolveRecipient(ctx context.Context, address string) (routing.ResolvedRecipient, error)
+}
+
+type Repository interface {
+	StoreOutbound(ctx context.Context, message StoredMessage) (SubmitResult, error)
+}
+
+type MessageBuilder interface {
+	Build(input mail.BuildInput) ([]byte, error)
+}
+
+type MessageParser interface {
+	Parse(raw []byte) (mail.Parsed, error)
+}
+
+type MessageSigner interface {
+	Sign(raw []byte) ([]byte, error)
+}
