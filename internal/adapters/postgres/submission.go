@@ -1,0 +1,326 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"postlane/internal/application/routing"
+	"postlane/internal/application/submission"
+	"postlane/internal/domain/addressing"
+)
+
+type SubmissionRepository struct {
+	pool   *pgxpool.Pool
+	domain string
+}
+
+func NewSubmissionRepository(pool *pgxpool.Pool, domain string) *SubmissionRepository {
+	return &SubmissionRepository{pool: pool, domain: domain}
+}
+
+func (r *SubmissionRepository) ListSenders(ctx context.Context, accountID string) ([]submission.SenderIdentity, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT a.local_part, aa.is_default_sender
+		FROM accounts ac
+		JOIN account_addresses aa ON aa.account_id = ac.id
+		JOIN addresses a ON a.id = aa.address_id
+		WHERE ac.id = $1::uuid
+		  AND ac.status = 'active'
+		  AND a.enabled = TRUE
+		  AND aa.can_send = TRUE
+		ORDER BY aa.is_default_sender DESC, a.local_part
+	`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("query sender identities: %w", err)
+	}
+	defer rows.Close()
+
+	var senders []submission.SenderIdentity
+	for rows.Next() {
+		var sender submission.SenderIdentity
+		if err := rows.Scan(&sender.LocalPart, &sender.Default); err != nil {
+			return nil, fmt.Errorf("scan sender identity: %w", err)
+		}
+		sender.Address = sender.LocalPart + "@" + r.domain
+		senders = append(senders, sender)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sender identities: %w", err)
+	}
+	return senders, nil
+}
+
+func (r *SubmissionRepository) AuthorizeSender(ctx context.Context, accountID, address string) (string, string, error) {
+	localPart, canonical, err := addressing.ParseOwnedAddress(address, r.domain)
+	if err != nil {
+		return "", "", submission.ErrUnauthorizedSender
+	}
+	var addressID string
+	err = r.pool.QueryRow(ctx, `
+		SELECT a.id::text
+		FROM accounts ac
+		JOIN account_addresses aa ON aa.account_id = ac.id
+		JOIN addresses a ON a.id = aa.address_id
+		WHERE ac.id = $1::uuid
+		  AND ac.status = 'active'
+		  AND a.local_part = $2
+		  AND a.enabled = TRUE
+		  AND aa.can_send = TRUE
+	`, accountID, localPart).Scan(&addressID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", submission.ErrUnauthorizedSender
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("authorize sender: %w", err)
+	}
+	return addressID, canonical, nil
+}
+
+func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submission.StoredMessage) (submission.SubmitResult, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return submission.SubmitResult{}, fmt.Errorf("begin outbound storage: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := validateOutboundStateTx(ctx, tx, stored); err != nil {
+		return submission.SubmitResult{}, err
+	}
+
+	var messageDate any
+	if stored.Parsed.Date != nil {
+		messageDate = *stored.Parsed.Date
+	}
+	var messageID string
+	err = tx.QueryRow(ctx, `
+		INSERT INTO messages (
+			trace_id, direction, internet_message_id, envelope_sender, from_header, reply_to_header,
+			subject, text_body, html_body, raw_message, size_bytes, parse_error,
+			message_date, received_at, sent_at, submitted_by_account_id, sender_address_id
+		)
+		VALUES (
+			$1, 'outbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10, '',
+			$11, $12, $12, $13::uuid, $14::uuid
+		)
+		RETURNING id::text
+	`,
+		stored.TraceID,
+		stored.Parsed.InternetMessageID,
+		stored.EnvelopeSender,
+		stored.Parsed.FromHeader,
+		stored.Parsed.ReplyToHeader,
+		stored.Parsed.Subject,
+		stored.Parsed.TextBody,
+		stored.Parsed.HTMLBody,
+		stored.RawMessage,
+		int64(len(stored.RawMessage)),
+		messageDate,
+		stored.SubmittedAt,
+		stored.SubmitterAccountID,
+		stored.SenderAddressID,
+	).Scan(&messageID)
+	if err != nil {
+		return submission.SubmitResult{}, fmt.Errorf("insert outbound message: %w", err)
+	}
+
+	for _, address := range stored.EnvelopeRecipients {
+		if err := insertRecipientTx(ctx, tx, messageID, "envelope", address); err != nil {
+			return submission.SubmitResult{}, err
+		}
+	}
+	for _, recipient := range stored.Parsed.Recipients {
+		if recipient.Address == "" || len(recipient.Address) > 998 {
+			continue
+		}
+		if err := insertRecipientTx(ctx, tx, messageID, string(recipient.Type), recipient.Address); err != nil {
+			return submission.SubmitResult{}, err
+		}
+	}
+	for _, address := range stored.HiddenRecipients {
+		if err := insertRecipientTx(ctx, tx, messageID, "bcc", address); err != nil {
+			return submission.SubmitResult{}, err
+		}
+	}
+
+	for _, attachment := range stored.Parsed.Attachments {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO attachments (message_id, filename, content_type, content_id, disposition, size_bytes, content)
+			VALUES ($1::uuid, $2, $3, $4, $5, $6, $7)
+		`, messageID, attachment.Filename, attachment.ContentType, attachment.ContentID, attachment.Disposition, int64(len(attachment.Content)), attachment.Content); err != nil {
+			return submission.SubmitResult{}, fmt.Errorf("insert outbound attachment: %w", err)
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO mailbox_messages (
+			account_id, message_id, folder, delivery_address_id, envelope_recipient,
+			sender_address_id, is_read
+		)
+		VALUES ($1::uuid, $2::uuid, 'sent', NULL, NULL, $3::uuid, TRUE)
+	`, stored.SubmitterAccountID, messageID, stored.SenderAddressID); err != nil {
+		return submission.SubmitResult{}, fmt.Errorf("insert sent mailbox copy: %w", err)
+	}
+
+	for _, delivery := range stored.LocalDeliveries {
+		var addressID any
+		if delivery.DeliveryAddressID != "" {
+			addressID = delivery.DeliveryAddressID
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO mailbox_messages (
+				account_id, message_id, folder, delivery_address_id, envelope_recipient, is_read
+			)
+			VALUES ($1::uuid, $2::uuid, 'inbox', $3::uuid, $4, FALSE)
+		`, delivery.AccountID, messageID, addressID, delivery.EnvelopeRecipient); err != nil {
+			return submission.SubmitResult{}, fmt.Errorf("insert local mailbox delivery: %w", err)
+		}
+	}
+
+	recipients := append([]string(nil), stored.ExternalRecipients...)
+	sort.Slice(recipients, func(i, j int) bool { return strings.ToLower(recipients[i]) < strings.ToLower(recipients[j]) })
+	for _, recipient := range recipients {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO delivery_jobs (message_id, recipient, status, next_attempt_at)
+			VALUES ($1::uuid, $2, 'pending', $3)
+		`, messageID, recipient, stored.SubmittedAt); err != nil {
+			return submission.SubmitResult{}, fmt.Errorf("insert delivery job: %w", err)
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return submission.SubmitResult{}, fmt.Errorf("commit outbound message: %w", err)
+	}
+	return submission.SubmitResult{MessageID: messageID, TraceID: stored.TraceID, RecipientCount: len(stored.EnvelopeRecipients)}, nil
+}
+
+type outboundAssignmentRequirement struct {
+	accountID  string
+	addressID  string
+	canSend    bool
+	canReceive bool
+}
+
+func validateOutboundStateTx(ctx context.Context, tx pgx.Tx, stored submission.StoredMessage) error {
+	accountIDs := map[string]struct{}{stored.SubmitterAccountID: {}}
+	addressIDs := map[string]struct{}{stored.SenderAddressID: {}}
+	requirements := map[[2]string]outboundAssignmentRequirement{}
+
+	senderKey := [2]string{stored.SubmitterAccountID, stored.SenderAddressID}
+	requirements[senderKey] = outboundAssignmentRequirement{
+		accountID: stored.SubmitterAccountID, addressID: stored.SenderAddressID, canSend: true,
+	}
+	for _, delivery := range stored.LocalDeliveries {
+		accountIDs[delivery.AccountID] = struct{}{}
+		if delivery.DeliveryAddressID == "" { // catch-all targets an account directly.
+			continue
+		}
+		addressIDs[delivery.DeliveryAddressID] = struct{}{}
+		key := [2]string{delivery.AccountID, delivery.DeliveryAddressID}
+		requirement := requirements[key]
+		requirement.accountID = delivery.AccountID
+		requirement.addressID = delivery.DeliveryAddressID
+		requirement.canReceive = true
+		requirements[key] = requirement
+	}
+
+	for _, accountID := range sortedSet(accountIDs) {
+		var active bool
+		if err := tx.QueryRow(ctx, `
+			SELECT status = 'active'
+			FROM accounts
+			WHERE id = $1::uuid
+			FOR SHARE
+		`, accountID).Scan(&active); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				if accountID == stored.SubmitterAccountID {
+					return submission.ErrUnauthorizedSender
+				}
+				return routing.ErrRecipientUnavailable
+			}
+			return fmt.Errorf("lock outbound account: %w", err)
+		}
+		if !active {
+			if accountID == stored.SubmitterAccountID {
+				return submission.ErrUnauthorizedSender
+			}
+			return routing.ErrRecipientUnavailable
+		}
+	}
+
+	for _, addressID := range sortedSet(addressIDs) {
+		var enabled bool
+		if err := tx.QueryRow(ctx, `
+			SELECT enabled
+			FROM addresses
+			WHERE id = $1::uuid
+			FOR SHARE
+		`, addressID).Scan(&enabled); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				if addressID == stored.SenderAddressID {
+					return submission.ErrUnauthorizedSender
+				}
+				return routing.ErrRecipientUnavailable
+			}
+			return fmt.Errorf("lock outbound address: %w", err)
+		}
+		if !enabled {
+			if addressID == stored.SenderAddressID {
+				return submission.ErrUnauthorizedSender
+			}
+			return routing.ErrRecipientDisabled
+		}
+	}
+
+	keys := make([][2]string, 0, len(requirements))
+	for key := range requirements {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i][0] == keys[j][0] {
+			return keys[i][1] < keys[j][1]
+		}
+		return keys[i][0] < keys[j][0]
+	})
+	for _, key := range keys {
+		requirement := requirements[key]
+		var canSend, canReceive bool
+		if err := tx.QueryRow(ctx, `
+			SELECT can_send, can_receive
+			FROM account_addresses
+			WHERE account_id = $1::uuid AND address_id = $2::uuid
+			FOR SHARE
+		`, requirement.accountID, requirement.addressID).Scan(&canSend, &canReceive); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				if requirement.canSend {
+					return submission.ErrUnauthorizedSender
+				}
+				return routing.ErrRecipientUnavailable
+			}
+			return fmt.Errorf("lock outbound assignment: %w", err)
+		}
+		if requirement.canSend && !canSend {
+			return submission.ErrUnauthorizedSender
+		}
+		if requirement.canReceive && !canReceive {
+			return routing.ErrRecipientUnavailable
+		}
+	}
+	return nil
+}
+
+func sortedSet(values map[string]struct{}) []string {
+	result := make([]string, 0, len(values))
+	for value := range values {
+		if value != "" {
+			result = append(result, value)
+		}
+	}
+	sort.Strings(result)
+	return result
+}
