@@ -1,0 +1,48 @@
+{{define "mailbox"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · {{.Domain}}</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "sidebar" .}}
+    <main class="main-panel">
+      <header class="mail-header">
+        <div><p class="eyebrow">Mailbox</p><h1>{{folderTitle .Folder}}</h1></div>
+        <form class="search" method="get" action="/mail/{{.Folder}}">
+          <input type="search" name="q" value="{{.Query}}" placeholder="Search mail" aria-label="Search mail">
+        </form>
+      </header>
+
+      <section class="mail-list" aria-label="Messages">
+        {{if .Page.Messages}}
+          {{range .Page.Messages}}
+          <article class="mail-row {{if not .IsRead}}unread{{end}}">
+            <a class="mail-row-link" href="/messages/{{.MailboxID}}">
+              <div class="sender-line"><strong>{{if .Correspondent}}{{.Correspondent}}{{else}}Unknown correspondent{{end}}</strong><time>{{formatTime .ReceivedAt}}</time></div>
+              <div class="subject-line"><span>{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>{{if .HasAttachment}}<small>Attachment</small>{{end}}</div>
+              <p>{{if .Preview}}{{.Preview}}{{else}}No text preview{{end}}</p>
+            </a>
+          </article>
+          {{end}}
+        {{else}}
+          <div class="empty-state"><h2>No messages here</h2><p>{{if .Query}}Nothing matched “{{.Query}}”.{{else}}This folder is empty.{{end}}</p></div>
+        {{end}}
+      </section>
+
+      {{if or .PrevURL .NextURL}}
+      <nav class="pagination" aria-label="Pagination">
+        {{if .PrevURL}}<a href="{{.PrevURL}}">← Newer</a>{{else}}<span></span>{{end}}
+        <span>Page {{.PageNumber}}</span>
+        {{if .NextURL}}<a href="{{.NextURL}}">Older →</a>{{end}}
+      </nav>
+      {{end}}
+    </main>
+  </div>
+</body>
+</html>
+{{end}}

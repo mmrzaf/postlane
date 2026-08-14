@@ -1,0 +1,86 @@
+{{define "message"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · {{.Domain}}</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "sidebar" .}}
+    <main class="main-panel message-panel">
+      <header class="message-toolbar">
+        <a class="back-link" href="/mail/{{.Message.Folder}}">← {{folderTitle .Message.Folder}}</a>
+        <div class="toolbar-actions">
+          <a class="secondary" href="/compose?reply={{.Message.MailboxID}}">Reply</a>
+          <a class="secondary" href="/compose?reply_all={{.Message.MailboxID}}">Reply all</a>
+          <a class="secondary" href="/compose?forward={{.Message.MailboxID}}">Forward</a>
+          <form method="post" action="/messages/{{.Message.MailboxID}}/star">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="/messages/{{.Message.MailboxID}}">
+            <input type="hidden" name="starred" value="{{if .Message.IsStarred}}false{{else}}true{{end}}">
+            <button class="secondary" type="submit">{{if .Message.IsStarred}}Unstar{{else}}Star{{end}}</button>
+          </form>
+          {{if ne .Message.Folder "archive"}}
+          <form method="post" action="/messages/{{.Message.MailboxID}}/move">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="folder" value="archive"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
+            <button class="secondary" type="submit">Archive</button>
+          </form>
+          {{end}}
+          {{if ne .Message.Folder "spam"}}
+          <form method="post" action="/messages/{{.Message.MailboxID}}/move">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="folder" value="spam"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
+            <button class="secondary" type="submit">Spam</button>
+          </form>
+          {{end}}
+          {{if ne .Message.Folder "trash"}}
+          <form method="post" action="/messages/{{.Message.MailboxID}}/delete">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
+            <button class="danger" type="submit">Trash</button>
+          </form>
+          {{end}}
+        </div>
+      </header>
+
+      <article class="message-card">
+        <header class="message-head">
+          <h1>{{if .Message.Subject}}{{.Message.Subject}}{{else}}(no subject){{end}}</h1>
+          <div class="message-meta">
+            <div><strong>{{if .Message.From}}{{.Message.From}}{{else}}{{.Message.EnvelopeSender}}{{end}}</strong>{{if .Message.EnvelopeRecipient}}<span>to {{.Message.EnvelopeRecipient}}</span>{{else}}<span>sent message</span>{{end}}</div>
+            <time>{{formatTime .Message.ReceivedAt}}</time>
+          </div>
+          {{if .Message.Recipients}}
+          <details class="recipient-details"><summary>Message recipients</summary>
+            <ul>{{range .Message.Recipients}}<li><b>{{.Type}}</b> {{.Address}}</li>{{end}}</ul>
+          </details>
+          {{end}}
+        </header>
+
+        {{if .Message.TextBody}}
+        <div class="message-body"><pre>{{.Message.TextBody}}</pre></div>
+        {{else if not .Message.HTMLBody}}
+        <div class="message-body muted">This message has no readable text body.</div>
+        {{end}}
+
+        {{if .Message.HTMLBody}}
+        <details class="html-version">
+          <summary>View HTML version</summary>
+          <p>Remote resources and scripts are blocked.</p>
+          <iframe sandbox="" referrerpolicy="no-referrer" src="/messages/{{.Message.MailboxID}}/html" title="HTML email"></iframe>
+        </details>
+        {{end}}
+
+        {{if .Message.Attachments}}
+        <section class="attachments"><h2>Attachments</h2>
+          <div class="attachment-list">{{range .Message.Attachments}}
+            <a href="/attachments/{{.ID}}"><span>{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span><small>{{formatBytes .SizeBytes}}</small></a>
+          {{end}}</div>
+        </section>
+        {{end}}
+      </article>
+    </main>
+  </div>
+</body>
+</html>
+{{end}}

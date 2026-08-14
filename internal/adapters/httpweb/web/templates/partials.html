@@ -1,0 +1,25 @@
+{{define "sidebar"}}
+<aside class="sidebar">
+  <a class="brand-lockup sidebar-brand" href="/mail/inbox">
+    <div class="brand-mark">P</div>
+    <div><strong>Postlane</strong><span>{{.Domain}}</span></div>
+  </a>
+  <a class="compose-button" href="/compose">Compose</a>
+  <nav class="folders" aria-label="Mail folders">
+    <a class="{{if eq .Folder "inbox"}}active{{end}}" href="/mail/inbox"><span>Inbox</span><b>{{count .Counts "inbox"}}</b></a>
+    <a class="{{if eq .Folder "archive"}}active{{end}}" href="/mail/archive"><span>Archive</span><b>{{count .Counts "archive"}}</b></a>
+    <a class="{{if eq .Folder "spam"}}active{{end}}" href="/mail/spam"><span>Spam</span><b>{{count .Counts "spam"}}</b></a>
+    <a class="{{if eq .Folder "trash"}}active{{end}}" href="/mail/trash"><span>Trash</span><b>{{count .Counts "trash"}}</b></a>
+    <a class="{{if eq .Folder "sent"}}active{{end}}" href="/mail/sent"><span>Sent</span><b>{{count .Counts "sent"}}</b></a>
+      {{if .IsAdmin}}<a href="/admin"><span>Admin</span></a>{{end}}
+  </nav>
+  <div class="account-card">
+    <div class="avatar">{{initial .DisplayName}}</div>
+    <div class="account-copy"><strong>{{.DisplayName}}</strong><span>{{.Username}}</span></div>
+    <form method="post" action="/logout">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <button class="text-button" type="submit">Sign out</button>
+    </form>
+  </div>
+</aside>
+{{end}}
