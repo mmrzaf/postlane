@@ -1,6 +1,5 @@
 .git
 .gitignore
-.postlane-ci.env
 .env
 .env.*
 bin
