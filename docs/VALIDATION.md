@@ -131,7 +131,7 @@ Do not switch an important MX until all of the following are true:
 
 - automated release gate green;
 - immutable image identified by tag/digest;
-- external PostgreSQL TLS verified;
+- external PostgreSQL connectivity and the chosen transport-security mode verified;
 - backup + successful restore proven;
 - administrator MFA enabled and recovery stored offline;
 - inbound/outbound TLS and DNS diagnostics green;

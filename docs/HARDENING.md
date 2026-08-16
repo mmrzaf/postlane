@@ -27,7 +27,7 @@ This checklist describes the supported standalone Postlane deployment.
 ## PostgreSQL
 
 - [ ] PostgreSQL is external to the Postlane container.
-- [ ] `sslmode=verify-full` is used.
+- [ ] PostgreSQL `sslmode` matches the deployment trust boundary; use `verify-full` across untrusted networks when certificate/hostname verification is available.
 - [ ] DB credentials are unique to Postlane and have no infrastructure-wide privileges.
 - [ ] Pool size fits the provider's connection budget.
 - [ ] Provider snapshots/PITR are enabled where available.

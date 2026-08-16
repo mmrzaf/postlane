@@ -27,7 +27,7 @@ Postlane is intentionally narrow: webmail is the mailbox client; IMAP, POP3, JMA
 Internet TCP/25 -----------------------> Postlane SMTP
 Application/SMTP client -- TLS :587 --> Postlane submission (optional)
 Browser HTTPS --> reverse proxy ------> Postlane HTTP on private/loopback port
-Postlane -----------------------------> external PostgreSQL over TLS
+Postlane -----------------------------> external PostgreSQL
 Postlane -- direct TCP/25 ------------> recipient MX servers
 ```
 
