@@ -20,6 +20,7 @@ import (
 	appdiagnostics "postlane/internal/application/diagnostics"
 	appidentity "postlane/internal/application/identity"
 	"postlane/internal/application/mailbox"
+	"postlane/internal/application/mfa"
 	"postlane/internal/application/operations"
 	"postlane/internal/application/submission"
 )
@@ -31,7 +32,6 @@ type Config struct {
 	ListenAddress     string
 	PublicOrigin      string
 	Domain            string
-	SecureCookies     bool
 	TrustedProxyCIDRs []netip.Prefix
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
@@ -41,11 +41,10 @@ type Config struct {
 	MaxHeaderBytes    int
 	MetricsToken      string
 	Hostname          string
-	OutboundMode      string
-	DKIMEnabled       bool
 	DKIMSelector      string
 	CatchAllEnabled   bool
 	CatchAllAccount   string
+	MailboxQuotaBytes int64
 }
 
 type Counter interface{ Inc(string) }
@@ -55,6 +54,7 @@ type Dependencies struct {
 	Mailbox     *mailbox.Service
 	Submission  *submission.Service
 	Identity    *appidentity.Service
+	MFA         *mfa.Service
 	Operations  *operations.Service
 	Diagnostics *appdiagnostics.Service
 	Credentials *abuse.CredentialGate
@@ -68,6 +68,7 @@ type Server struct {
 	mailbox     *mailbox.Service
 	submission  *submission.Service
 	identity    *appidentity.Service
+	mfa         *mfa.Service
 	operations  *operations.Service
 	diagnostics *appdiagnostics.Service
 	credentials *abuse.CredentialGate
@@ -85,14 +86,14 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, errors.New("http public origin is required")
 	}
 	origin, err := url.Parse(cfg.PublicOrigin)
-	if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") || origin.Host == "" || (origin.Path != "" && origin.Path != "/") || origin.RawQuery != "" || origin.Fragment != "" {
-		return nil, errors.New("http public origin must be an http(s) origin without path, query, or fragment")
+	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || (origin.Path != "" && origin.Path != "/") || origin.RawQuery != "" || origin.Fragment != "" {
+		return nil, errors.New("http public origin must be an https origin without credentials, path, query, or fragment")
 	}
 	cfg.PublicOrigin = strings.TrimRight(origin.String(), "/")
 	if strings.TrimSpace(cfg.Domain) == "" {
 		return nil, errors.New("mail domain is required")
 	}
-	if deps.Auth == nil || deps.Mailbox == nil || deps.Submission == nil || deps.Identity == nil || deps.Operations == nil || deps.Diagnostics == nil || deps.Credentials == nil || deps.Metrics == nil || deps.Logger == nil {
+	if deps.Auth == nil || deps.Mailbox == nil || deps.Submission == nil || deps.Identity == nil || deps.MFA == nil || deps.Operations == nil || deps.Diagnostics == nil || deps.Credentials == nil || deps.Metrics == nil || deps.Logger == nil {
 		return nil, errors.New("http dependencies are required")
 	}
 	if cfg.MaxMessageBytes < 1024 {
@@ -163,7 +164,7 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 
 	return &Server{
 		cfg: cfg, auth: deps.Auth, mailbox: deps.Mailbox, submission: deps.Submission,
-		identity: deps.Identity, operations: deps.Operations, diagnostics: deps.Diagnostics,
+		identity: deps.Identity, mfa: deps.MFA, operations: deps.Operations, diagnostics: deps.Diagnostics,
 		credentials: deps.Credentials, metrics: deps.Metrics, logger: deps.Logger,
 		templates: templates, static: http.FileServer(http.FS(staticFS)),
 	}, nil
@@ -228,6 +229,15 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("POST /messages/{id}/star", s.requireSession(s.csrf(http.HandlerFunc(s.handleSetStar))))
 	mux.Handle("POST /messages/{id}/move", s.requireSession(s.csrf(http.HandlerFunc(s.handleMove))))
 	mux.Handle("POST /messages/{id}/delete", s.requireSession(s.csrf(http.HandlerFunc(s.handleDelete))))
+	mux.Handle("GET /mail/trash/empty", s.requireSession(http.HandlerFunc(s.handleEmptyTrashConfirm)))
+	mux.Handle("POST /mail/trash/empty", s.requireSession(s.csrf(http.HandlerFunc(s.handleEmptyTrash))))
+	mux.Handle("GET /settings/security", s.requireSession(http.HandlerFunc(s.handleSecurity)))
+	mux.Handle("POST /settings/password", s.requireSession(s.csrf(http.HandlerFunc(s.handleChangePassword))))
+	mux.Handle("POST /settings/mfa/setup", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFASetup))))
+	mux.Handle("POST /settings/mfa/confirm", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFAConfirm))))
+	mux.Handle("POST /settings/mfa/disable", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFADisable))))
+	mux.Handle("POST /settings/sessions/revoke-all", s.requireSession(s.csrf(http.HandlerFunc(s.handleRevokeAllSessions))))
+	mux.Handle("POST /settings/sessions/{id}/revoke", s.requireSession(s.csrf(http.HandlerFunc(s.handleRevokeSession))))
 
 	adminGET := func(handler http.HandlerFunc) http.Handler { return s.requireSession(s.requireAdmin(handler)) }
 	adminPOST := func(handler http.HandlerFunc) http.Handler { return s.requireSession(s.requireAdmin(s.csrf(handler))) }

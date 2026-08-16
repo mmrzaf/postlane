@@ -15,6 +15,7 @@ type loginPageData struct {
 	CSRF   string
 	Next   string
 	Error  string
+	Notice string
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
@@ -25,19 +26,27 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	next := safeRelative(r.URL.Query().Get("next"), "/mail/inbox")
-	s.render(w, http.StatusOK, "login", loginPageData{
+	data := loginPageData{
 		Title: "Sign in", Domain: s.cfg.Domain, CSRF: s.ensureCSRFCookie(w, r), Next: next,
-	})
+	}
+	if r.URL.Query().Get("password_changed") == "1" {
+		data.Notice = "Password changed. Sign in again with your new password."
+	}
+	if r.URL.Query().Get("mfa_disabled") == "1" {
+		data.Notice = "Two-factor authentication was disabled. Sign in again."
+	}
+	s.render(w, http.StatusOK, "login", data)
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(r.Form.Get("username"))
 	password := r.Form.Get("password")
+	secondFactor := strings.TrimSpace(r.Form.Get("second_factor"))
 	next := safeRelative(r.Form.Get("next"), "/mail/inbox")
 
 	clientIP := s.clientIP(r)
 	credentialKey := clientIP + "|" + strings.ToLower(username)
-	if err := s.credentials.Allow(credentialKey); err != nil {
+	if err := s.credentials.Allow(clientIP, credentialKey); err != nil {
 		s.metric("login_rate_limited_total")
 		s.render(w, http.StatusTooManyRequests, "login", loginPageData{
 			Title: "Sign in", Domain: s.cfg.Domain, CSRF: s.ensureCSRFCookie(w, r), Next: next,
@@ -46,13 +55,22 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := s.auth.Login(r.Context(), username, password, r.UserAgent(), clientIP)
+	result, err := s.auth.Login(r.Context(), username, password, secondFactor, r.UserAgent(), clientIP)
 	if err != nil {
+		if errors.Is(err, appauth.ErrAuthenticationBusy) {
+			s.metric("login_password_capacity_total")
+			w.Header().Set("Retry-After", "5")
+			s.render(w, http.StatusServiceUnavailable, "login", loginPageData{
+				Title: "Sign in", Domain: s.cfg.Domain, CSRF: s.ensureCSRFCookie(w, r), Next: next,
+				Error: "Sign-in is temporarily busy. Try again in a few seconds.",
+			})
+			return
+		}
 		if errors.Is(err, appauth.ErrInvalidCredentials) {
 			s.metric("login_failure_total")
 			blocked := s.credentials.RecordFailure(credentialKey)
 			status := http.StatusUnauthorized
-			message := "The username or password is incorrect."
+			message := "The username, password, or authenticator code is incorrect."
 			if blocked {
 				status = http.StatusTooManyRequests
 				message = "Too many sign-in attempts. Try again later."
@@ -90,7 +108,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 
 func safeRelative(value, fallback string) string {
 	value = strings.TrimSpace(value)
-	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.ContainsAny(value, "\r\n") {
+	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.ContainsAny(value, "\\\r\n") {
 		return fallback
 	}
 	return value

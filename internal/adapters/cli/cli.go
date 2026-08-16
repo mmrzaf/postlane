@@ -11,9 +11,11 @@ import (
 	"text/tabwriter"
 	"time"
 
+	appauth "postlane/internal/application/auth"
 	appdiagnostics "postlane/internal/application/diagnostics"
 	appidentity "postlane/internal/application/identity"
 	"postlane/internal/application/maintenance"
+	"postlane/internal/application/mfa"
 	"postlane/internal/application/operations"
 	domainidentity "postlane/internal/domain/identity"
 	"postlane/internal/platform/buildinfo"
@@ -24,6 +26,8 @@ import (
 type Runtime struct {
 	Domain      string
 	Identity    *appidentity.Service
+	Auth        *appauth.Service
+	MFA         *mfa.Service
 	Operations  *operations.Service
 	Diagnostics *appdiagnostics.Service
 	Close       func()
@@ -197,7 +201,7 @@ func runAdmin(ctx context.Context, args []string, stdin *os.File, stdout, stderr
 
 func runAccount(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.Writer, deps Dependencies) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: postlane account <add|list|enable|disable|password>")
+		fmt.Fprintln(stderr, "usage: postlane account <add|list|enable|disable|password|mfa-reset>")
 		return 2
 	}
 
@@ -283,6 +287,31 @@ func runAccount(ctx context.Context, args []string, stdin *os.File, stdout, stde
 				return err
 			}
 			fmt.Fprintf(stdout, "updated password for %s\n", args[1])
+			return nil
+		})
+
+	case "mfa-reset":
+		if len(args) != 2 {
+			fmt.Fprintln(stderr, "usage: postlane account mfa-reset USERNAME")
+			return 2
+		}
+		return runWithRuntime(ctx, stderr, deps, func(rt *Runtime) error {
+			if rt.MFA == nil {
+				return errors.New("MFA service is unavailable")
+			}
+			account, err := rt.Identity.FindAccount(ctx, args[1])
+			if err != nil {
+				return err
+			}
+			if err := rt.MFA.Disable(ctx, account.ID); err != nil {
+				return err
+			}
+			if rt.Auth != nil {
+				if err := rt.Auth.RevokeAccountSessions(ctx, account.ID); err != nil {
+					return err
+				}
+			}
+			fmt.Fprintf(stdout, "reset two-factor authentication and revoked web sessions for %s\n", account.Username)
 			return nil
 		})
 	default:
@@ -747,6 +776,7 @@ Usage:
   postlane account enable USER
   postlane account disable USER
   postlane account password USER
+  postlane account mfa-reset USER
   postlane address add ADDRESS
   postlane address assign --account USER [--receive=true] [--send=true] [--default=false] ADDRESS
   postlane address unassign --account USER ADDRESS

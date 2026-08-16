@@ -11,7 +11,8 @@
     <a class="{{if eq .Folder "spam"}}active{{end}}" href="/mail/spam"><span>Spam</span><b>{{count .Counts "spam"}}</b></a>
     <a class="{{if eq .Folder "trash"}}active{{end}}" href="/mail/trash"><span>Trash</span><b>{{count .Counts "trash"}}</b></a>
     <a class="{{if eq .Folder "sent"}}active{{end}}" href="/mail/sent"><span>Sent</span><b>{{count .Counts "sent"}}</b></a>
-      {{if .IsAdmin}}<a href="/admin"><span>Admin</span></a>{{end}}
+    <a href="/settings/security"><span>Security</span></a>
+    {{if .IsAdmin}}<a href="/admin"><span>Admin</span></a>{{end}}
   </nav>
   <div class="account-card">
     <div class="avatar">{{initial .DisplayName}}</div>

@@ -26,6 +26,7 @@ type mailboxPageData struct {
 	PageNumber  int
 	PrevURL     string
 	NextURL     string
+	Notice      string
 }
 
 type messagePageData struct {
@@ -76,6 +77,14 @@ func (s *Server) handleMailbox(w http.ResponseWriter, r *http.Request) {
 		Title: folderTitle(folder), Domain: s.cfg.Domain, Username: session.Account.Username,
 		DisplayName: session.Account.DisplayName, IsAdmin: session.Account.Role == "admin", CSRF: s.ensureCSRFCookie(w, r), Folder: folder,
 		Counts: counts, Page: page, Query: query, PageNumber: pageNumber,
+	}
+	if folder == mailbox.FolderTrash {
+		switch r.URL.Query().Get("emptied") {
+		case "1":
+			data.Notice = "Trash emptied."
+		case "partial":
+			data.Notice = "A large Trash folder was partially emptied. Run Empty trash again to continue."
+		}
 	}
 	if pageNumber > 1 {
 		data.PrevURL = mailboxURL(folder, query, pageNumber-1)
@@ -185,11 +194,57 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	if err := s.mailbox.Delete(r.Context(), session.Account.ID, r.PathValue("id")); err != nil {
+	permanent, err := s.mailbox.Delete(r.Context(), session.Account.ID, r.PathValue("id"))
+	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, safeRelative(r.Form.Get("return_to"), "/mail/inbox"), http.StatusSeeOther)
+	fallback := "/mail/inbox"
+	if permanent {
+		fallback = "/mail/trash"
+	}
+	http.Redirect(w, r, safeRelative(r.Form.Get("return_to"), fallback), http.StatusSeeOther)
+}
+
+func (s *Server) handleEmptyTrashConfirm(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	counts, err := s.mailbox.Counts(r.Context(), session.Account.ID)
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	s.render(w, http.StatusOK, "empty-trash", mailboxPageData{
+		Title: "Empty trash", Domain: s.cfg.Domain, Username: session.Account.Username, DisplayName: session.Account.DisplayName,
+		IsAdmin: session.Account.Role == "admin", CSRF: s.ensureCSRFCookie(w, r), Folder: mailbox.FolderTrash, Counts: counts,
+	})
+}
+
+func (s *Server) handleEmptyTrash(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	// Use several bounded transactions rather than one unbounded delete. This
+	// keeps row locks and quota-accounting work predictable while still making
+	// the common user action empty the whole folder in one request.
+	const (
+		batchSize  = 500
+		maxBatches = 10
+	)
+	more := false
+	for i := 0; i < maxBatches; i++ {
+		_, batchMore, err := s.mailbox.EmptyTrash(r.Context(), session.Account.ID, batchSize)
+		if err != nil {
+			s.handleMailboxError(w, r, err)
+			return
+		}
+		more = batchMore
+		if !more {
+			break
+		}
+	}
+	target := "/mail/trash?emptied=1"
+	if more {
+		target = "/mail/trash?emptied=partial"
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther)
 }
 
 func (s *Server) handleMailboxError(w http.ResponseWriter, r *http.Request, err error) {

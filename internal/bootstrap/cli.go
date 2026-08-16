@@ -41,7 +41,7 @@ func RunCLI(ctx context.Context, args []string, stdin *os.File, stdout, stderr i
 				return nil, err
 			}
 			return &cli.Runtime{
-				Domain: app.Config.Mail.Domain, Identity: app.Identity, Operations: app.Operations, Diagnostics: app.Diagnostics, Close: app.Close,
+				Domain: app.Config.Mail.Domain, Identity: app.Identity, Auth: app.Auth, MFA: app.MFA, Operations: app.Operations, Diagnostics: app.Diagnostics, Close: app.Close,
 			}, nil
 		},
 		Migrate: func(ctx context.Context) error {

@@ -1,0 +1,117 @@
+{{define "security"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · {{.Domain}}</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "sidebar" .}}
+    <main class="main-panel security-panel">
+      <header class="mail-header"><div><p class="eyebrow">Account</p><h1>Security</h1></div></header>
+      {{if .Notice}}<div class="flash success">{{.Notice}}</div>{{end}}
+      {{if .Error}}<div class="flash error" role="alert">{{.Error}}</div>{{end}}
+
+      <section class="admin-card security-card">
+        <div class="card-head"><h2>Mailbox storage</h2></div>
+        <p><strong>{{formatBytes .StorageUsed}}</strong>{{if .StorageQuota}} of {{formatBytes .StorageQuota}}{{else}} · no configured mailbox limit{{end}}</p>
+        <p class="muted small">Trash still counts toward your quota until it is permanently deleted or expires.</p>
+      </section>
+
+      <section class="admin-card security-card">
+        <div class="card-head"><h2>Change password</h2></div>
+        <form class="admin-form" method="post" action="/settings/password">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <div class="form-grid">
+            <label class="wide">Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+            <label>New password<input type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+            <label>Confirm new password<input type="password" name="confirm_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+            <div class="form-action"><button class="primary" type="submit">Change password</button></div>
+          </div>
+        </form>
+      </section>
+
+      <section class="admin-card security-card">
+        <div class="card-head"><div><h2>Two-factor authentication</h2><small class="muted">Protect webmail and administration with an authenticator app.</small></div></div>
+        {{if .MFAEnabled}}
+          <p><strong>Enabled</strong> · {{.MFARecoveryLeft}} recovery codes remaining.</p>
+          {{if .MFARecoveryCodes}}
+          <div class="flash success">
+            <strong>Save these recovery codes now.</strong>
+            <p>Each code works once. Store them somewhere separate from this mailbox.</p>
+            <div class="recovery-codes">{{range .MFARecoveryCodes}}<code>{{.}}</code>{{end}}</div>
+          </div>
+          {{end}}
+          <form class="admin-form" method="post" action="/settings/mfa/disable">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <div class="form-grid">
+              <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+              <label>Authenticator or recovery code<input type="text" name="code" autocomplete="one-time-code" maxlength="32" required></label>
+              <div class="form-action"><button class="danger" type="submit">Disable two-factor authentication</button></div>
+            </div>
+          </form>
+        {{else}}
+          {{if .MFASetup}}
+          <div class="setup-secret">
+            <p><strong>1. Add this account to your authenticator.</strong></p>
+            <p class="muted small">Manual secret</p>
+            <code class="copy-value">{{.MFASetup.Secret}}</code>
+            <p class="muted small">Authenticator URI</p><code class="copy-value">{{.MFASetup.URI}}</code>
+            <p><strong>2. Enter the six-digit code to finish.</strong></p>
+          </div>
+          <form class="admin-form" method="post" action="/settings/mfa/confirm">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <div class="form-grid">
+              <label>Authenticator code<input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
+              <div class="form-action"><button class="primary" type="submit">Enable two-factor authentication</button></div>
+            </div>
+          </form>
+          {{else if .MFAPending}}
+          <p><strong>Setup is waiting for confirmation.</strong> Enter a current six-digit code from the authenticator you already added.</p>
+          <form class="admin-form" method="post" action="/settings/mfa/confirm">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <div class="form-grid">
+              <label>Authenticator code<input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
+              <div class="form-action"><button class="primary" type="submit">Enable two-factor authentication</button></div>
+            </div>
+          </form>
+          <details><summary>Restart setup</summary>
+            <form class="admin-form" method="post" action="/settings/mfa/setup">
+              <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+              <div class="form-grid"><label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label><div class="form-action"><button class="secondary" type="submit">Generate a new secret</button></div></div>
+            </form>
+          </details>
+          {{else}}
+          <p class="muted">Enabling two-factor authentication revokes other active web sessions. SMTP AUTH is disabled for MFA-enabled accounts; use a separate least-privilege sending account for applications that need SMTP submission.</p>
+          <form class="admin-form" method="post" action="/settings/mfa/setup">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <div class="form-grid">
+              <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+              <div class="form-action"><button class="primary" type="submit">Set up authenticator</button></div>
+            </div>
+          </form>
+          {{end}}
+        {{end}}
+      </section>
+
+      <section class="admin-card security-card">
+        <div class="card-head"><div><h2>Active sessions</h2><small class="muted">Revoke anything you do not recognize.</small></div>
+          <form method="post" action="/settings/sessions/revoke-all"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="danger" type="submit">Sign out everywhere</button></form>
+        </div>
+        <div class="session-list">
+          {{range .Sessions}}
+          <div class="session-row">
+            <div><strong>{{if eq .ID $.CurrentSessionID}}Current session{{else}}Session{{end}}</strong><span>{{if .RemoteIP}}{{.RemoteIP}}{{else}}Unknown IP{{end}} · last seen {{formatTime .LastSeenAt}}</span><small>{{if .UserAgent}}{{.UserAgent}}{{else}}Unknown client{{end}}</small></div>
+            <form method="post" action="/settings/sessions/{{.ID}}/revoke"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="secondary" type="submit">{{if eq .ID $.CurrentSessionID}}Sign out{{else}}Revoke{{end}}</button></form>
+          </div>
+          {{else}}<div class="empty-state"><p>No active sessions.</p></div>{{end}}
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
+{{end}}

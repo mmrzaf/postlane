@@ -21,12 +21,15 @@ import (
 	appauth "postlane/internal/application/auth"
 	appdelivery "postlane/internal/application/delivery"
 	appdiagnostics "postlane/internal/application/diagnostics"
+	"postlane/internal/application/housekeeping"
 	appidentity "postlane/internal/application/identity"
 	"postlane/internal/application/inbound"
 	"postlane/internal/application/inboundpolicy"
 	"postlane/internal/application/mailbox"
+	"postlane/internal/application/mfa"
 	"postlane/internal/application/operations"
 	"postlane/internal/application/routing"
+	appstorage "postlane/internal/application/storage"
 	"postlane/internal/application/submission"
 	"postlane/internal/platform/config"
 	"postlane/internal/platform/database"
@@ -34,6 +37,7 @@ import (
 	mailmime "postlane/internal/platform/mime"
 	"postlane/internal/platform/observability"
 	"postlane/internal/platform/password"
+	"postlane/internal/platform/secretbox"
 )
 
 // App is the single composition root. Domain/application packages never open
@@ -46,8 +50,10 @@ type App struct {
 	Auth            *appauth.Service
 	Inbound         *inbound.Service
 	Mailbox         *mailbox.Service
+	MFA             *mfa.Service
 	Submission      *submission.Service
 	Delivery        *appdelivery.Worker
+	Housekeeping    *housekeeping.Service
 	Abuse           *abuse.Gate
 	CredentialAbuse *abuse.CredentialGate
 	Operations      *operations.Service
@@ -84,6 +90,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	passwordParams.MemoryKiB = cfg.Password.MemoryKiB
 	passwordParams.Iterations = cfg.Password.Iterations
 	passwordParams.Parallelism = cfg.Password.Parallelism
+	passwordParams.MaxConcurrent = cfg.Password.MaxConcurrent
 	hasher, err := password.NewPasswordHasher(passwordParams)
 	if err != nil {
 		return fail(fmt.Errorf("create password hasher: %w", err))
@@ -95,8 +102,17 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		return fail(err)
 	}
 
+	mfaBox, err := secretbox.New(cfg.Security.MFAMasterKey)
+	if err != nil {
+		return fail(fmt.Errorf("configure MFA secret encryption: %w", err))
+	}
+	mfaService, err := mfa.NewService(postgres.NewMFARepository(pool), mfaBox, "Postlane")
+	if err != nil {
+		return fail(fmt.Errorf("create MFA service: %w", err))
+	}
+
 	sessionRepo := postgres.NewSessionRepository(pool)
-	authService, err := appauth.NewService(identityRepo, sessionRepo, hasher, cfg.HTTP.SessionTTL)
+	authService, err := appauth.NewService(identityRepo, sessionRepo, hasher, mfaService, cfg.HTTP.SessionTTL)
 	if err != nil {
 		return fail(fmt.Errorf("create authentication service: %w", err))
 	}
@@ -110,7 +126,12 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		return fail(fmt.Errorf("create message builder: %w", err))
 	}
 
-	inboundRepo := postgres.NewInboundRepository(pool)
+	storageLimits := appstorage.Limits{
+		MailboxQuotaBytes:         cfg.Storage.MailboxQuotaBytes,
+		MailboxSystemReserveBytes: cfg.Storage.MailboxSystemReserveBytes,
+		SystemMaxBytes:            cfg.Storage.SystemMaxBytes,
+	}
+	inboundRepo := postgres.NewInboundRepository(pool, storageLimits)
 	recipientRouter, err := routing.NewService(inboundRepo, routing.Options{
 		Domain:          cfg.Mail.Domain,
 		CatchAllEnabled: cfg.Mail.CatchAll.Enabled,
@@ -132,7 +153,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		return fail(fmt.Errorf("create reputation checker: %w", err))
 	}
 	inboundPolicy, err := inboundpolicy.NewService(authEngine, reputation, inboundpolicy.Options{
-		SpamThreshold: cfg.Security.SpamThreshold, DeferOnAuthTempError: cfg.Security.DeferOnAuthTempError,
+		LocalDomain: cfg.Mail.Domain, SpamThreshold: cfg.Security.SpamThreshold, DeferOnAuthTempError: cfg.Security.DeferOnAuthTempError,
 		EnforceDMARC: cfg.Security.EnforceDMARC, DNSBLScore: cfg.Security.DNSBLScore,
 		SPFFailScore: cfg.Security.SPFFailScore, SPFSoftFailScore: cfg.Security.SPFSoftFailScore,
 		DKIMFailScore: cfg.Security.DKIMFailScore, DMARCFailScore: cfg.Security.DMARCFailScore,
@@ -141,7 +162,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		return fail(fmt.Errorf("create inbound policy service: %w", err))
 	}
 	inboundService, err := inbound.NewService(recipientRouter, inboundRepo, parser, inboundPolicy, logger, inbound.Options{
-		MaxMessageBytes: cfg.Mail.MaxMessageBytes,
+		MaxMessageBytes: cfg.Mail.MaxMessageBytes, Hostname: cfg.Server.Hostname,
 	})
 	if err != nil {
 		return fail(fmt.Errorf("create inbound mail service: %w", err))
@@ -157,6 +178,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	}
 
 	credentialGate, err := abuse.NewCredentialGate(abuse.CredentialOptions{
+		SourceAttemptRate: cfg.Abuse.CredentialSourceAttemptRate, SourceAttemptWindow: cfg.Abuse.CredentialSourceAttemptWindow,
 		AttemptRate: cfg.Abuse.CredentialAttemptRate, AttemptWindow: cfg.Abuse.CredentialAttemptWindow,
 		FailureLimit: cfg.Abuse.CredentialFailureLimit, FailureWindow: cfg.Abuse.CredentialFailureWindow,
 		BlockDuration: cfg.Abuse.CredentialBlockDuration,
@@ -170,19 +192,16 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		return fail(fmt.Errorf("create mailbox service: %w", err))
 	}
 
-	var signer submission.MessageSigner
-	if cfg.DKIM.Enabled {
-		signer, err = dkim.NewSigner(dkim.Config{Domain: cfg.Mail.Domain, Selector: cfg.DKIM.Selector, PrivateKeyFile: cfg.DKIM.PrivateKeyFile})
-		if err != nil {
-			return fail(fmt.Errorf("create DKIM signer: %w", err))
-		}
-	} else {
-		logger.Warn("DKIM signing is disabled; direct internet delivery will have poor deliverability", "component", "submission")
+	signer, err := dkim.NewSigner(dkim.Config{Domain: cfg.Mail.Domain, Selector: cfg.DKIM.Selector, PrivateKeyFile: cfg.DKIM.PrivateKeyFile})
+	if err != nil {
+		return fail(fmt.Errorf("create DKIM signer: %w", err))
 	}
 
-	submissionRepo := postgres.NewSubmissionRepository(pool, cfg.Mail.Domain)
+	submissionRepo := postgres.NewSubmissionRepository(pool, cfg.Mail.Domain, storageLimits)
 	submissionService, err := submission.NewService(submissionRepo, submissionRepo, recipientRouter, builder, parser, signer, submission.Options{
 		Domain: cfg.Mail.Domain, MaxBytes: cfg.Mail.MaxMessageBytes, MaxRecipients: cfg.SMTP.Submission.MaxRecipients,
+		AccountMessageRate: cfg.Outbound.AccountMessageRate, AccountMessageWindow: cfg.Outbound.AccountMessageWindow,
+		AccountRecipientRate: cfg.Outbound.AccountRecipientRate, AccountRecipientWindow: cfg.Outbound.AccountRecipientWindow,
 	})
 	if err != nil {
 		return fail(fmt.Errorf("create submission service: %w", err))
@@ -194,24 +213,13 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		CommandTimeout: cfg.Outbound.CommandTimeout,
 		DataTimeout:    cfg.Outbound.DataTimeout,
 	}
-	var transport appdelivery.Transport
-	switch cfg.Outbound.Mode {
-	case "relay":
-		transport, err = smtpclient.NewRelayTransport(smtpclient.RelayConfig{
-			Config:     clientCfg,
-			Host:       cfg.Outbound.Relay.Host,
-			Port:       cfg.Outbound.Relay.Port,
-			Username:   cfg.Outbound.Relay.Username,
-			Password:   cfg.Outbound.Relay.Password,
-			RequireTLS: cfg.Outbound.Relay.RequireTLS,
-		})
-	case "direct":
-		transport, err = smtpclient.NewDirectTransport(clientCfg, net.DefaultResolver)
-	default:
-		err = fmt.Errorf("unsupported outbound mode %q", cfg.Outbound.Mode)
-	}
+	transport, err := smtpclient.NewDirectTransport(smtpclient.DirectConfig{
+		Config:             clientCfg,
+		MTASTSTimeout:      cfg.Outbound.MTASTSTimeout,
+		MTASTSCacheEntries: cfg.Outbound.MTASTSCacheEntries,
+	}, net.DefaultResolver, postgres.NewTransportSecurityRepository(pool))
 	if err != nil {
-		return fail(fmt.Errorf("create outbound transport: %w", err))
+		return fail(fmt.Errorf("create direct outbound transport: %w", err))
 	}
 
 	deliveryWorker, err := appdelivery.NewWorker(appdelivery.WorkerConfig{
@@ -222,9 +230,17 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		Lease:        cfg.Outbound.Lease,
 		MaxAttempts:  cfg.Outbound.MaxAttempts,
 		MaxAge:       cfg.Outbound.MaxAge,
-	}, postgres.NewDeliveryRepository(pool), transport, builder, logger)
+	}, postgres.NewDeliveryRepository(pool, storageLimits), transport, builder, logger)
 	if err != nil {
 		return fail(fmt.Errorf("create delivery worker: %w", err))
+	}
+
+	housekeepingService, err := housekeeping.NewService(postgres.NewHousekeepingRepository(pool), housekeeping.Config{
+		TrashRetention: cfg.Storage.TrashRetention, DeliveryHistoryRetention: cfg.Storage.DeliveryHistoryRetention,
+		Interval: cfg.Storage.JanitorInterval, BatchSize: cfg.Storage.JanitorBatchSize, MaxBatchesPerRun: 10,
+	}, logger)
+	if err != nil {
+		return fail(fmt.Errorf("create storage housekeeping service: %w", err))
 	}
 
 	operationsService, err := operations.NewService(postgres.NewOperationsRepository(pool), metrics, operationsruntime.NewLogSource(logs), startedAt)
@@ -248,7 +264,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	diagnosticProbe := diagnosticsadapter.NewProbe(cfg.Operations.DiagnosticTimeout)
 	diagnosticsService, err := appdiagnostics.NewService(inboundResolver, diagnosticProbe, diagnosticsadapter.DKIMInspector{}, appdiagnostics.Options{
 		Domain: cfg.Mail.Domain, Hostname: cfg.Server.Hostname,
-		DKIMEnabled: cfg.DKIM.Enabled, DKIMSelector: cfg.DKIM.Selector, DKIMPrivateKeyFile: cfg.DKIM.PrivateKeyFile,
+		DKIMSelector: cfg.DKIM.Selector, DKIMPrivateKeyFile: cfg.DKIM.PrivateKeyFile,
 		SMTPPort: cfg.Operations.DiagnosticSMTPPort, SubmissionEnabled: cfg.SMTP.Submission.Enabled,
 		SubmissionPort: cfg.Operations.DiagnosticSubmissionPort, HTTPSHost: publicURL.Hostname(), HTTPSPort: httpsPort,
 		HTTPSIsTLS: httpsIsTLS, Timeout: cfg.Operations.DiagnosticTimeout,
@@ -259,8 +275,8 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 
 	return &App{
 		Config: cfg, Logger: logger, DB: pool, Identity: identityService,
-		Auth: authService, Inbound: inboundService, Mailbox: mailboxService,
-		Submission: submissionService, Delivery: deliveryWorker, Abuse: abuseGate, CredentialAbuse: credentialGate,
+		Auth: authService, Inbound: inboundService, Mailbox: mailboxService, MFA: mfaService,
+		Submission: submissionService, Delivery: deliveryWorker, Housekeeping: housekeepingService, Abuse: abuseGate, CredentialAbuse: credentialGate,
 		Operations: operationsService, Diagnostics: diagnosticsService, Metrics: metrics, Logs: logs,
 	}, nil
 }

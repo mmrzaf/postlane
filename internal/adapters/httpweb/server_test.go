@@ -2,6 +2,7 @@ package httpweb
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -18,6 +19,7 @@ import (
 	appdiag "postlane/internal/application/diagnostics"
 	appidentity "postlane/internal/application/identity"
 	"postlane/internal/application/mailbox"
+	appmfa "postlane/internal/application/mfa"
 	"postlane/internal/application/operations"
 	"postlane/internal/application/routing"
 	"postlane/internal/application/submission"
@@ -25,6 +27,58 @@ import (
 	domainmail "postlane/internal/domain/mail"
 	"postlane/internal/platform/observability"
 )
+
+type webMFAProtector struct{}
+
+func (webMFAProtector) Seal(v []byte) ([]byte, error) { return append([]byte("sealed:"), v...), nil }
+func (webMFAProtector) Open(v []byte) ([]byte, error) {
+	if len(v) < 7 {
+		return nil, errors.New("invalid sealed value")
+	}
+	return append([]byte(nil), v[7:]...), nil
+}
+
+type webMFARepo struct {
+	record appmfa.Record
+	codes  [][]byte
+}
+
+func (r *webMFARepo) Find(context.Context, string) (appmfa.Record, error) {
+	if len(r.record.EncryptedSecret) == 0 {
+		return appmfa.Record{}, appmfa.ErrNotEnabled
+	}
+	return r.record, nil
+}
+func (r *webMFARepo) SavePending(_ context.Context, _ string, secret []byte, now time.Time) error {
+	if r.record.Enabled {
+		return appmfa.ErrAlreadyEnabled
+	}
+	r.record = appmfa.Record{EncryptedSecret: append([]byte(nil), secret...), CreatedAt: now}
+	r.codes = nil
+	return nil
+}
+func (r *webMFARepo) Enable(_ context.Context, _, _ string, hashes [][]byte, now time.Time) error {
+	r.record.Enabled = true
+	r.record.EnabledAt = &now
+	r.record.RecoveryLeft = len(hashes)
+	r.codes = hashes
+	return nil
+}
+func (r *webMFARepo) Disable(context.Context, string) error {
+	r.record = appmfa.Record{}
+	r.codes = nil
+	return nil
+}
+func (r *webMFARepo) ConsumeRecoveryCode(_ context.Context, _ string, hash []byte, _ time.Time) (bool, error) {
+	for i, candidate := range r.codes {
+		if string(candidate) == string(hash) {
+			r.codes = append(r.codes[:i], r.codes[i+1:]...)
+			r.record.RecoveryLeft = len(r.codes)
+			return true, nil
+		}
+	}
+	return false, nil
+}
 
 type webPasswordVerifier struct{}
 
@@ -45,8 +99,10 @@ func (r *webAuthRepo) FindCredentialsByUsername(_ context.Context, username stri
 	}
 	return r.credentials, nil
 }
-func (r *webAuthRepo) UpdatePasswordHash(context.Context, string, string) error { return nil }
-func (r *webAuthRepo) CreateSession(_ context.Context, s appauth.SessionRecord) error {
+func (r *webAuthRepo) UpdatePasswordHashIfCurrent(context.Context, string, string, string) error {
+	return nil
+}
+func (r *webAuthRepo) CreateSession(_ context.Context, s appauth.SessionRecord, _ string, _ bool) error {
 	r.sessions[string(s.TokenHash)] = s
 	return nil
 }
@@ -68,6 +124,24 @@ func (r *webAuthRepo) RevokeSessionsByAccountID(_ context.Context, accountID str
 		}
 	}
 	return nil
+}
+func (r *webAuthRepo) ListSessionsByAccountID(_ context.Context, accountID string, now time.Time) ([]appauth.SessionRecord, error) {
+	var out []appauth.SessionRecord
+	for _, session := range r.sessions {
+		if session.Account.ID == accountID && session.ExpiresAt.After(now) {
+			out = append(out, session)
+		}
+	}
+	return out, nil
+}
+func (r *webAuthRepo) RevokeSessionByIDAndAccountID(_ context.Context, accountID, sessionID string) error {
+	for key, session := range r.sessions {
+		if session.Account.ID == accountID && session.ID == sessionID {
+			delete(r.sessions, key)
+			return nil
+		}
+	}
+	return appauth.ErrSessionNotFound
 }
 func (r *webAuthRepo) DeleteExpiredSessions(context.Context, time.Time) error { return nil }
 
@@ -110,13 +184,13 @@ func (webMailboxRepo) ListMessages(_ context.Context, accountID string, opts mai
 	if accountID != "account-1" {
 		return mailbox.Page{}, mailbox.ErrMessageNotFound
 	}
-	return mailbox.Page{Messages: []mailbox.MessageSummary{{MailboxID: "mailbox-1", MessageID: "message-1", Correspondent: "Alice <alice@example.net>", Subject: "Hello", Preview: "Test message", Folder: opts.Folder, ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}}, Total: 1, Limit: opts.Limit, Offset: opts.Offset}, nil
+	return mailbox.Page{Messages: []mailbox.MessageSummary{{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", Correspondent: "Alice <alice@example.net>", Subject: "Hello", Preview: "Test message", Folder: opts.Folder, ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}}, Total: 1, Limit: opts.Limit, Offset: opts.Offset}, nil
 }
 func (webMailboxRepo) GetMessage(_ context.Context, accountID, mailboxID string) (mailbox.MessageDetail, error) {
-	if accountID != "account-1" || mailboxID != "mailbox-1" {
+	if accountID != "account-1" || mailboxID != "11111111-1111-4111-8111-111111111111" {
 		return mailbox.MessageDetail{}, mailbox.ErrMessageNotFound
 	}
-	return mailbox.MessageDetail{MailboxID: "mailbox-1", MessageID: "message-1", From: "Alice <alice@example.net>", Subject: "Hello", TextBody: "Plain body", HTMLBody: "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">", Folder: mailbox.FolderInbox, EnvelopeRecipient: "support@example.com", ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}, nil
+	return mailbox.MessageDetail{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", From: "Alice <alice@example.net>", Subject: "Hello", TextBody: "Plain body", HTMLBody: "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">", Folder: mailbox.FolderInbox, EnvelopeRecipient: "support@example.com", ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}, nil
 }
 func (webMailboxRepo) GetAttachment(context.Context, string, string) (mailbox.Attachment, error) {
 	return mailbox.Attachment{}, mailbox.ErrAttachmentNotFound
@@ -127,6 +201,11 @@ func (webMailboxRepo) FolderCounts(context.Context, string) (mailbox.FolderCount
 func (webMailboxRepo) SetRead(context.Context, string, string, bool) error               { return nil }
 func (webMailboxRepo) SetStarred(context.Context, string, string, bool) error            { return nil }
 func (webMailboxRepo) MoveMessage(context.Context, string, string, mailbox.Folder) error { return nil }
+func (webMailboxRepo) DeleteMessage(context.Context, string, string) (bool, error)       { return false, nil }
+func (webMailboxRepo) EmptyTrash(context.Context, string, int) (int, bool, error) {
+	return 0, false, nil
+}
+func (webMailboxRepo) StorageUsage(context.Context, string) (int64, error) { return 1024, nil }
 
 type webIdentityRepo struct{ account domainidentity.Account }
 
@@ -149,6 +228,9 @@ func (r *webIdentityRepo) SetAccountStatus(context.Context, string, domainidenti
 	return nil
 }
 func (r *webIdentityRepo) UpdatePasswordHash(context.Context, string, string) error { return nil }
+func (r *webIdentityRepo) UpdatePasswordHashAndRevokeSessions(context.Context, string, string) error {
+	return nil
+}
 func (r *webIdentityRepo) CreateAddress(context.Context, string) (domainidentity.Address, error) {
 	return domainidentity.Address{ID: "addr-1", LocalPart: "alice", Enabled: true}, nil
 }
@@ -214,7 +296,7 @@ func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 	t.Helper()
 	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
 	authRepo := &webAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret-password"}, sessions: map[string]appauth.SessionRecord{}}
-	authService, err := appauth.NewService(authRepo, authRepo, webPasswordVerifier{}, 24*time.Hour)
+	authService, err := appauth.NewService(authRepo, authRepo, webPasswordVerifier{}, nil, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,11 +308,15 @@ func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	credentialGate, err := abuse.NewCredentialGate(abuse.CredentialOptions{AttemptRate: 100, AttemptWindow: time.Minute, FailureLimit: 10, FailureWindow: time.Minute, BlockDuration: time.Minute})
+	credentialGate, err := abuse.NewCredentialGate(abuse.CredentialOptions{SourceAttemptRate: 1000, SourceAttemptWindow: time.Minute, AttemptRate: 100, AttemptWindow: time.Minute, FailureLimit: 10, FailureWindow: time.Minute, BlockDuration: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
 	identityService, err := appidentity.NewService(&webIdentityRepo{account: account}, webPasswordVerifier{}, "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mfaService, err := appmfa.NewService(&webMFARepo{}, webMFAProtector{}, "Postlane")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,11 +325,11 @@ func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	diagnosticsService, err := appdiag.NewService(webDiagResolver{}, webTLSProbe{}, webDKIMInspector{}, appdiag.Options{Domain: "example.com", Hostname: "mail.example.com", SMTPPort: 25, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true})
+	diagnosticsService, err := appdiag.NewService(webDiagResolver{}, webTLSProbe{}, webDKIMInspector{}, appdiag.Options{Domain: "example.com", Hostname: "mail.example.com", DKIMSelector: "mail", DKIMPrivateKeyFile: "/test/dkim.pem", SMTPPort: 25, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", SecureCookies: true, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, MFA: mfaService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,11 +426,11 @@ func TestLoginRejectsMissingCSRF(t *testing.T) {
 func TestHTMLMessageIsSandboxedAndBlocksRemoteResources(t *testing.T) {
 	t.Parallel()
 	server, handler := newWebTestServer(t)
-	login, err := server.auth.Login(context.Background(), "alice", "secret-password", "test", "127.0.0.1")
+	login, err := server.auth.Login(context.Background(), "alice", "secret-password", "", "test", "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/messages/mailbox-1/html", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/messages/11111111-1111-4111-8111-111111111111/html", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: login.SessionToken})
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
@@ -510,11 +596,11 @@ func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
 func TestHTMLMessageRemainsFrameableOnlySameOrigin(t *testing.T) {
 	t.Parallel()
 	server, handler := newWebTestServer(t)
-	login, err := server.auth.Login(context.Background(), "alice", "secret-password", "test", "127.0.0.1")
+	login, err := server.auth.Login(context.Background(), "alice", "secret-password", "", "test", "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/messages/mailbox-1/html", nil)
+	req := httptest.NewRequest(http.MethodGet, "https://mail.example.com/messages/11111111-1111-4111-8111-111111111111/html", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: login.SessionToken})
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, req)
