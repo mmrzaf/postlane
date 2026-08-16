@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"postlane/internal/application/abuse"
+	"postlane/internal/application/mailtrace"
 	"postlane/internal/application/routing"
 	"postlane/internal/domain/addressing"
 	domainmail "postlane/internal/domain/mail"
@@ -22,6 +24,8 @@ type Service struct {
 	builder       MessageBuilder
 	parser        MessageParser
 	signer        MessageSigner
+	messageRate   *abuse.KeyRateGate
+	recipientRate *abuse.KeyRateGate
 	domain        string
 	maxBytes      int64
 	maxRecipients int
@@ -29,9 +33,13 @@ type Service struct {
 }
 
 type Options struct {
-	Domain        string
-	MaxBytes      int64
-	MaxRecipients int
+	Domain                 string
+	MaxBytes               int64
+	MaxRecipients          int
+	AccountMessageRate     int
+	AccountMessageWindow   time.Duration
+	AccountRecipientRate   int
+	AccountRecipientWindow time.Duration
 }
 
 func NewService(senders SenderAuthorizer, repo Repository, router RecipientRouter, builder MessageBuilder, parser MessageParser, signer MessageSigner, opts Options) (*Service, error) {
@@ -48,8 +56,28 @@ func NewService(senders SenderAuthorizer, repo Repository, router RecipientRoute
 	if opts.MaxRecipients <= 0 || opts.MaxRecipients > 10_000 {
 		return nil, errors.New("submission max recipients must be between 1 and 10000")
 	}
+	if opts.AccountMessageRate <= 0 {
+		opts.AccountMessageRate = 200
+	}
+	if opts.AccountMessageWindow <= 0 {
+		opts.AccountMessageWindow = time.Hour
+	}
+	messageRate, err := abuse.NewKeyRateGate(opts.AccountMessageRate, opts.AccountMessageWindow)
+	if err != nil {
+		return nil, fmt.Errorf("create outbound account limiter: %w", err)
+	}
+	if opts.AccountRecipientRate <= 0 {
+		opts.AccountRecipientRate = 500
+	}
+	if opts.AccountRecipientWindow <= 0 {
+		opts.AccountRecipientWindow = time.Hour
+	}
+	recipientRate, err := abuse.NewKeyRateGate(opts.AccountRecipientRate, opts.AccountRecipientWindow)
+	if err != nil {
+		return nil, fmt.Errorf("create outbound account recipient limiter: %w", err)
+	}
 	return &Service{
-		senders: senders, repo: repo, router: router, builder: builder, parser: parser, signer: signer,
+		senders: senders, repo: repo, router: router, builder: builder, parser: parser, signer: signer, messageRate: messageRate, recipientRate: recipientRate,
 		domain: domain, maxBytes: opts.MaxBytes, maxRecipients: opts.MaxRecipients,
 		now: func() time.Time { return time.Now().UTC() },
 	}, nil
@@ -96,6 +124,9 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	if strings.TrimSpace(input.AccountID) == "" {
 		return SubmitResult{}, ErrUnauthorizedSender
 	}
+	if err := s.messageRate.Allow(input.AccountID); err != nil {
+		return SubmitResult{}, ErrRateLimited
+	}
 	senderID, from, err := s.senders.AuthorizeSender(ctx, input.AccountID, input.From)
 	if err != nil {
 		return SubmitResult{}, ErrUnauthorizedSender
@@ -119,6 +150,9 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	}
 	if len(recipients) > s.maxRecipients {
 		return SubmitResult{}, ErrTooManyRecipients
+	}
+	if err := s.recipientRate.AllowN(input.AccountID, len(recipients)); err != nil {
+		return SubmitResult{}, ErrRateLimited
 	}
 	if len(input.Subject) > 998 || len(input.InReplyTo) > 998 || len(input.References) > 4000 {
 		return SubmitResult{}, ErrInvalidMessage
@@ -170,6 +204,9 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	if strings.TrimSpace(input.AccountID) == "" {
 		return SubmitResult{}, ErrUnauthorizedSender
 	}
+	if err := s.messageRate.Allow(input.AccountID); err != nil {
+		return SubmitResult{}, ErrRateLimited
+	}
 	if int64(len(input.RawMessage)) > s.maxBytes {
 		return SubmitResult{}, ErrMessageTooLarge
 	}
@@ -188,18 +225,29 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	if len(recipients) > s.maxRecipients {
 		return SubmitResult{}, ErrTooManyRecipients
 	}
+	if err := s.recipientRate.AllowN(input.AccountID, len(recipients)); err != nil {
+		return SubmitResult{}, ErrRateLimited
+	}
 
-	parsed, err := s.parser.Parse(input.RawMessage)
+	now := s.now()
+	raw, headerInfo, err := s.prepareRawSubmission(input.RawMessage, now)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	if input.TransportReceived != nil {
+		raw = mailtrace.PrependSubmission(raw, *input.TransportReceived)
+	}
+	if int64(len(raw)) > s.maxBytes {
+		return SubmitResult{}, ErrMessageTooLarge
+	}
+	parsed, err := s.parser.Parse(raw)
 	if err != nil {
 		return SubmitResult{}, fmt.Errorf("parse submitted message: %w", ErrInvalidMessage)
 	}
 
 	var senderID, envelopeSender string
 	if strings.TrimSpace(input.EnvelopeSender) == "" {
-		from, err := singleFromMailbox(parsed.FromHeader)
-		if err != nil {
-			return SubmitResult{}, err
-		}
+		from := headerInfo.From
 		senderID, _, err = s.senders.AuthorizeSender(ctx, input.AccountID, from)
 		if err != nil {
 			return SubmitResult{}, ErrUnauthorizedSender
@@ -213,12 +261,9 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 		if err != nil {
 			return SubmitResult{}, ErrUnauthorizedSender
 		}
-		if err := requireAuthorizedFromHeader(parsed.FromHeader, envelopeSender); err != nil {
-			return SubmitResult{}, err
+		if !strings.EqualFold(headerInfo.From, envelopeSender) {
+			return SubmitResult{}, fmt.Errorf("%w: From header must match authenticated envelope sender", ErrUnauthorizedSender)
 		}
-	}
-	if containsHeader(input.RawMessage, "bcc") {
-		return SubmitResult{}, fmt.Errorf("%w: submitted messages must not contain a Bcc header", ErrInvalidMessage)
 	}
 
 	external, local, err := s.classifyRecipients(ctx, recipients)
@@ -230,11 +275,11 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 		SenderAddressID:    senderID,
 		EnvelopeSender:     envelopeSender,
 		Parsed:             parsed,
-		RawMessage:         append([]byte(nil), input.RawMessage...),
+		RawMessage:         raw,
 		EnvelopeRecipients: recipients,
 		ExternalRecipients: external,
 		LocalDeliveries:    local,
-		SubmittedAt:        s.now(),
+		SubmittedAt:        now,
 	})
 }
 
@@ -330,14 +375,6 @@ func uniqueAddresses(values []string) []string {
 	return out
 }
 
-func requireAuthorizedFromHeader(fromHeader, envelopeSender string) error {
-	from, err := singleFromMailbox(fromHeader)
-	if err != nil || !strings.EqualFold(from, envelopeSender) {
-		return fmt.Errorf("%w: From header must match authenticated envelope sender", ErrUnauthorizedSender)
-	}
-	return nil
-}
-
 func singleFromMailbox(fromHeader string) (string, error) {
 	addresses, err := mail.ParseAddressList(fromHeader)
 	if err != nil || len(addresses) != 1 {
@@ -348,21 +385,6 @@ func singleFromMailbox(fromHeader string) (string, error) {
 		return "", fmt.Errorf("%w: invalid From mailbox", ErrInvalidSender)
 	}
 	return from, nil
-}
-
-func containsHeader(raw []byte, name string) bool {
-	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	headers, _, _ := strings.Cut(text, "\n\n")
-	for _, line := range strings.Split(headers, "\n") {
-		if len(line) > 0 && (line[0] == ' ' || line[0] == '\t') {
-			continue
-		}
-		field, _, ok := strings.Cut(line, ":")
-		if ok && strings.EqualFold(strings.TrimSpace(field), name) {
-			return true
-		}
-	}
-	return false
 }
 
 func newTraceID() (string, error) {

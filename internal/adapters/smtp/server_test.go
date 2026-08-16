@@ -15,6 +15,7 @@ import (
 
 	"postlane/internal/application/inbound"
 	"postlane/internal/application/routing"
+	appstorage "postlane/internal/application/storage"
 )
 
 type fakeHandler struct {
@@ -43,6 +44,20 @@ func (f *fakeHandler) firstAccepted() (inbound.AcceptInput, bool) {
 		return inbound.AcceptInput{}, false
 	}
 	return f.accepted[0], true
+}
+
+type sizedFakeHandler struct {
+	fakeHandler
+	declaredSize int64
+	capacityErr  error
+}
+
+func (f *sizedFakeHandler) CheckRecipientSize(ctx context.Context, address string, declaredSize int64) (string, error) {
+	f.declaredSize = declaredSize
+	if f.capacityErr != nil {
+		return "", f.capacityErr
+	}
+	return f.CheckRecipient(ctx, address)
 }
 
 func newTestServer(t *testing.T, handler Handler) *Server {
@@ -237,5 +252,49 @@ func TestParseSMTPPathRequiresWhitespaceBeforeParameters(t *testing.T) {
 	}
 	if _, err := parseSMTPPath("FROM:<me@example.com> SIZE=10", "FROM:", true); err != nil {
 		t.Fatalf("valid parameter separation rejected: %v", err)
+	}
+}
+
+func TestSMTPUsesDeclaredSizeForRecipientCapacityPreflight(t *testing.T) {
+	t.Parallel()
+	handler := &sizedFakeHandler{capacityErr: appstorage.ErrMailboxQuotaExceeded}
+	server := newTestServer(t, handler)
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		defer serverConn.Close()
+		server.handleConnection(ctx, serverConn)
+	}()
+
+	reader := bufio.NewReader(clientConn)
+	wantCode(t, reader, 220)
+	writeLine(t, clientConn, "EHLO sender.example")
+	wantMultilineCode(t, reader, 250)
+	writeLine(t, clientConn, "MAIL FROM:<alice@example.net> SIZE=100")
+	wantCode(t, reader, 250)
+	writeLine(t, clientConn, "RCPT TO:<support@example.com>")
+	wantCode(t, reader, 552)
+	if handler.declaredSize != 100 {
+		t.Fatalf("declared size passed to preflight = %d, want 100", handler.declaredSize)
+	}
+}
+
+func TestSMTPRejectsBareLFCommandFraming(t *testing.T) {
+	t.Parallel()
+	reader := bufio.NewReader(strings.NewReader("EHLO sender.example\n"))
+	_, err := readCommand(reader, 512)
+	if !errors.Is(err, errInvalidLineEnding) {
+		t.Fatalf("readCommand() error = %v, want invalid line ending", err)
+	}
+}
+
+func TestSMTPRejectsBareLFInsideData(t *testing.T) {
+	t.Parallel()
+	reader := bufio.NewReader(strings.NewReader("From: a@example.net\r\n\n.\r\n"))
+	_, err := readData(reader, 1024, 1000)
+	if !errors.Is(err, errInvalidLineEnding) {
+		t.Fatalf("readData() error = %v, want invalid line ending", err)
 	}
 }

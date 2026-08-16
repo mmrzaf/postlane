@@ -11,17 +11,24 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"postlane/internal/application/routing"
+	appstorage "postlane/internal/application/storage"
 	"postlane/internal/application/submission"
 	"postlane/internal/domain/addressing"
+)
+
+var (
+	_ submission.Repository       = (*SubmissionRepository)(nil)
+	_ submission.SenderAuthorizer = (*SubmissionRepository)(nil)
 )
 
 type SubmissionRepository struct {
 	pool   *pgxpool.Pool
 	domain string
+	limits appstorage.Limits
 }
 
-func NewSubmissionRepository(pool *pgxpool.Pool, domain string) *SubmissionRepository {
-	return &SubmissionRepository{pool: pool, domain: domain}
+func NewSubmissionRepository(pool *pgxpool.Pool, domain string, limits appstorage.Limits) *SubmissionRepository {
+	return &SubmissionRepository{pool: pool, domain: domain, limits: limits}
 }
 
 func (r *SubmissionRepository) ListSenders(ctx context.Context, accountID string) ([]submission.SenderIdentity, error) {
@@ -97,16 +104,24 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 	if stored.Parsed.Date != nil {
 		messageDate = *stored.Parsed.Date
 	}
+	attachmentBytes := make([]int, 0, len(stored.Parsed.Attachments))
+	for _, attachment := range stored.Parsed.Attachments {
+		attachmentBytes = append(attachmentBytes, len(attachment.Content))
+	}
+	storageBytes := appstorage.EstimateMessageBytes(
+		len(stored.RawMessage), 0, len(stored.Parsed.TextBody), len(stored.Parsed.HTMLBody), attachmentBytes,
+	)
+
 	var messageID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages (
 			trace_id, direction, internet_message_id, envelope_sender, from_header, reply_to_header,
-			subject, text_body, html_body, raw_message, size_bytes, parse_error,
+			subject, text_body, html_body, raw_message, size_bytes, storage_bytes, parse_error,
 			message_date, received_at, sent_at, submitted_by_account_id, sender_address_id
 		)
 		VALUES (
-			$1, 'outbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10, '',
-			$11, $12, $12, $13::uuid, $14::uuid
+			$1, 'outbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10, $11, '',
+			$12, $13, $13, $14::uuid, $15::uuid
 		)
 		RETURNING id::text
 	`,
@@ -120,6 +135,7 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		stored.Parsed.HTMLBody,
 		stored.RawMessage,
 		int64(len(stored.RawMessage)),
+		storageBytes,
 		messageDate,
 		stored.SubmittedAt,
 		stored.SubmitterAccountID,
@@ -191,6 +207,14 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		`, messageID, recipient, stored.SubmittedAt); err != nil {
 			return submission.SubmitResult{}, fmt.Errorf("insert delivery job: %w", err)
 		}
+	}
+
+	accountIDs := []string{stored.SubmitterAccountID}
+	for _, delivery := range stored.LocalDeliveries {
+		accountIDs = append(accountIDs, delivery.AccountID)
+	}
+	if err := reserveMessageStorageTx(ctx, tx, accountIDs, storageBytes, r.limits); err != nil {
+		return submission.SubmitResult{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {

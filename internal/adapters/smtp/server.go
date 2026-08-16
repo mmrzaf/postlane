@@ -13,12 +13,17 @@ import (
 
 	"postlane/internal/application/inbound"
 	"postlane/internal/application/routing"
+	appstorage "postlane/internal/application/storage"
 )
 
 type Counter interface{ Inc(string) }
 
-type TrafficGate interface {
+type ConnectionGate interface {
 	AcquireConnection(net.IP) (func(), error)
+}
+
+type TrafficGate interface {
+	ConnectionGate
 	AllowMessage(net.IP) error
 	RecordRecipientFailure(net.IP) bool
 }
@@ -26,6 +31,12 @@ type TrafficGate interface {
 type Handler interface {
 	CheckRecipient(ctx context.Context, address string) (string, error)
 	Accept(ctx context.Context, input inbound.AcceptInput) (inbound.AcceptResult, error)
+}
+
+// SizedRecipientHandler lets inbound delivery reject known-over-quota
+// recipients before DATA when the sender supplied a SIZE declaration.
+type SizedRecipientHandler interface {
+	CheckRecipientSize(ctx context.Context, address string, declaredSize int64) (string, error)
 }
 
 type Config struct {
@@ -242,6 +253,8 @@ func (s *Server) handleConnection(ctx context.Context, initialConn net.Conn) {
 			}
 			state.mailFromSet = true
 			state.mailFrom = path.mailbox
+			state.declaredSize = declaredSize
+			state.hasDeclaredSize = hasSize
 			if s.reply(conn, writer, 250, "2.1.0 Sender OK") != nil {
 				return
 			}
@@ -268,7 +281,12 @@ func (s *Server) handleConnection(ctx context.Context, initialConn net.Conn) {
 			}
 
 			callCtx, cancel := context.WithTimeout(ctx, s.cfg.CommandTimeout)
-			normalized, err := s.handler.CheckRecipient(callCtx, path.mailbox)
+			var normalized string
+			if sized, ok := s.handler.(SizedRecipientHandler); ok && state.hasDeclaredSize {
+				normalized, err = sized.CheckRecipientSize(callCtx, path.mailbox, state.declaredSize)
+			} else {
+				normalized, err = s.handler.CheckRecipient(callCtx, path.mailbox)
+			}
 			cancel()
 			if err != nil {
 				if s.traffic != nil && recipientStrike(err) && s.traffic.RecordRecipientFailure(remoteIP) {
@@ -504,6 +522,10 @@ func recipientErrorReply(err error) (int, string) {
 		return 550, "5.1.1 Recipient address rejected: user unknown"
 	case errors.Is(err, routing.ErrRecipientDisabled), errors.Is(err, routing.ErrRecipientUnavailable):
 		return 550, "5.2.1 Recipient mailbox unavailable"
+	case errors.Is(err, appstorage.ErrMailboxQuotaExceeded):
+		return 552, "5.2.2 Recipient mailbox full"
+	case errors.Is(err, appstorage.ErrSystemStorageExceeded):
+		return 452, "4.3.1 Insufficient system storage"
 	default:
 		return 451, "4.3.0 Temporary local problem"
 	}
@@ -523,6 +545,10 @@ func acceptErrorReply(err error) (int, string) {
 		return 451, "4.7.5 Temporary authentication failure; try again later"
 	case errors.Is(err, inbound.ErrInvalidEnvelope):
 		return 554, "5.5.0 Invalid message envelope"
+	case errors.Is(err, appstorage.ErrMailboxQuotaExceeded):
+		return 552, "5.2.2 Recipient mailbox full"
+	case errors.Is(err, appstorage.ErrSystemStorageExceeded):
+		return 452, "4.3.1 Insufficient system storage"
 	default:
 		return 451, "4.3.0 Message could not be stored safely"
 	}
@@ -558,20 +584,24 @@ func remoteIP(address net.Addr) net.IP {
 }
 
 type sessionState struct {
-	greeted      bool
-	extended     bool
-	heloName     string
-	mailFromSet  bool
-	mailFrom     string
-	recipients   []string
-	recipientSet map[string]struct{}
-	tlsActive    bool
-	tlsInfo      inbound.TLSInfo
+	greeted         bool
+	extended        bool
+	heloName        string
+	mailFromSet     bool
+	mailFrom        string
+	declaredSize    int64
+	hasDeclaredSize bool
+	recipients      []string
+	recipientSet    map[string]struct{}
+	tlsActive       bool
+	tlsInfo         inbound.TLSInfo
 }
 
 func (s *sessionState) resetTransaction() {
 	s.mailFromSet = false
 	s.mailFrom = ""
+	s.declaredSize = 0
+	s.hasDeclaredSize = false
 	s.recipients = nil
 	s.recipientSet = make(map[string]struct{})
 }

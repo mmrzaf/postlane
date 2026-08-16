@@ -31,14 +31,15 @@ type AcceptInput struct {
 }
 
 type StoredMessage struct {
-	TraceID    string
-	Envelope   Envelope
-	Parsed     domainmail.Parsed
-	ParseError string
-	RawMessage []byte
-	Deliveries []routing.MailboxDelivery
-	ReceivedAt time.Time
-	Assessment inboundpolicy.Assessment
+	TraceID          string
+	Envelope         Envelope
+	Parsed           domainmail.Parsed
+	ParseError       string
+	RawMessage       []byte
+	TransportHeaders []byte
+	Deliveries       []routing.MailboxDelivery
+	ReceivedAt       time.Time
+	Assessment       inboundpolicy.Assessment
 }
 
 type AcceptResult struct {

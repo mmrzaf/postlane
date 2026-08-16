@@ -11,14 +11,22 @@ import (
 
 	"postlane/internal/application/inbound"
 	"postlane/internal/application/routing"
+	appstorage "postlane/internal/application/storage"
+)
+
+var (
+	_ inbound.Store         = (*InboundRepository)(nil)
+	_ inbound.CapacityStore = (*InboundRepository)(nil)
+	_ routing.Directory     = (*InboundRepository)(nil)
 )
 
 type InboundRepository struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	limits appstorage.Limits
 }
 
-func NewInboundRepository(pool *pgxpool.Pool) *InboundRepository {
-	return &InboundRepository{pool: pool}
+func NewInboundRepository(pool *pgxpool.Pool, limits appstorage.Limits) *InboundRepository {
+	return &InboundRepository{pool: pool, limits: limits}
 }
 
 func (r *InboundRepository) LookupAddressRoute(ctx context.Context, localPart string) (routing.AddressRoute, error) {
@@ -95,6 +103,38 @@ func (r *InboundRepository) LookupAccountRoute(ctx context.Context, username str
 	return route, nil
 }
 
+func (r *InboundRepository) CheckMailboxCapacity(ctx context.Context, accountIDs []string, minimumBytes int64) error {
+	if minimumBytes < 0 {
+		return fmt.Errorf("invalid negative storage preflight size")
+	}
+	if r.limits.SystemMaxBytes > 0 {
+		var used int64
+		if err := r.pool.QueryRow(ctx, `
+			SELECT COALESCE((SELECT logical_bytes FROM mail_storage_usage WHERE singleton = TRUE), 0)
+		`).Scan(&used); err != nil {
+			return fmt.Errorf("check system mail storage capacity: %w", err)
+		}
+		if minimumBytes > r.limits.SystemMaxBytes-used {
+			return appstorage.ErrSystemStorageExceeded
+		}
+	}
+	if r.limits.MailboxQuotaBytes <= 0 {
+		return nil
+	}
+	for _, accountID := range uniqueSortedStrings(accountIDs) {
+		var used int64
+		if err := r.pool.QueryRow(ctx, `
+			SELECT COALESCE((SELECT logical_bytes FROM mailbox_usage WHERE account_id = $1::uuid), 0)
+		`, accountID).Scan(&used); err != nil {
+			return fmt.Errorf("check mailbox storage capacity: %w", err)
+		}
+		if minimumBytes > r.limits.MailboxQuotaBytes-used {
+			return appstorage.ErrMailboxQuotaExceeded
+		}
+	}
+	return nil
+}
+
 func (r *InboundRepository) StoreInbound(ctx context.Context, stored inbound.StoredMessage) (inbound.AcceptResult, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -115,32 +155,24 @@ func (r *InboundRepository) StoreInbound(ctx context.Context, stored inbound.Sto
 		messageDate = *stored.Parsed.Date
 	}
 
+	attachmentBytes := make([]int, 0, len(stored.Parsed.Attachments))
+	for _, attachment := range stored.Parsed.Attachments {
+		attachmentBytes = append(attachmentBytes, len(attachment.Content))
+	}
+	storageBytes := appstorage.EstimateMessageBytes(
+		len(stored.RawMessage), len(stored.TransportHeaders), len(stored.Parsed.TextBody), len(stored.Parsed.HTMLBody), attachmentBytes,
+	)
+
 	var messageID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages (
-			trace_id,
-			direction,
-			internet_message_id,
-			envelope_sender,
-			from_header,
-			reply_to_header,
-			subject,
-			text_body,
-			html_body,
-			raw_message,
-			size_bytes,
-			remote_ip,
-			helo_name,
-			received_via_tls,
-			tls_version,
-			tls_cipher,
-			parse_error,
-			message_date,
-			received_at
+			trace_id, direction, internet_message_id, envelope_sender, from_header, reply_to_header,
+			subject, text_body, html_body, raw_message, transport_headers, size_bytes, storage_bytes,
+			remote_ip, helo_name, received_via_tls, tls_version, tls_cipher, parse_error, message_date, received_at
 		)
 		VALUES (
-			$1, 'inbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10,
-			$11::inet, $12, $13, $14, $15, $16, $17, $18
+			$1, 'inbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+			$13::inet, $14, $15, $16, $17, $18, $19, $20
 		)
 		RETURNING id::text
 	`,
@@ -153,7 +185,9 @@ func (r *InboundRepository) StoreInbound(ctx context.Context, stored inbound.Sto
 		stored.Parsed.TextBody,
 		stored.Parsed.HTMLBody,
 		stored.RawMessage,
+		string(stored.TransportHeaders),
 		int64(len(stored.RawMessage)),
+		storageBytes,
 		remoteIP,
 		stored.Envelope.HeloName,
 		stored.Envelope.TLS.Enabled,
@@ -244,7 +278,9 @@ func (r *InboundRepository) StoreInbound(ctx context.Context, stored inbound.Sto
 		}
 	}
 
+	accountIDs := make([]string, 0, len(stored.Deliveries))
 	for _, delivery := range stored.Deliveries {
+		accountIDs = append(accountIDs, delivery.AccountID)
 		var addressID any
 		if delivery.DeliveryAddressID != "" {
 			addressID = delivery.DeliveryAddressID
@@ -262,6 +298,13 @@ func (r *InboundRepository) StoreInbound(ctx context.Context, stored inbound.Sto
 		`, delivery.AccountID, messageID, folder, addressID, delivery.EnvelopeRecipient, folder == "spam"); err != nil {
 			return inbound.AcceptResult{}, fmt.Errorf("insert mailbox delivery: %w", err)
 		}
+	}
+
+	// Reserve quota at the end of the transaction so large raw/attachment
+	// inserts do not hold the shared quota counter locks while PostgreSQL is
+	// still writing BYTEA data. The reservation is still atomic with commit.
+	if err := reserveMessageStorageTx(ctx, tx, accountIDs, storageBytes, r.limits); err != nil {
+		return inbound.AcceptResult{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {

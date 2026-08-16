@@ -10,6 +10,7 @@ import (
 )
 
 type Options struct {
+	LocalDomain          string
 	SpamThreshold        int
 	DeferOnAuthTempError bool
 	EnforceDMARC         bool
@@ -29,6 +30,10 @@ type Service struct {
 func NewService(auth Authenticator, reputation ReputationChecker, opts Options) (*Service, error) {
 	if auth == nil {
 		return nil, fmt.Errorf("inbound authenticator is required")
+	}
+	opts.LocalDomain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(opts.LocalDomain), "."))
+	if opts.LocalDomain == "" {
+		return nil, fmt.Errorf("local mail domain is required")
 	}
 	if opts.SpamThreshold <= 0 {
 		return nil, fmt.Errorf("spam threshold must be positive")
@@ -73,6 +78,10 @@ func (s *Service) Evaluate(ctx context.Context, in Input) (Assessment, error) {
 		score += s.opts.DMARCFailScore
 		reasons = append(reasons, "DMARC failed")
 	}
+
+	nativeScore, nativeReasons := nativeSpamScore(in, s.opts.LocalDomain, authn.DMARC)
+	score += nativeScore
+	reasons = append(reasons, nativeReasons...)
 
 	if s.reputation != nil && in.Auth.RemoteIP != nil {
 		rep, repErr := s.reputation.Check(ctx, ReputationInput{RemoteIP: in.Auth.RemoteIP})

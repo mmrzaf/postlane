@@ -3,6 +3,8 @@ package submission
 import (
 	"time"
 
+	"postlane/internal/application/mailtrace"
+
 	"postlane/internal/application/routing"
 	"postlane/internal/domain/mail"
 )
@@ -33,10 +35,11 @@ type ComposeInput struct {
 }
 
 type RawInput struct {
-	AccountID      string
-	EnvelopeSender string
-	Recipients     []string
-	RawMessage     []byte
+	AccountID         string
+	EnvelopeSender    string
+	Recipients        []string
+	RawMessage        []byte
+	TransportReceived *mailtrace.Received
 }
 
 type StoredMessage struct {

@@ -4,8 +4,10 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"postlane/internal/domain/authentication"
+	domainmail "postlane/internal/domain/mail"
 )
 
 type fakeAuth struct{ result authentication.Results }
@@ -20,8 +22,18 @@ func (f fakeReputation) Check(context.Context, ReputationInput) (ReputationResul
 	return ReputationResult{ListedZones: f.zones}, nil
 }
 
+func ordinaryParsed() domainmail.Parsed {
+	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
+	return domainmail.Parsed{
+		InternetMessageID: "<message@sender.example>",
+		FromHeader:        "Sender <sender@sender.example>",
+		Date:              &now,
+		TextBody:          "hello",
+	}
+}
+
 func testOptions() Options {
-	return Options{SpamThreshold: 6, DNSBLScore: 5, SPFFailScore: 2, SPFSoftFailScore: 1, DKIMFailScore: 1, DMARCFailScore: 4}
+	return Options{LocalDomain: "example.com", SpamThreshold: 6, DNSBLScore: 5, SPFFailScore: 2, SPFSoftFailScore: 1, DKIMFailScore: 1, DMARCFailScore: 4}
 }
 
 func TestDMARCQuarantineGoesToSpam(t *testing.T) {
@@ -34,7 +46,7 @@ func TestDMARCQuarantineGoesToSpam(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := svc.Evaluate(context.Background(), Input{Auth: AuthInput{RemoteIP: net.ParseIP("192.0.2.1"), RawMessage: []byte("x")}})
+	got, err := svc.Evaluate(context.Background(), Input{Auth: AuthInput{RemoteIP: net.ParseIP("192.0.2.1"), RawMessage: []byte("x")}, Parsed: ordinaryParsed()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,13 +62,13 @@ func TestDMARCRejectRequiresExplicitEnforcement(t *testing.T) {
 	auth := authentication.Results{DMARC: authentication.DMARC{Result: authentication.ResultFail, Policy: "reject"}}
 	base := testOptions()
 	svc, _ := NewService(fakeAuth{auth}, nil, base)
-	got, _ := svc.Evaluate(context.Background(), Input{Auth: AuthInput{RawMessage: []byte("same")}})
+	got, _ := svc.Evaluate(context.Background(), Input{Auth: AuthInput{RawMessage: []byte("same")}, Parsed: ordinaryParsed()})
 	if got.Action != ActionSpam {
 		t.Fatalf("unenforced action=%s", got.Action)
 	}
 	base.EnforceDMARC = true
 	svc, _ = NewService(fakeAuth{auth}, nil, base)
-	got, _ = svc.Evaluate(context.Background(), Input{Auth: AuthInput{RawMessage: []byte("same")}})
+	got, _ = svc.Evaluate(context.Background(), Input{Auth: AuthInput{RawMessage: []byte("same")}, Parsed: ordinaryParsed()})
 	if got.Action != ActionReject {
 		t.Fatalf("enforced action=%s", got.Action)
 	}
@@ -66,7 +78,7 @@ func TestTempErrorDefersWhenConfigured(t *testing.T) {
 	opts := testOptions()
 	opts.DeferOnAuthTempError = true
 	svc, _ := NewService(fakeAuth{authentication.Results{SPF: authentication.SPF{Result: authentication.ResultTempError}}}, nil, opts)
-	got, _ := svc.Evaluate(context.Background(), Input{})
+	got, _ := svc.Evaluate(context.Background(), Input{Parsed: ordinaryParsed()})
 	if got.Action != ActionDefer {
 		t.Fatalf("action=%s", got.Action)
 	}
@@ -80,7 +92,7 @@ func TestDMARCPassDoesNotDeferForUnusedTemporaryDKIMPath(t *testing.T) {
 		DMARC: authentication.DMARC{Result: authentication.ResultPass, Policy: "reject", AlignedSPF: true},
 	}
 	svc, _ := NewService(fakeAuth{authn}, nil, opts)
-	got, _ := svc.Evaluate(context.Background(), Input{})
+	got, _ := svc.Evaluate(context.Background(), Input{Parsed: ordinaryParsed()})
 	if got.Action != ActionAccept {
 		t.Fatalf("action=%s", got.Action)
 	}
@@ -88,7 +100,7 @@ func TestDMARCPassDoesNotDeferForUnusedTemporaryDKIMPath(t *testing.T) {
 
 func TestDNSBLContributesToScore(t *testing.T) {
 	svc, _ := NewService(fakeAuth{authentication.Results{}}, fakeReputation{[]string{"one.test", "two.test"}}, testOptions())
-	got, _ := svc.Evaluate(context.Background(), Input{Auth: AuthInput{RemoteIP: net.ParseIP("192.0.2.1")}})
+	got, _ := svc.Evaluate(context.Background(), Input{Auth: AuthInput{RemoteIP: net.ParseIP("192.0.2.1")}, Parsed: ordinaryParsed()})
 	if got.Score != 10 || got.Action != ActionSpam {
 		t.Fatalf("score=%d action=%s", got.Score, got.Action)
 	}

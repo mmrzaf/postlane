@@ -3,8 +3,10 @@ package smtp
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,25 +16,30 @@ import (
 
 	"postlane/internal/application/abuse"
 	appauth "postlane/internal/application/auth"
+	"postlane/internal/application/mailtrace"
+	appstorage "postlane/internal/application/storage"
 	"postlane/internal/application/submission"
 	domainidentity "postlane/internal/domain/identity"
 )
 
 type SubmissionConfig struct {
-	Hostname         string
-	ListenAddress    string
-	MaxConnections   int
-	MaxRecipients    int
-	MaxMessageBytes  int64
-	MaxCommandBytes  int
-	MaxDataLineBytes int
-	MaxAuthAttempts  int
-	IdleTimeout      time.Duration
-	CommandTimeout   time.Duration
-	DataTimeout      time.Duration
-	TLSCertFile      string
-	TLSKeyFile       string
-	Metrics          Counter
+	Hostname             string
+	ListenAddress        string
+	MaxConnections       int
+	MaxRecipients        int
+	MaxMessageBytes      int64
+	MaxCommandBytes      int
+	MaxDataLineBytes     int
+	MaxAuthAttempts      int
+	AccountMessageRate   int
+	AccountMessageWindow time.Duration
+	IdleTimeout          time.Duration
+	CommandTimeout       time.Duration
+	DataTimeout          time.Duration
+	TLSCertFile          string
+	TLSKeyFile           string
+	TrafficGate          ConnectionGate
+	Metrics              Counter
 }
 
 type SubmissionServer struct {
@@ -40,6 +47,8 @@ type SubmissionServer struct {
 	auth        *appauth.Service
 	submission  *submission.Service
 	credentials *abuse.CredentialGate
+	messageRate *abuse.KeyRateGate
+	traffic     ConnectionGate
 	logger      *slog.Logger
 	metrics     Counter
 	tlsConfig   *tls.Config
@@ -58,6 +67,16 @@ func NewSubmissionServer(cfg SubmissionConfig, auth *appauth.Service, service *s
 	if cfg.IdleTimeout <= 0 || cfg.CommandTimeout <= 0 || cfg.DataTimeout <= 0 {
 		return nil, errors.New("SMTP submission timeouts must be positive")
 	}
+	if cfg.AccountMessageRate <= 0 {
+		cfg.AccountMessageRate = 200
+	}
+	if cfg.AccountMessageWindow <= 0 {
+		cfg.AccountMessageWindow = time.Hour
+	}
+	messageRate, err := abuse.NewKeyRateGate(cfg.AccountMessageRate, cfg.AccountMessageWindow)
+	if err != nil {
+		return nil, fmt.Errorf("create SMTP submission message limiter: %w", err)
+	}
 	if strings.TrimSpace(cfg.TLSCertFile) == "" || strings.TrimSpace(cfg.TLSKeyFile) == "" {
 		return nil, errors.New("SMTP submission requires a TLS certificate and key")
 	}
@@ -66,7 +85,7 @@ func NewSubmissionServer(cfg SubmissionConfig, auth *appauth.Service, service *s
 		return nil, fmt.Errorf("load SMTP submission TLS certificate: %w", err)
 	}
 	return &SubmissionServer{
-		cfg: cfg, auth: auth, submission: service, credentials: credentials, logger: logger, metrics: cfg.Metrics,
+		cfg: cfg, auth: auth, submission: service, credentials: credentials, messageRate: messageRate, traffic: cfg.TrafficGate, logger: logger, metrics: cfg.Metrics,
 		tlsConfig: &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12},
 	}, nil
 }
@@ -113,6 +132,18 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 	reader := bufio.NewReaderSize(conn, 4096)
 	writer := bufio.NewWriterSize(conn, 4096)
 	logger := s.logger.With("component", "smtp_submission", "remote", conn.RemoteAddr().String())
+
+	if s.traffic != nil {
+		release, err := s.traffic.AcquireConnection(remoteIP(conn.RemoteAddr()))
+		if err != nil {
+			if s.metrics != nil {
+				s.metrics.Inc("submission_connection_rejected_total")
+			}
+			_ = s.reply(conn, writer, 421, "4.7.0 Too many connections from this client")
+			return
+		}
+		defer release()
+	}
 
 	if s.reply(conn, writer, 220, fmt.Sprintf("%s ESMTP submission", s.cfg.Hostname)) != nil {
 		return
@@ -217,8 +248,9 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 				}
 				continue
 			}
+			sourceKey := remoteIP(conn.RemoteAddr()).String()
 			credentialKey := submissionCredentialKey(conn.RemoteAddr(), username)
-			if gateErr := s.credentials.Allow(credentialKey); gateErr != nil {
+			if gateErr := s.credentials.Allow(sourceKey, credentialKey); gateErr != nil {
 				if errors.Is(gateErr, abuse.ErrBlocked) {
 					_ = s.reply(conn, writer, 421, "4.7.0 Temporarily blocked after authentication failures")
 					return
@@ -233,6 +265,15 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 			account, authErr := s.auth.AuthenticateProtocol(callCtx, username, password)
 			cancel()
 			if authErr != nil {
+				if errors.Is(authErr, appauth.ErrSecondFactorRequired) {
+					if s.metrics != nil {
+						s.metrics.Inc("submission_auth_mfa_blocked_total")
+					}
+					if s.reply(conn, writer, 535, "5.7.8 SMTP AUTH is disabled for accounts protected by two-factor authentication") != nil {
+						return
+					}
+					continue
+				}
 				if errors.Is(authErr, appauth.ErrInvalidCredentials) {
 					blocked := s.credentials.RecordFailure(credentialKey)
 					if s.metrics != nil {
@@ -355,6 +396,19 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 				}
 				continue
 			}
+			// Authentication limits expensive password work; this independent
+			// account budget limits what a successfully authenticated (or
+			// compromised) credential can enqueue. Charge before DATA so an
+			// over-budget client cannot make us receive a large body first.
+			if err := s.messageRate.Allow(state.account.ID); err != nil {
+				if s.metrics != nil {
+					s.metrics.Inc("submission_message_rate_limited_total")
+				}
+				if s.reply(conn, writer, 451, "4.7.0 Submission rate limit exceeded; try again later") != nil {
+					return
+				}
+				continue
+			}
 			if s.reply(conn, writer, 354, "End data with <CRLF>.<CRLF>") != nil {
 				return
 			}
@@ -376,7 +430,23 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 				}
 				return
 			}
-			input := submission.RawInput{AccountID: state.account.ID, EnvelopeSender: state.mailFrom, Recipients: append([]string(nil), state.recipients...), RawMessage: raw}
+			traceID, traceErr := newSubmissionTraceID()
+			if traceErr != nil {
+				state.resetTransaction()
+				logger.Error("generate SMTP submission trace id", "error", traceErr)
+				if s.reply(conn, writer, 451, "4.3.0 Temporary local problem") != nil {
+					return
+				}
+				continue
+			}
+			received := mailtrace.Received{
+				Hostname: s.cfg.Hostname, HeloName: state.heloName, RemoteIP: remoteIP(conn.RemoteAddr()),
+				Protocol: "ESMTPSA", TraceID: traceID, At: time.Now().UTC(),
+			}
+			input := submission.RawInput{
+				AccountID: state.account.ID, EnvelopeSender: state.mailFrom, Recipients: append([]string(nil), state.recipients...),
+				RawMessage: raw, TransportReceived: &received,
+			}
 			callCtx, cancel := context.WithTimeout(ctx, s.cfg.DataTimeout)
 			result, submitErr := s.submission.SubmitRaw(callCtx, input)
 			cancel()
@@ -560,9 +630,23 @@ func submissionErrorReply(err error) (int, string) {
 		return 452, "4.5.3 Too many recipients"
 	case errors.Is(err, submission.ErrMessageTooLarge):
 		return 552, "5.3.4 Message size exceeds fixed maximum message size"
-	case errors.Is(err, submission.ErrInvalidMessage):
+	case errors.Is(err, submission.ErrInvalidMessage), errors.Is(err, submission.ErrInvalidSender):
 		return 554, "5.6.0 Invalid message content"
+	case errors.Is(err, submission.ErrRateLimited):
+		return 451, "4.7.0 Submission rate limit exceeded; try again later"
+	case errors.Is(err, appstorage.ErrMailboxQuotaExceeded):
+		return 552, "5.2.2 Mailbox storage quota exceeded"
+	case errors.Is(err, appstorage.ErrSystemStorageExceeded):
+		return 452, "4.3.1 Insufficient system storage"
 	default:
 		return 451, "4.3.0 Message could not be queued safely"
 	}
+}
+
+func newSubmissionTraceID() (string, error) {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return "sub_" + hex.EncodeToString(raw[:]), nil
 }
