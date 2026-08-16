@@ -25,38 +25,51 @@ steps:
       docker image inspect "$GO_IMAGE" >/dev/null
       docker image inspect "$RUNTIME_IMAGE" >/dev/null
 
-  - name: resolve image tag
+  - name: resolve image identity
     run: |
       set -eu
 
-      RAW_IMAGE_TAG="${GITMAN_TAG:-}"
+      COMMIT="${GITMAN_COMMIT:-$(git rev-parse HEAD)}"
+      SHORT_COMMIT="$(printf '%s' "$COMMIT" | cut -c1-12)"
 
-      if [ -z "$RAW_IMAGE_TAG" ]; then
-        RAW_IMAGE_TAG="$(git describe --tags --exact-match "${GITMAN_COMMIT:-HEAD}" 2>/dev/null || true)"
+      RAW_TAG="${GITMAN_TAG:-}"
+
+      if [ -z "$RAW_TAG" ]; then
+        RAW_TAG="$(git describe --tags --exact-match "$COMMIT" 2>/dev/null || true)"
       fi
 
-      if [ -z "$RAW_IMAGE_TAG" ]; then
-        echo "Postlane Docker image builds require a git tag; GITMAN_TAG is empty and HEAD is not exactly tagged" >&2
-        exit 1
-      fi
+      if [ -n "$RAW_TAG" ]; then
+        IMAGE_TAG="$(printf '%s' "$RAW_TAG" \
+          | sed 's/[^A-Za-z0-9_.-]/-/g' \
+          | sed 's/^[.-]*//' \
+          | sed 's/[.-]*$//' \
+          | cut -c1-128)"
 
-      IMAGE_TAG="$(printf '%s' "$RAW_IMAGE_TAG" \
-        | sed 's/[^A-Za-z0-9_.-]/-/g' \
-        | sed 's/^[.-]*//' \
-        | sed 's/[.-]*$//' \
-        | cut -c1-128)"
+        VERSION="$RAW_TAG"
+        REF_KIND="tag"
+      else
+        IMAGE_TAG="$SHORT_COMMIT"
+        VERSION="dev+$SHORT_COMMIT"
+        REF_KIND="commit"
+      fi
 
       if [ -z "$IMAGE_TAG" ]; then
-        echo "Resolved image tag is empty" >&2
+        echo "resolved image tag is empty" >&2
         exit 1
       fi
 
-      cat > .gitman-image.env <<EOF_TAG
-      REF_KIND=tag
-      RAW_IMAGE_TAG=$RAW_IMAGE_TAG
+      BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      cat > .gitman-image.env <<EOF_ENV
+      COMMIT=$COMMIT
+      SHORT_COMMIT=$SHORT_COMMIT
+      BUILD_DATE=$BUILD_DATE
+      REF_KIND=$REF_KIND
+      RAW_TAG=$RAW_TAG
       IMAGE_TAG=$IMAGE_TAG
+      VERSION=$VERSION
       IMAGE_REF=$IMAGE_NAME:$IMAGE_TAG
-      EOF_TAG
+      EOF_ENV
 
       cat .gitman-image.env
 
@@ -72,13 +85,13 @@ steps:
         --build-arg DEBIAN_MIRROR="$DEBIAN_MIRROR" \
         --build-arg DEBIAN_SECURITY_MIRROR="$DEBIAN_SECURITY_MIRROR" \
         --build-arg GOPROXY="$GOPROXY" \
-        --build-arg VERSION="$IMAGE_TAG" \
-        --build-arg COMMIT="$GITMAN_COMMIT" \
-        --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --build-arg VERSION="$VERSION" \
+        --build-arg COMMIT="$COMMIT" \
+        --build-arg BUILD_DATE="$BUILD_DATE" \
         --label "org.opencontainers.image.title=Postlane" \
-        --label "org.opencontainers.image.revision=$GITMAN_COMMIT" \
-        --label "org.opencontainers.image.ref.name=$RAW_IMAGE_TAG" \
-        --label "org.opencontainers.image.version=$IMAGE_TAG" \
+        --label "org.opencontainers.image.revision=$COMMIT" \
+        --label "org.opencontainers.image.ref.name=$IMAGE_TAG" \
+        --label "org.opencontainers.image.version=$VERSION" \
         --tag "$IMAGE_REF" \
         .
 
@@ -88,15 +101,26 @@ steps:
       . ./.gitman-image.env
 
       docker image inspect "$IMAGE_REF" >/dev/null
+
       docker run --rm "$IMAGE_REF" version
 
-      REVISION="$(docker image inspect \
+      GOT_REVISION="$(docker image inspect \
         -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
         "$IMAGE_REF")"
 
-      VERSION="$(docker image inspect \
+      GOT_VERSION="$(docker image inspect \
         -f '{{ index .Config.Labels "org.opencontainers.image.version" }}' \
         "$IMAGE_REF")"
 
-      test "$REVISION" = "$GITMAN_COMMIT"
-      test "$VERSION" = "$IMAGE_TAG"
+      GOT_REF="$(docker image inspect \
+        -f '{{ index .Config.Labels "org.opencontainers.image.ref.name" }}' \
+        "$IMAGE_REF")"
+
+      test "$GOT_REVISION" = "$COMMIT"
+      test "$GOT_VERSION" = "$VERSION"
+      test "$GOT_REF" = "$IMAGE_TAG"
+
+      echo "image:   $IMAGE_REF"
+      echo "kind:    $REF_KIND"
+      echo "version: $VERSION"
+      echo "commit:  $COMMIT"
