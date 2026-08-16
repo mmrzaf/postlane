@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -18,12 +17,12 @@ type tlsPolicy uint8
 const (
 	maxResponseLineBytes = 64 * 1024
 
-	// tlsVerifyPKIX is used for configured submission relays where the operator
-	// knows the peer name and expects normal Web PKI authentication.
+	// tlsVerifyPKIX is used when MTA-STS requires authenticated Web PKI TLS for
+	// the selected MX hostname.
 	tlsVerifyPKIX tlsPolicy = iota
 	// tlsOpportunistic encrypts direct MTA-to-MTA SMTP without claiming peer
-	// authentication. A future destination-policy layer can replace this with
-	// DANE/MTA-STS; until then, rejecting self-signed public MX certificates
+	// authentication. MTA-STS upgrades this policy to PKIX verification when an
+	// enforcing destination policy is available; otherwise rejecting self-signed public MX certificates
 	// would unnecessarily damage SMTP interoperability.
 	tlsOpportunistic
 )
@@ -130,24 +129,6 @@ func tlsConfigForHost(host string, policy tlsPolicy) *tls.Config {
 		cfg.InsecureSkipVerify = true // #nosec G402 -- intentional opportunistic MTA TLS; see comment above.
 	}
 	return cfg
-}
-
-func (c *smtpClient) authPlain(username, password string) (response, error) {
-	payload := base64.StdEncoding.EncodeToString([]byte("\x00" + username + "\x00" + password))
-	resp, err := c.command(c.cfg.commandTimeout, "AUTH PLAIN %s", payload)
-	if err != nil {
-		return resp, err
-	}
-	if resp.code == 334 {
-		resp, err = c.command(c.cfg.commandTimeout, "%s", payload)
-		if err != nil {
-			return resp, err
-		}
-	}
-	if resp.code != 235 {
-		return resp, fmt.Errorf("SMTP AUTH rejected: %d %s", resp.code, resp.text())
-	}
-	return resp, nil
 }
 
 func (c *smtpClient) send(envelopeSender, recipient string, raw []byte) (response, error) {

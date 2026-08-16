@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	domaindelivery "postlane/internal/domain/delivery"
 )
 
 func TestHELOFallbackDoesNotSendESMTPSIZEAndDataIsDotStuffed(t *testing.T) {
@@ -159,9 +161,9 @@ func TestTLSConfigPolicy(t *testing.T) {
 	if !direct.InsecureSkipVerify || direct.MinVersion != tls.VersionTLS12 {
 		t.Fatalf("opportunistic TLS config = %#v", direct)
 	}
-	relay := tlsConfigForHost("relay.example.net", tlsVerifyPKIX)
-	if relay.InsecureSkipVerify || relay.ServerName != "relay.example.net" || relay.MinVersion != tls.VersionTLS12 {
-		t.Fatalf("relay TLS config = %#v", relay)
+	verified := tlsConfigForHost("mx.example.net", tlsVerifyPKIX)
+	if verified.InsecureSkipVerify || verified.ServerName != "mx.example.net" || verified.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("verified TLS config = %#v", verified)
 	}
 }
 
@@ -193,12 +195,60 @@ func TestReadResponseRejectsOverlongLineWithoutUnboundedRead(t *testing.T) {
 	}
 }
 
-func TestRelayRejectsPlaintextAuthenticationConfiguration(t *testing.T) {
-	_, err := NewRelayTransport(RelayConfig{
-		Config: Config{HeloName: "mail.example.com", ConnectTimeout: time.Second, CommandTimeout: time.Second, DataTimeout: time.Second},
-		Host:   "relay.example.net", Port: 587, Username: "user", Password: "secret", RequireTLS: false,
-	})
-	if err == nil || !strings.Contains(err.Error(), "requires TLS") {
-		t.Fatalf("error=%v", err)
+func TestMTASTSPolicyParsingAndMatching(t *testing.T) {
+	policy, err := parseMTASTSPolicy([]byte("version: STSv1\r\nmode: enforce\r\nmx: mail.example.com\r\nmx: *.mx.example.net\r\nmax_age: 604800\r\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if policy.Mode != mtaSTSModeEnforce || policy.MaxAge != 7*24*time.Hour {
+		t.Fatalf("policy=%+v", policy)
+	}
+	for _, host := range []string{"mail.example.com", "a.mx.example.net"} {
+		if !policy.MatchesMX(host) {
+			t.Fatalf("expected %s to match", host)
+		}
+	}
+	for _, host := range []string{"example.com", "mx.example.net", "a.b.mx.example.net"} {
+		if policy.MatchesMX(host) {
+			t.Fatalf("expected %s not to match", host)
+		}
+	}
+}
+
+func TestMTASTSTXTParsing(t *testing.T) {
+	id, err := parseMTASTSTXT("v=STSv1; id=20260816A; extension=value;")
+	if err != nil || id != "20260816A" {
+		t.Fatalf("id=%q err=%v", id, err)
+	}
+	for _, record := range []string{"v=STSv1;", "v=STSv1; id=bad-id;", "v=STSv2; id=abc;"} {
+		if _, err := parseMTASTSTXT(record); err == nil {
+			t.Fatalf("expected %q to be rejected", record)
+		}
+	}
+}
+
+func TestPublicDeliveryIPRejectsInternalAndReservedRanges(t *testing.T) {
+	for _, value := range []string{"127.0.0.1", "10.2.3.4", "100.64.1.2", "169.254.1.1", "192.168.1.20", "198.18.0.1", "203.0.113.20", "::1", "fc00::1", "fe80::1", "2001:db8::1"} {
+		if isPublicDeliveryIP(net.ParseIP(value)) {
+			t.Fatalf("expected %s to be blocked", value)
+		}
+	}
+	for _, value := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+		if !isPublicDeliveryIP(net.ParseIP(value)) {
+			t.Fatalf("expected %s to be public", value)
+		}
+	}
+}
+
+func TestMTAStsPreTLSPermanentGreetingIsDeferred(t *testing.T) {
+	err := &testSMTPError{value: "peer rejected greeting"}
+	resp := response{code: 550, lines: []string{"5.7.1 rejected"}}
+	enforced := classifyPreTLSHelloError("mx.example.net", resp, err, true)
+	if enforced.Outcome != domaindelivery.OutcomeTemporary {
+		t.Fatalf("enforcing MTA-STS pre-TLS outcome = %q, want temporary", enforced.Outcome)
+	}
+	plain := classifyPreTLSHelloError("mx.example.net", resp, err, false)
+	if plain.Outcome != domaindelivery.OutcomePermanent {
+		t.Fatalf("ordinary SMTP pre-TLS outcome = %q, want permanent", plain.Outcome)
 	}
 }

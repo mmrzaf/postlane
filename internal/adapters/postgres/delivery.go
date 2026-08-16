@@ -11,13 +11,19 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appdelivery "postlane/internal/application/delivery"
+	appstorage "postlane/internal/application/storage"
 	domaindelivery "postlane/internal/domain/delivery"
 )
 
-type DeliveryRepository struct{ pool *pgxpool.Pool }
+var _ appdelivery.Repository = (*DeliveryRepository)(nil)
 
-func NewDeliveryRepository(pool *pgxpool.Pool) *DeliveryRepository {
-	return &DeliveryRepository{pool: pool}
+type DeliveryRepository struct {
+	pool   *pgxpool.Pool
+	limits appstorage.Limits
+}
+
+func NewDeliveryRepository(pool *pgxpool.Pool, limits appstorage.Limits) *DeliveryRepository {
+	return &DeliveryRepository{pool: pool, limits: limits}
 }
 
 func (r *DeliveryRepository) RecoverExpired(ctx context.Context, now time.Time) error {
@@ -177,15 +183,16 @@ func (r *DeliveryRepository) FinishFailedWithBounce(ctx context.Context, job dom
 	if strings.TrimSpace(bounce.AccountID) == "" || strings.TrimSpace(bounce.EnvelopeRecipient) == "" {
 		return errors.New("local bounce account and recipient are required")
 	}
+	storageBytes := appstorage.EstimateMessageBytes(len(bounce.RawMessage), 0, len(bounce.TextBody), 0, nil)
 	var bounceMessageID string
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages (
 			trace_id, direction, internet_message_id, envelope_sender, from_header,
-			subject, text_body, html_body, raw_message, size_bytes, received_at
+			subject, text_body, html_body, raw_message, size_bytes, storage_bytes, received_at
 		)
-		VALUES ($1, 'system', NULL, '', $2, $3, $4, '', $5, $6, $7)
+		VALUES ($1, 'system', NULL, '', $2, $3, $4, '', $5, $6, $7, $8)
 		RETURNING id::text
-	`, bounce.TraceID, bounce.FromHeader, bounce.Subject, bounce.TextBody, bounce.RawMessage, int64(len(bounce.RawMessage)), bounce.CreatedAt).Scan(&bounceMessageID)
+	`, bounce.TraceID, bounce.FromHeader, bounce.Subject, bounce.TextBody, bounce.RawMessage, int64(len(bounce.RawMessage)), storageBytes, bounce.CreatedAt).Scan(&bounceMessageID)
 	if err != nil {
 		return fmt.Errorf("insert local bounce message: %w", err)
 	}
@@ -200,6 +207,11 @@ func (r *DeliveryRepository) FinishFailedWithBounce(ctx context.Context, job dom
 		VALUES ($1::uuid, $2::uuid, 'inbox', $3, FALSE)
 	`, bounce.AccountID, bounceMessageID, bounce.EnvelopeRecipient); err != nil {
 		return fmt.Errorf("deliver local bounce to mailbox: %w", err)
+	}
+	limits := r.limits
+	limits.MailboxQuotaBytes = r.limits.SystemMailboxQuotaBytes()
+	if err := reserveMessageStorageTx(ctx, tx, []string{bounce.AccountID}, storageBytes, limits); err != nil {
+		return err
 	}
 	return commitDeliveryTx(ctx, tx)
 }
