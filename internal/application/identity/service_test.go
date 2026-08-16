@@ -61,6 +61,9 @@ func (r *fakeRepo) FindCredentialsByUsername(context.Context, string) (domainide
 }
 func (r *fakeRepo) SetAccountStatus(context.Context, string, domainidentity.Status) error { return nil }
 func (r *fakeRepo) UpdatePasswordHash(context.Context, string, string) error              { return nil }
+func (r *fakeRepo) UpdatePasswordHashAndRevokeSessions(context.Context, string, string) error {
+	return nil
+}
 func (r *fakeRepo) CreateAddress(context.Context, string) (domainidentity.Address, error) {
 	return domainidentity.Address{}, nil
 }

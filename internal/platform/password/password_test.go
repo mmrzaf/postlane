@@ -60,3 +60,17 @@ func TestPasswordHasherRejectsMalformedHash(t *testing.T) {
 		}
 	}
 }
+
+func TestPasswordHasherFailsFastWhenCapacityIsExhausted(t *testing.T) {
+	params := DefaultPasswordParams()
+	params.MaxConcurrent = 1
+	hasher, err := NewPasswordHasher(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasher.sem <- struct{}{}
+	defer func() { <-hasher.sem }()
+	if _, err := hasher.Hash("correct horse battery staple"); err != ErrPasswordBusy {
+		t.Fatalf("Hash() error = %v, want %v", err, ErrPasswordBusy)
+	}
+}

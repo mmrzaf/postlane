@@ -28,6 +28,7 @@ type Repository interface {
 	FindAccountByUsername(ctx context.Context, username string) (domainidentity.Account, error)
 	SetAccountStatus(ctx context.Context, username string, status domainidentity.Status) error
 	UpdatePasswordHash(ctx context.Context, username, passwordHash string) error
+	UpdatePasswordHashAndRevokeSessions(ctx context.Context, username, passwordHash string) error
 
 	CreateAddress(ctx context.Context, localPart string) (domainidentity.Address, error)
 	SetAddressEnabled(ctx context.Context, localPart string, enabled bool) error

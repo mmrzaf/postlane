@@ -9,10 +9,17 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	appauth "postlane/internal/application/auth"
+	appidentity "postlane/internal/application/identity"
 	domainidentity "postlane/internal/domain/identity"
 )
 
 const bootstrapAdvisoryLockID int64 = 0x4d41494c424f4f54 // "MAILBOOT"
+
+var (
+	_ appidentity.Repository       = (*IdentityRepository)(nil)
+	_ appauth.CredentialRepository = (*IdentityRepository)(nil)
+)
 
 type IdentityRepository struct {
 	pool *pgxpool.Pool
@@ -278,16 +285,36 @@ func (r *IdentityRepository) FindCredentialsByUsername(ctx context.Context, user
 }
 
 func (r *IdentityRepository) SetAccountStatus(ctx context.Context, username string, status domainidentity.Status) error {
-	tag, err := r.pool.Exec(ctx, `
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin account status update: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var accountID string
+	err = tx.QueryRow(ctx, `
 		UPDATE accounts
 		SET status = $2, updated_at = now()
 		WHERE username = $1
-	`, username, string(status))
+		RETURNING id::text
+	`, username, string(status)).Scan(&accountID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domainidentity.ErrAccountNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("set account status: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
-		return domainidentity.ErrAccountNotFound
+	if status == domainidentity.StatusDisabled {
+		if _, err := tx.Exec(ctx, `
+			UPDATE web_sessions
+			SET revoked_at = now()
+			WHERE account_id = $1::uuid AND revoked_at IS NULL
+		`, accountID); err != nil {
+			return fmt.Errorf("revoke sessions for disabled account: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit account status update: %w", err)
 	}
 	return nil
 }
@@ -303,6 +330,56 @@ func (r *IdentityRepository) UpdatePasswordHash(ctx context.Context, username, p
 	}
 	if tag.RowsAffected() == 0 {
 		return domainidentity.ErrAccountNotFound
+	}
+	return nil
+}
+
+// UpdatePasswordHashIfCurrent performs opportunistic password rehashing as a
+// compare-and-swap. If another request intentionally reset the password after
+// authentication, the stale rehash must not overwrite that newer credential.
+func (r *IdentityRepository) UpdatePasswordHashIfCurrent(ctx context.Context, username, currentHash, passwordHash string) error {
+	_, err := r.pool.Exec(ctx, `
+		UPDATE accounts
+		SET password_hash = $3, updated_at = now()
+		WHERE username = $1 AND password_hash = $2
+	`, username, currentHash, passwordHash)
+	if err != nil {
+		return fmt.Errorf("conditionally update password hash: %w", err)
+	}
+	// Zero rows is expected when the credential changed concurrently. The
+	// rehash is only maintenance and must never overwrite or fail a real reset.
+	return nil
+}
+
+func (r *IdentityRepository) UpdatePasswordHashAndRevokeSessions(ctx context.Context, username, passwordHash string) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin password update: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var accountID string
+	err = tx.QueryRow(ctx, `
+		UPDATE accounts
+		SET password_hash = $2, updated_at = now()
+		WHERE username = $1
+		RETURNING id::text
+	`, username, passwordHash).Scan(&accountID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domainidentity.ErrAccountNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("update password hash: %w", err)
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE web_sessions
+		SET revoked_at = now()
+		WHERE account_id = $1::uuid AND revoked_at IS NULL
+	`, accountID); err != nil {
+		return fmt.Errorf("revoke sessions after password change: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit password update: %w", err)
 	}
 	return nil
 }

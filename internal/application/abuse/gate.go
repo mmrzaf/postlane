@@ -182,6 +182,13 @@ func (g *Gate) evictOldestIdleLocked() bool {
 }
 
 func takeToken(bucket *tokenBucket, now time.Time, capacity int, window time.Duration) bool {
+	return takeTokens(bucket, now, capacity, window, 1)
+}
+
+func takeTokens(bucket *tokenBucket, now time.Time, capacity int, window time.Duration, count int) bool {
+	if count <= 0 || count > capacity {
+		return false
+	}
 	if bucket.last.IsZero() {
 		bucket.tokens = float64(capacity)
 		bucket.last = now
@@ -195,10 +202,10 @@ func takeToken(bucket *tokenBucket, now time.Time, capacity int, window time.Dur
 		}
 		bucket.last = now
 	}
-	if bucket.tokens < 1 {
+	if bucket.tokens < float64(count) {
 		return false
 	}
-	bucket.tokens--
+	bucket.tokens -= float64(count)
 	return true
 }
 
