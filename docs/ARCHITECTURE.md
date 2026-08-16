@@ -1,256 +1,191 @@
 # Postlane architecture
 
-Postlane is a modular monolith. SMTP, HTTP, PostgreSQL, DNS, and maintenance tooling are adapters around application services; application services own use-case rules; domain packages own the stable data model and invariants.
+## Product boundary
+
+Postlane is a single-process, single-domain mail platform. Run one active daemon per domain; process-local abuse budgets intentionally make horizontal replicas unsupported. The daemon owns:
+
+- inbound SMTP;
+- optional authenticated SMTP submission;
+- private webmail/admin HTTP;
+- local mailbox delivery;
+- direct outbound MX delivery;
+- native authentication/junk policy;
+- queue workers and housekeeping;
+- operational diagnostics/metrics.
+
+PostgreSQL is the durable state store. An external reverse proxy terminates public HTTPS. No message relay, IMAP/POP server, Redis, queue broker, or external spam daemon is part of the architecture.
 
 ## Dependency direction
 
 ```text
-cmd/postlane
-     |
-     v
-internal/bootstrap
-     |
-     +-----------------------------+
-     |                             |
-     v                             v
-internal/adapters            internal/platform
-     |                             |
-     +-------------+---------------+
-                   |
-                   v
-          internal/application
-                   |
-                   v
-             internal/domain
+adapters / platform / bootstrap
+             |
+             v
+       application services
+             |
+             v
+          domain model
 ```
 
-Rules enforced by `internal/bootstrap/architecture_test.go`:
+Domain and application packages do not import protocol or persistence adapters. An architecture test enforces the main dependency boundaries.
 
-- `domain` cannot import application, adapters, platform, or bootstrap;
-- `application` cannot import adapters, platform, or bootstrap;
-- `platform` cannot import application, adapters, or bootstrap;
-- adapters cannot import bootstrap;
-- only the executable entrypoint depends on the composition root.
-
-## Domain packages
-
-`internal/domain/addressing`
-: Email/domain normalization and parsing.
-
-`internal/domain/identity`
-: Accounts, roles, addresses, address assignments, authentication-facing identity errors.
-
-`internal/domain/mail`
-: Canonical message data, recipients, parsed MIME representation, attachments, security evidence.
-
-`internal/domain/delivery`
-: Outbound build models and delivery/bounce data shared across application and platform implementations.
-
-`internal/domain/authentication`
-: SPF/DKIM/DMARC result models.
-
-## Application packages
-
-`identity`
-: Account/address administration and bootstrap.
-
-`auth`
-: Credential verification and persisted web sessions.
-
-`routing`
-: Canonical local-recipient resolution used by inbound and outbound paths.
-
-`inbound`
-: Accepts a complete SMTP message, revalidates recipients, evaluates policy, and persists delivery.
-
-`inboundpolicy`
-: Translates authentication/reputation evidence into accept, spam, defer, or reject policy.
-
-`submission`
-: Validates authorized sender identity, local/external recipients, builds/signs messages, and commits Sent/local/queue state atomically.
-
-`delivery`
-: Claims leased delivery jobs, executes transports, records attempts, retries temporary failures, and creates local DSNs for permanent failures.
-
-`mailbox`
-: Account-scoped listing/search/read/move/delete behavior and projection privacy.
-
-`abuse`
-: In-memory connection/message/credential rate controls with bounded state.
-
-`operations`
-: Admin status, queue inspection/manual retry, metrics summary, account/address operations.
-
-`diagnostics`
-: DNS/TLS/endpoint checks through narrow probe interfaces.
-
-`maintenance`
-: Backup/restore use-cases over the PostgreSQL-native backend.
-
-## Adapter packages
-
-`adapters/smtp`
-: Inbound SMTP and authenticated submission protocol servers.
-
-`adapters/smtpclient`
-: Outbound SMTP client used for direct MX and relay transport.
-
-`adapters/httpweb`
-: Webmail/admin HTTP routes, templates, middleware, CSRF/origin/session boundaries, HTML isolation.
-
-`adapters/postgres`
-: Repository implementations and all mail/identity/queue SQL.
-
-`adapters/emailauth`
-: SPF, DKIM, and DMARC mechanics.
-
-`adapters/dnsresolver`
-: DNS behavior required by mail authentication/delivery.
-
-`adapters/diagnostics`
-: DNS/TLS/SMTP diagnostics probes.
-
-`adapters/pgbackup`
-: `pg_dump`/`pg_restore` execution, manifests, verification, and restore guards.
-
-`adapters/cli`
-: Operator command parsing. It receives capabilities from bootstrap instead of opening infrastructure itself.
-
-## Platform packages
-
-`config`
-: Environment parsing and validation.
-
-`database`
-: pgx pool, migrations, migration verification.
-
-`password`
-: Argon2id implementation and PHC-format hashes.
-
-`mime`
-: MIME parsing/building helpers.
-
-`dkim`
-: Outbound signing and key generation.
-
-`observability`
-: structured logging, bounded recent-log ring, runtime counters and Prometheus rendering.
-
-`buildinfo`
-: linker-injected version metadata.
-
-## Inbound mail flow
+## Process topology
 
 ```text
-remote MTA
-   |
-   v
-SMTP adapter
-   |
-   +--> RCPT validation through routing service
-   |
-   v
-DATA received with bounded line/message size
-   |
-   v
-inbound service
-   |
-   +--> MIME parse
-   +--> SPF/DKIM/DMARC + reputation evidence
-   +--> inbound policy
-   +--> final recipient revalidation
-   |
-   v
-one PostgreSQL transaction
-   +--> canonical raw message
-   +--> parsed metadata / attachments
-   +--> security evidence
-   +--> mailbox projections
-   |
- COMMIT
-   |
-   v
-SMTP 250
+                        Internet
+                 +---------+---------+
+                 |                   |
+             SMTP :25           remote MX :25
+                 |                   ^
+                 v                   |
+          +-----------------------------+
+          |          Postlane           |
+          |                             |
+Browser ->| HTTP          delivery queue|
+(proxy)   | SMTP submit   housekeeping  |
+          +--------------+--------------+
+                         |
+                         v
+                 external PostgreSQL
 ```
 
-The protocol adapter does not return success before durable persistence commits.
+Public HTTP is expected to terminate at an external HTTPS proxy. The Postlane HTTP listener should be reachable only by that proxy. SMTP port 25 is public. Port 587 is optional and should only be published when SMTP submission is required.
 
-## Local and outbound submission flow
+## Durable mail model
+
+A message is stored once as the physical message object, with mailbox projections referencing it. This avoids duplicating large raw/body/attachment payloads when one physical message is visible in multiple folders or accounts.
+
+The stored representation retains original RFC message bytes and separately records locally generated transport metadata. This allows SPF/DKIM/DMARC evidence to remain tied to the bytes that actually arrived while still presenting required local trace fields.
+
+Mailbox/account logical storage accounting is reference-aware. Removing one projection does not release bytes still referenced by another mailbox projection or an active delivery job.
+
+## Inbound SMTP
+
+The inbound adapter performs protocol/state validation and cheap abuse admission first. Recipient routing is checked before DATA. Message persistence and final quota checks happen transactionally before the final `250` response.
+
+The application pipeline is:
 
 ```text
-webmail or SMTP submission
-          |
-          v
-submission service
-          |
-          +--> authenticate/authorize sender
-          +--> normalize To/Cc/Bcc
-          +--> resolve local recipients
-          +--> MIME build
-          +--> DKIM sign
-          |
-          v
-one PostgreSQL transaction
-          +--> canonical message
-          +--> sender Sent projection
-          +--> local Inbox projections
-          +--> external delivery jobs
+SMTP envelope + DATA
+        |
+        v
+bounded MIME parse
+        |
+        +--> SPF / DKIM / DMARC
+        |
+        +--> optional DNSBL reputation
+        |
+        +--> native deterministic junk heuristics
+        |
+        v
+accept / Junk / reject / defer
+        |
+        v
+transactional message + mailbox storage
 ```
 
-Local recipients never hairpin through public SMTP/DNS.
+Temporary authentication DNS failures can defer delivery instead of making a permanent decision from incomplete evidence.
 
-## Bcc privacy
+## Native junk policy
 
-A canonical message can be shared by sender and local recipients. Mailbox projection rules therefore differ:
+Postlane keeps filtering deterministic and explainable. Authentication results and native heuristics contribute to a score. Native signals include malformed structure, local-domain impersonation without aligned DMARC, suspicious Reply-To/domain relationships, link characteristics, HTML-only mail, and risky attachment types.
 
-- Sent view may expose To/Cc/Bcc to the sender;
-- recipient views expose visible To/Cc only;
-- envelope-only/Bcc recipients are not returned to other recipients or searchable through their mailbox projection.
+Messages at or above the configured threshold are stored in Junk. DMARC reject policy can be enforced at SMTP time. DNSBL lookups are optional rather than a required architectural dependency.
 
-## Outbound queue
+## Authentication and MFA
 
-Delivery jobs are PostgreSQL rows with leases.
+Passwords use Argon2id. Expensive hashing is globally concurrency-bounded. Credential throttling combines:
+
+- a source-IP attempt budget that cannot be bypassed by rotating usernames;
+- a source-IP + username budget;
+- failure blocking.
+
+Web sessions are server-side, hashed at rest, bounded per account, and revocable.
+
+TOTP MFA secrets are encrypted with an installation master key using AES-256-GCM. Recovery codes are high-entropy one-time values stored only as SHA-256 hashes. Enabling MFA and creating web sessions synchronize on the account row so a password-only login cannot race through after MFA becomes active. Enabling MFA revokes older sessions.
+
+SMTP AUTH deliberately remains password-only. Therefore MFA-enabled human accounts cannot use SMTP AUTH; applications that need port 587 should use a dedicated least-privilege account with only the necessary sender assignment.
+
+## Submission and outbound authorization
+
+Webmail compose and SMTP submission converge on the same `application/submission` service. That shared layer owns:
+
+- sender authorization;
+- recipient normalization/classification;
+- message-size/recipient bounds;
+- one per-account outbound throughput budget;
+- DKIM signing;
+- transactional queue/local-delivery storage.
+
+Raw SMTP submission receives additional strict RFC header validation. Client-controlled trace/authentication fields are rejected, singleton headers cannot be duplicated, and the visible `From` must be exactly one mailbox authorized for the authenticated envelope sender.
+
+## Direct outbound delivery
+
+External recipients create durable delivery jobs. Workers claim jobs with leases so process crashes can be recovered. Remote SMTP has no distributed transaction with PostgreSQL, so the boundary is intentionally at-least-once: a crash after remote acceptance but before the local completion commit can produce a rare duplicate.
+
+Temporary failures use fast early retries with bounded jitter before longer backoff. Permanent recipient failures finalize the job and generate a local DSN where appropriate.
+
+Direct MX resolution is guarded before dialing. Loopback, private, link-local, CGNAT, multicast, documentation, benchmark, and other non-public destinations are refused to prevent malicious MX records from turning Postlane into an internal-network probe.
+
+MTA-STS policies are fetched over bounded HTTPS, validated, persisted in PostgreSQL, cached, and enforced until expiry. Cached policies periodically re-check the `_mta-sts` TXT policy id so legitimate policy updates are adopted without discarding a still-valid enforcing policy when refresh fails. Under an enforcing policy, every failure before authenticated TLS remains temporary; a pre-TLS attacker cannot manufacture a permanent SMTP failure to force a bounce.
+
+## Storage lifecycle
+
+Three separate controls prevent unbounded growth:
+
+1. per-account mailbox logical quota;
+2. installation-wide logical mail ceiling;
+3. bounded retention for Trash and completed delivery history.
+
+Delete from a normal folder moves to Trash. Delete from Trash is permanent. Housekeeping purges expired Trash projections, terminal queue history, expired sessions, stale MTA-STS entries, and physical messages that no longer have any durable reference.
+
+Housekeeping uses bounded batches so cleanup does not become a long blocking transaction.
+
+## PostgreSQL transaction boundaries
+
+High-value invariants are enforced in repositories, not left to HTTP/SMTP callers:
+
+- password change/reset and session revocation;
+- session creation against the exact authenticated password hash;
+- MFA/session race prevention;
+- quota reservation/release;
+- accepted inbound persistence before SMTP success;
+- queue claiming/leasing;
+- reference-aware physical cleanup.
+
+This keeps security properties consistent across CLI, HTTP, SMTP, and background workers.
+
+## Web security boundary
+
+Webmail uses server-side sessions, secure cookies, same-origin checks, CSRF tokens, bounded request bodies, restrictive response headers, and trusted-proxy parsing that only honors forwarded headers from explicitly configured proxy ranges.
+
+HTML email is not inserted into the normal webmail DOM. It is isolated in a sandboxed iframe with a restrictive CSP and navigation/network-affecting metadata stripped. Attachments are served as downloads with `nosniff` rather than executed in the webmail origin.
+
+## Operations
+
+The daemon exposes:
+
+- liveness/readiness endpoints;
+- Prometheus-format metrics;
+- structured logs;
+- queue inspection/retry;
+- DNS/TLS/DKIM diagnostics;
+- logical mail storage and physical database-size visibility;
+- PostgreSQL-native backup/verify/restore commands.
+
+Readiness is bounded so a health checker cannot create an unbounded PostgreSQL ping workload.
+
+## Migrations
+
+Schema migrations are ordered SQL files embedded in the binary. Applied migration checksums are recorded and verified. Production runs migrations explicitly before starting the new release; automatic migration is disabled by default.
+
+## Source packages
 
 ```text
-pending -> processing -> delivered
-                    \-> deferred -> retry
-                    \-> failed -> local DSN when allowed
+cmd/postlane/          executable entrypoint
+internal/domain/       entities and stable mail/security data concepts
+internal/application/  use cases and ports
+internal/adapters/     SMTP, HTTP, PostgreSQL, DNS, diagnostics, backup
+internal/platform/     configuration, DB bootstrap, MIME, cryptography, logging
+internal/bootstrap/    dependency composition and daemon lifecycle
 ```
-
-Workers claim with transactional locking (`FOR UPDATE SKIP LOCKED`), renew active leases, and recover expired work after crashes. SMTP is inherently at-least-once across the remote-accept/local-commit crash window; Postlane preserves stable Message-IDs and does not claim exactly-once remote delivery.
-
-Manual retry is limited to `failed` and `deferred`. Retry generations preserve immutable historical attempts.
-
-## PostgreSQL storage
-
-PostgreSQL is V1's only persistence backend. It stores:
-
-- identities and address assignments;
-- server-side sessions;
-- raw RFC messages and parsed bodies;
-- recipients and attachments;
-- mailbox projections and flags;
-- message authentication/security evidence;
-- delivery jobs and attempt history;
-- migration checksums.
-
-The schema is created by embedded, versioned SQL migrations. Startup verifies migration checksums and rejects unknown future migrations to prevent accidental binary/schema downgrade.
-
-## HTTP security boundary
-
-Webmail is served by the same process but remains an adapter:
-
-- secure, revocable sessions;
-- HTTP-only/SameSite cookies;
-- same-origin + CSRF checks for mutations;
-- explicit trusted-proxy CIDRs;
-- bounded request header/time limits;
-- private/no-store cache headers;
-- admin role checks;
-- hostile HTML messages rendered in a sandboxed isolated document with restrictive CSP and stripped navigation metadata.
-
-## Process composition
-
-`internal/bootstrap` is the only composition root. It opens configuration, PostgreSQL, repositories, services, SMTP/HTTP servers, diagnostics, delivery workers, and observability once, then shares those dependencies across adapters.
-
-This keeps the CLI, HTTP server, SMTP servers, and workers from constructing different versions of the application.

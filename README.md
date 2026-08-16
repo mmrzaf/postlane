@@ -1,107 +1,123 @@
 # Postlane
 
-Postlane is a small, self-hosted email platform for a single domain. It receives mail over SMTP, stores mail in PostgreSQL, provides private webmail and administration, and can deliver outbound mail directly or through an SMTP relay.
+**Deployment model:** run one active Postlane daemon per mail domain. Abuse budgets are process-local by design; horizontal replicas are not a supported topology.
 
-The project intentionally favors a compact, understandable architecture over broad protocol coverage. There is no public signup, no multi-tenant control plane, no IMAP/POP3 in V1, and no hidden collection of separate mail daemons.
+Postlane is a standalone, single-domain mail server with private webmail. It receives Internet mail over SMTP, stores mail in PostgreSQL, sends mail directly to recipient MX servers, and exposes a small administration surface. It does not require a smart-host relay, spam-filter sidecar, Redis, or a separate mailbox daemon.
 
-## What Postlane includes
+Postlane is intentionally narrow: webmail is the mailbox client; IMAP, POP3, JMAP, public registration, multi-tenant organizations, calendars, contacts, marketing/bulk sending, and mailing-list functionality are outside its scope.
 
-- inbound SMTP with recipient validation, plus addressing, catch-all support, STARTTLS, abuse limits, and open-relay protection;
-- PostgreSQL-backed mailboxes, raw RFC message preservation, parsed bodies, attachments, folders, flags, and search;
-- private webmail with compose, reply, reply-all, forward, attachments, sender identities, and HTML isolation;
-- local delivery without SMTP hairpinning;
-- authenticated SMTP submission on an optional TLS-only listener;
-- persistent outbound queue with leases, retries, delivery history, direct MX delivery, relay delivery, and local DSNs;
-- outbound DKIM signing plus inbound SPF, DKIM, and current DMARC evaluation;
-- admin UI and CLI for accounts, addresses, queue operations, diagnostics, and status;
-- health/readiness endpoints, Prometheus-format metrics, structured logs, and a bounded recent-log view;
-- PostgreSQL-native backup/verify/restore commands;
-- race tests, PostgreSQL integration tests, parser fuzzing, and architecture dependency checks.
+## Included
 
-## V1 scope
+- inbound SMTP with recipient validation, plus addressing, optional catch-all, STARTTLS, open-relay protection, bounded protocol reads, per-IP abuse controls, and transactional quota enforcement;
+- inbound SPF, DKIM, DMARC, optional DNSBL checks, and native deterministic junk scoring for authentication failures, local-domain impersonation, suspicious links, malformed mail, and risky attachments;
+- original message preservation plus trusted local `Received`, `Return-Path`, and `Authentication-Results` metadata;
+- PostgreSQL mailboxes with folders, flags, search, attachments, per-account quotas, installation-wide storage limits, Trash retention, and physical orphan cleanup;
+- private webmail with compose/reply/forward, sender identities, attachment download isolation, sandboxed HTML mail, password management, active-session management, and TOTP two-factor authentication with one-time recovery codes;
+- optional TLS-only authenticated SMTP submission with strict raw-message header validation and sender authorization;
+- one shared per-account outbound budget covering both webmail and SMTP submission;
+- durable direct-MX delivery with leases, crash recovery, fast jittered retries, DKIM signing, MTA-STS enforcement, non-public-destination blocking, and local DSNs;
+- administrator UI and CLI for accounts, addresses, queue operations, diagnostics, status, emergency MFA reset, and backups;
+- health/readiness endpoints, Prometheus-format metrics, structured logs, and bounded recent logs;
+- PostgreSQL-native backup, verification, and restore commands;
+- unit/race/integration/fuzz/architecture tests and a single GitHub Actions release gate.
 
-Postlane is deliberately private and single-domain:
-
-- one configured mail domain;
-- administrator-created accounts only;
-- multiple addresses per account;
-- one address may deliver to multiple accounts;
-- webmail is the primary mailbox client;
-- IMAP, POP3, CalDAV, CardDAV, billing, organizations, and public registration are out of scope.
-
-## Architecture
-
-The internal dependency direction is explicit:
+## Runtime shape
 
 ```text
-protocol / infrastructure adapters
-            |
-            v
-      application services
-            |
-            v
-         domain model
+Internet TCP/25 -----------------------> Postlane SMTP
+Application/SMTP client -- TLS :587 --> Postlane submission (optional)
+Browser HTTPS --> reverse proxy ------> Postlane HTTP on private/loopback port
+Postlane -----------------------------> external PostgreSQL over TLS
+Postlane -- direct TCP/25 ------------> recipient MX servers
 ```
 
-The repository is organized as:
-
-```text
-cmd/postlane/               process entrypoint
-internal/domain/            entities, value objects, mail/delivery models
-internal/application/       use-cases and repository/adapter ports
-internal/adapters/          SMTP, HTTP, PostgreSQL, DNS, diagnostics, backup
-internal/platform/          config, DB bootstrap, MIME, DKIM, password, logging
-internal/bootstrap/         composition root and daemon lifecycle
-deploy/                     production Docker Compose and nginx template
-docs/                       design, testing, deployment, hardening, validation
-```
-
-An architecture test prevents lower layers from importing outward infrastructure layers.
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SDD.md](docs/SDD.md).
+The production Compose file contains only Postlane. PostgreSQL and the HTTPS reverse proxy are intentionally external dependencies.
 
 ## Requirements
 
-For local development:
+- a static public IP with working inbound and outbound TCP/25;
+- forward DNS for the Postlane hostname and matching PTR/rDNS;
+- an external PostgreSQL database; PostgreSQL 17 is the CI/runtime reference version;
+- TLS certificates for SMTP and the external HTTPS reverse proxy;
+- correct MX, SPF, DKIM, and DMARC DNS records;
+- Go 1.25+ when building from source, or the supplied container build;
+- durable encrypted backups outside the Postlane host.
 
-- Go 1.25 or newer;
-- PostgreSQL;
-- optional Mailpit for isolated outbound SMTP testing.
+## First production setup
 
-For the provided runtime container, Postlane also includes PostgreSQL client tools used by backup/restore commands.
+1. Copy `deploy/.env.example` to `deploy/.env` and replace every placeholder.
+2. Generate the MFA encryption key once and store it with your production secrets:
 
-## Quick local start without Docker
+   ```bash
+   openssl rand -base64 32
+   ```
 
-Create a PostgreSQL role/database:
+3. Build or obtain an immutable Postlane image.
+4. Generate a DKIM key with `postlane dkim generate`, publish its DNS record, and mount the private key read-only.
+5. Run database migrations explicitly:
 
-```sql
-CREATE ROLE postlane WITH LOGIN PASSWORD 'postlane';
-CREATE DATABASE postlane OWNER postlane;
-```
+   ```bash
+   postlane migrate
+   ```
 
-Copy the example configuration:
+6. Create the first administrator:
 
-```bash
-cp .env.example .env.local
-```
+   ```bash
+   postlane init --username admin --address admin@example.com --name Administrator
+   ```
 
-For a sealed local test, use `example.test`, localhost listeners, and relay outbound mail to Mailpit. A complete tested configuration is in [docs/LOCAL_TESTING.md](docs/LOCAL_TESTING.md).
+7. Start Postlane, sign in over HTTPS, and enable two-factor authentication for the administrator.
+8. Run `postlane diagnostics` and the production checks in `docs/VALIDATION.md` before publishing or changing the MX record.
 
-Load the environment and build:
+Detailed host permissions, external PostgreSQL TLS, reverse-proxy trust, migration/rollback, backup, DNS, and cutover instructions are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
-```bash
-set -a
-. ./.env.local
-set +a
+## SMTP submission
 
-go mod verify
-go build -o ./postlane ./cmd/postlane
-./postlane migrate
-./postlane init --username admin --address admin@example.test --name Administrator
-./postlane serve
-```
+Port 587 is optional. Keep it disabled unless an application or SMTP client actually needs it.
 
-Webmail defaults to `http://127.0.0.1:8080` in the local-lab configuration.
+When enabled:
+
+- STARTTLS is mandatory before authentication;
+- only assigned sender identities may be used;
+- server-owned/trace headers and duplicate singleton headers are rejected;
+- the visible `From` must match the authenticated envelope sender;
+- accepted messages consume the same account throughput budget as webmail;
+- accounts protected by TOTP MFA cannot use password-only SMTP AUTH. Use a dedicated account with only the sender/address permissions the application needs.
+
+Postlane is not intended for bulk or marketing mail.
+
+## Direct outbound delivery
+
+Postlane delivers external mail directly to destination MX servers.
+
+Temporary failures are retried with jitter using fast early attempts before longer backoff. Direct delivery validates public destination addresses to prevent MX-based internal-network access. When a destination publishes an enforcing MTA-STS policy, Postlane requires a policy-matching MX and authenticated STARTTLS and persists the valid policy cache across restarts.
+
+For deliverability, software correctness is only half the job: PTR/rDNS, SPF, DKIM, DMARC, TLS, IP reputation, low complaint rates, and controlled sending volume all matter.
+
+## Native junk handling
+
+Postlane keeps filtering inside the application. Authentication and native deterministic heuristics contribute to a score; messages at or above `POSTLANE_SPAM_THRESHOLD` go to Junk. DMARC `p=reject` is rejected when `POSTLANE_DMARC_ENFORCE=true`.
+
+The native scorer deliberately favors explainable signals rather than pretending to be a large-provider machine-learning filter. Expect more spam/phishing pressure than a global hosted-mail provider and tune the score using real traffic.
+
+## Security
+
+Important invariants include:
+
+- passwords use Argon2id with a global expensive-work concurrency ceiling;
+- credential throttling includes a source-IP budget independent of username, preventing username rotation from bypassing hashing limits;
+- sessions are server-side, bounded, revocable, and invalidated on password/security changes;
+- MFA secrets are AES-256-GCM encrypted using `POSTLANE_MFA_MASTER_KEY`; recovery codes are stored only as hashes;
+- MFA enablement is serialized with session creation so password-only sessions cannot race past newly enabled MFA;
+- enabling MFA revokes older web sessions; disabling/resetting MFA revokes sessions again;
+- HTML mail is rendered in a sandboxed security boundary and attachments are downloaded rather than executed in the webmail origin;
+- accepted SMTP mail is persisted before the final success response;
+- quota/storage accounting is transactional and reference-aware;
+- outbound direct-MX dialing refuses private, loopback, link-local, and other non-public destination ranges;
+- schema migrations are ordered and checksum-verified;
+- the runtime container is non-root, capability-dropped, read-only, and uses bounded temporary storage.
+
+See [docs/HARDENING.md](docs/HARDENING.md).
 
 ## CLI
 
@@ -112,7 +128,7 @@ postlane migrate
 postlane init
 
 postlane admin create
-postlane account add|list|enable|disable|password
+postlane account add|list|enable|disable|password|mfa-reset
 postlane address add|assign|unassign|list|enable|disable|remove
 
 postlane status
@@ -123,123 +139,42 @@ postlane dkim generate
 postlane backup create|verify|restore
 ```
 
-Run `postlane --help` for exact arguments.
+Run `postlane --help` for exact flags.
 
 ## Configuration
 
-Application configuration is environment-only. The public namespace is `POSTLANE_*`; PostgreSQL uses `DATABASE_URL`.
+Runtime configuration is environment-only. Application settings use `POSTLANE_*`; PostgreSQL uses `DATABASE_URL`.
 
-The complete configuration reference with safe defaults is [.env.example](.env.example).
+- [.env.example](.env.example) is the complete application reference.
+- [deploy/.env.example](deploy/.env.example) adds production Compose/host variables.
 
-Important production values include:
+Never commit `.env`, `.env.local`, DKIM private keys, TLS private keys, database passwords, metrics tokens, or `POSTLANE_MFA_MASTER_KEY`.
 
-```env
-POSTLANE_DOMAIN=example.com
-POSTLANE_HOSTNAME=mail.example.com
-DATABASE_URL=postgres://...
+## Release gate
 
-POSTLANE_PUBLIC_ORIGIN=https://mail.example.com
-POSTLANE_HTTP_SECURE_COOKIES=true
-
-POSTLANE_OUTBOUND_MODE=direct
-POSTLANE_DKIM_ENABLED=true
-POSTLANE_DKIM_SELECTOR=mail
-POSTLANE_DKIM_PRIVATE_KEY=/run/secrets/dkim.pem
-```
-
-Do not commit real `.env` files or private keys. `.env` and `.env.local` are ignored by Git and Docker build context.
-
-## Development Docker Compose
-
-The root `compose.yaml` is for development. It exposes PostgreSQL and application listeners only on localhost.
+A production release is a committed/tagged source tree and an immutable image, not a mutable working directory. Before deployment the exact release must pass:
 
 ```bash
-cp .env.example .env
-docker compose up -d postgres
-docker compose --profile server up --build
+go mod verify
+go vet ./...
+go test -race ./...
+go test -race -tags=integration ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
 ```
 
-The production topology is separate under `deploy/` and does not publish PostgreSQL or the internal HTTP listener.
+The GitHub Actions workflow also performs formatting, minimum-Go compatibility, fuzz smoke runs, a production-shaped binary build, PostgreSQL integration tests, and a final runtime container build.
 
-## Production deployment
-
-Use [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). The intended topology is:
+## Source layout
 
 ```text
-Internet TCP/25  ---> Postlane SMTP
-Internet 80/443  ---> nginx ---> Postlane HTTP
-                          |
-Postlane -----------------+----> private PostgreSQL network
+cmd/postlane/          process entrypoint
+internal/domain/       stable domain/data concepts
+internal/application/  use cases and ports
+internal/adapters/     SMTP, HTTP, PostgreSQL, DNS, diagnostics, backup
+internal/platform/     config, DB, MIME, DKIM, password, secret encryption, logging
+internal/bootstrap/    composition root and daemon lifecycle
+deploy/                production Compose and environment template
+docs/                  architecture, security, deployment, validation
 ```
 
-Prepare A/PTR/SPF/DKIM/DMARC and TLS first. Publish the domain MX record only after inbound SMTP, storage, TLS, diagnostics, and backups have been verified on the production host.
-
-## CI
-
-Postlane ships with two CI definitions:
-
-- `.gitman-ci.yml` for Gitman/Docker-based CI;
-- `.github/workflows/ci.yml` as a portable secondary gate.
-
-The Gitman pipeline builds one Go CI image from the repository, then runs:
-
-1. formatting and module verification;
-2. `go vet`;
-3. unit tests with the race detector;
-4. `govulncheck`;
-5. fuzz smoke runs;
-6. PostgreSQL integration tests on an isolated Docker network;
-7. the final runtime image build;
-8. runtime image/version and OCI-label verification.
-
-Exact Git tags become image/version tags. Non-tagged commits use a `ci-<commit>` image identity, so ordinary commits still validate the Dockerfile without pretending to be releases.
-
-## Testing
-
-```bash
-make fmt-check
-make mod-verify
-make vet
-make test
-make test-race
-make fuzz-smoke
-```
-
-For integration tests, use a disposable database because the suite truncates Postlane tables:
-
-```bash
-createdb -O postlane postlane_test
-TEST_DATABASE_URL='postgres://postlane:postlane@127.0.0.1:5432/postlane_test?sslmode=disable' \
-  go test -race -tags=integration ./...
-```
-
-The configuration tests are hermetic: loading a local `.env.local` into your shell does not change default-value tests.
-
-## Security model
-
-Some important invariants are tested explicitly:
-
-- unauthenticated inbound SMTP cannot relay to external recipients;
-- SMTP submission requires authentication and TLS when enabled;
-- an account can only send from an assigned sender identity;
-- accepted inbound mail is persisted before the SMTP `250` response;
-- local Bcc recipients are not exposed to other local mailbox projections;
-- webmail HTML is isolated and remote navigation metadata is stripped;
-- passwords use Argon2id;
-- web sessions are server-side and revocable;
-- admin mutations require session, role, same-origin, and CSRF checks;
-- delivery jobs are leased and recovered after process failure;
-- schema migration history is checksum-verified;
-- backup manifests are checksummed and destructive restores require explicit confirmation.
-
-See [docs/HARDENING.md](docs/HARDENING.md).
-
-## Release versioning
-
-Version metadata is not hard-coded in the CLI. Release builds inject version, commit, and build time into `internal/platform/buildinfo` using Go linker flags.
-
-A local build reports `postlane dev`. A tagged CI image reports the injected release tag and commit.
-
-## License
-
-No license has been selected in this repository. Add one before publishing Postlane as an open-source project.
+Architecture tests enforce the intended inward dependency direction.

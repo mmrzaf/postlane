@@ -1,308 +1,96 @@
-# Postlane software design document
+# Software design
 
-**Release:** V1  
-**Architecture:** modular monolith  
-**Language:** Go  
-**Database:** PostgreSQL  
-**Deployment target:** one Linux host/VPS, typically containerized
+## Goals
 
-## 1. Product definition
+Postlane provides a compact, auditable mail system for one private/business domain:
 
-Postlane is a private, single-domain email platform. An administrator configures one domain, creates accounts, assigns addresses, and users read/send mail through webmail. There is no public signup.
+- receive standard Internet SMTP safely;
+- store accepted mail durably in PostgreSQL;
+- provide private webmail and account administration;
+- send local and external mail from authorized identities;
+- deliver external recipients directly to their MX hosts;
+- operate without a relay or separate spam daemon;
+- remain recoverable and understandable under failure.
 
-Example:
+## Non-goals
 
-```text
-configured domain: example.com
+Postlane does not provide IMAP, POP3, JMAP, public signup, organizations/tenants, calendar/contact sync, mailing lists, newsletter/bulk delivery, or an extensible plugin ecosystem.
 
-account: alice
-addresses:
-  alice@example.com
-  support@example.com
-```
+## Account/address model
 
-Addresses and accounts are separate. A shared address can deliver to several accounts, and an account may send only from explicitly authorized addresses.
+An account is a login/security identity. An address is a mail identity. Assignments define whether an account may receive for, send from, or use an address as its default sender.
 
-## 2. V1 goals
+This separation allows aliases/shared addresses without conflating mailbox login identity with RFC mailbox identity.
 
-Postlane must:
+## Inbound contract
 
-- receive SMTP mail for configured local addresses;
-- reject anonymous relay to external domains;
-- persist accepted mail durably in PostgreSQL;
-- provide authenticated webmail;
-- support accounts, shared addresses, plus addressing, and optional catch-all;
-- send local mail atomically without external SMTP;
-- queue and deliver external mail directly by MX or through a relay;
-- sign outbound mail with DKIM when configured;
-- evaluate inbound SPF, DKIM, and DMARC;
-- provide bounded abuse controls;
-- provide admin/diagnostic/health/metrics surfaces;
-- survive process restarts without losing accepted or queued mail;
-- support PostgreSQL-native backup/restore.
+Anonymous SMTP can deliver only to configured local recipients. It cannot relay arbitrary external recipients.
 
-## 3. V1 non-goals
+Recipient resolution happens before DATA. After DATA, Postlane bounds parsing, evaluates authentication/native junk policy, then stores the accepted message and mailbox projections transactionally. SMTP success is sent only after that transaction commits.
 
-- public registration;
-- multi-tenant organizations;
-- multiple hosted customer domains;
-- IMAP/POP3;
-- calendar/contacts;
-- mailing lists;
-- distributed storage or clustering;
-- billing;
-- built-in malware engine;
-- exactly-once remote SMTP delivery.
+Quota failures are protocol-significant: account mailbox exhaustion and temporary installation-wide storage pressure are distinguished so remote MTAs can make the right retry decision.
 
-## 4. Identity model
+## Message representation
 
-### Account
+The database retains the original received/generated message bytes and parsed display/search fields. Locally owned transport metadata is stored separately so receiver trace information can be presented without invalidating the exact bytes used for inbound cryptographic authentication evidence.
 
-An authenticated human/admin identity:
+Attachments are decoded for mailbox access but remain bounded by parser/message limits.
 
-```text
-id
-username
-display_name
-password_hash
-role
-status
-created_at
-updated_at
-```
+## Inbound policy
 
-Roles: `admin`, `user`.
+SPF, DKIM and DMARC establish sender-domain authentication/alignment. Optional DNSBL results and built-in deterministic heuristics add junk signals. Policy outcomes are:
 
-### Address
+- accept to Inbox;
+- accept to Junk;
+- temporary defer;
+- permanent reject when an enforced policy requires it.
 
-An email local-part under the configured domain. Addresses do not own passwords.
+A valid authenticated sender can still be malicious. Native content/reputation heuristics therefore supplement authentication rather than treating authentication as proof of safety.
 
-### Account-address assignment
+## Web authentication
 
-A many-to-many mapping with:
+Passwords are Argon2id. Hashing capacity is globally bounded. Credential abuse state includes both source-only and source+username dimensions.
 
-```text
-can_receive
-can_send
-is_default_sender
-```
+Session tokens contain high cryptographic entropy; only token hashes are stored. Sessions are bounded per account and can be revoked individually or as a set.
 
-This supports shared addresses while keeping login identity unambiguous.
+Password/reset mutations revoke sessions as an application invariant rather than relying on each adapter to remember the side effect.
 
-## 5. Mailboxes
+## TOTP MFA
 
-V1 folders:
+TOTP uses the standard 30-second/6-digit HMAC-SHA-1 profile for authenticator interoperability, accepting only the adjacent time window. MFA secrets are encrypted at rest with an installation AES-256-GCM key. One-time recovery codes carry independent high entropy and are stored as hashes.
 
-```text
-Inbox
-Sent
-Archive
-Spam
-Trash
-```
+MFA setup requires password re-verification. Enabling MFA atomically revokes other web sessions while serializing against new session creation. Disabling MFA requires both the current password and a valid authenticator/recovery code and then revokes sessions.
 
-There is intentionally no server-side Drafts feature in V1.
+An operator can reset a lost MFA configuration through the authenticated host CLI; this also revokes web sessions.
 
-Mailbox state is per account/message projection, not stored globally on the canonical message.
+## Submission
 
-## 6. Message storage
+Webmail compose and SMTP submission share the same application service. The shared service owns sender authorization, recipient normalization, account throughput limits, message limits, DKIM signing and persistence.
 
-PostgreSQL stores the original raw RFC message plus parsed metadata. Raw preservation is mandatory so messages can be reparsed and debugging does not depend on parser behavior at receipt time.
+SMTP submission additionally requires TLS and password authentication. Raw submitted headers are normalized/validated before signing. Postlane owns trace/authentication/DKIM fields; clients cannot inject them. Duplicate singleton headers are rejected, closing ambiguous `From`/signing behavior.
 
-Core tables include:
+## Outbound queue
 
-```text
-accounts
-addresses
-account_addresses
-web_sessions
-messages
-message_recipients
-attachments
-mailbox_messages
-message_security
-message_dkim_results
-delivery_jobs
-delivery_attempts
-schema_migrations
-```
+Each external recipient is represented by a durable job. Workers claim due jobs with a lease. A crashed worker's lease is recovered.
 
-Empty security arrays are stored as empty PostgreSQL arrays, never SQL NULL.
+Temporary SMTP/network/DNS failures are retried. Early retries are fast for time-sensitive mail and include random jitter to avoid synchronized retry storms. Retry age and attempt counts are finite.
 
-## 7. Inbound SMTP
+The SMTP remote-accept/local-commit boundary is at-least-once. A crash in the tiny interval after the remote server accepts but before local completion commit may cause a retry/duplicate; arbitrary Internet SMTP cannot participate in a database transaction.
 
-Public server-to-server SMTP supports the required V1 state machine including:
+## Direct SMTP security
 
-```text
-EHLO / HELO
-MAIL FROM
-RCPT TO
-DATA
-RSET
-NOOP
-QUIT
-STARTTLS when configured
-```
+MX names are resolved and only public destination IPs are eligible for direct dialing. The validated IP is pinned for the connection while the MX hostname remains the TLS identity, preventing a second DNS lookup from bypassing the destination check.
 
-Limits include connection count, command/data line bounds, message size, recipient count, timeouts, IP rate controls, and invalid-recipient blocking.
+MTA-STS enforcement upgrades destinations that publish a valid enforcing policy: MX policy match, STARTTLS, and Web-PKI certificate identity are required. Valid policy state persists through PostgreSQL until expiry.
 
-`RCPT TO` accepts only local configured recipients, plus-address forms, or catch-all matches. An anonymous client cannot relay to an external recipient.
+## Deletion and retention
 
-The final `250` after DATA is returned only after persistence succeeds.
+Normal delete moves to Trash. Trash delete is permanent. Housekeeping purges expired Trash, terminal queue history, expired/revoked sessions, stale transport-security cache entries, and unreferenced physical messages in bounded batches.
 
-## 8. Mail authentication and policy
+Logical storage accounting follows physical payload references rather than folder-projection count, preventing double charging/releasing for self-sent/shared mail.
 
-Inbound evidence includes SPF, all relevant DKIM signatures, and DMARC evaluation using the current DNS-tree model. Temporary authentication errors can defer receipt when configured.
+## Operations and recovery
 
-Authentication evidence and policy are separate:
+Readiness requires database access. Metrics/logs expose queue and storage state. Backup commands use PostgreSQL client tools without shell interpolation and produce checksummed metadata.
 
-```text
-SPF/DKIM/DMARC/DNS reputation
-            |
-            v
-      normalized evidence
-            |
-            v
-       inbound policy
-            |
-      accept / spam / defer / reject
-```
-
-This keeps RFC mechanics outside SMTP protocol code and makes the same evidence available to diagnostics/admin views.
-
-## 9. Submission
-
-Two entrypoints share the same submission service:
-
-- authenticated webmail;
-- optional SMTP submission listener.
-
-Submission validates:
-
-- authenticated account;
-- authorized sender identity;
-- message/recipient size limits;
-- local-recipient existence;
-- null reverse-path rules when used by SMTP submission.
-
-The service builds one MIME message, applies DKIM when enabled, and atomically persists Sent/local/queue state.
-
-## 10. Outbound delivery
-
-Modes:
-
-### Direct
-
-Resolve MX and deliver to remote SMTP over TCP/25 with opportunistic STARTTLS.
-
-### Relay
-
-Submit to one configured smart host. Relay credentials may not be used with plaintext transport.
-
-The queue is persistent and leased. Temporary failures defer with backoff; permanent failures create a local DSN unless the original envelope sender was null.
-
-## 11. Webmail
-
-V1 provides:
-
-- Inbox/Sent/Archive/Spam/Trash;
-- message view;
-- compose/reply/reply-all/forward;
-- attachments;
-- sender selection;
-- search;
-- read/star/move/delete;
-- admin console for admin accounts.
-
-Remote/untrusted HTML is never injected directly into the application document.
-
-## 12. Administration
-
-Admin capabilities include:
-
-- create/enable/disable accounts;
-- password reset/session revocation;
-- create/assign/unassign/enable/disable/remove addresses;
-- queue list/detail/manual retry;
-- diagnostics;
-- status/storage/security summaries;
-- bounded recent logs.
-
-Manual queue retry is allowed only for failed or deferred jobs.
-
-## 13. Observability
-
-Structured `slog` output is the durable logging source for the deployment runtime. A bounded in-memory ring exists only for convenient recent-log display.
-
-Endpoints:
-
-```text
-/healthz  process alive
-/readyz   PostgreSQL/application ready
-/metrics  bearer-protected when configured
-```
-
-## 14. Backups
-
-Postlane delegates database archive semantics to PostgreSQL:
-
-- `pg_dump` custom-format archive;
-- adjacent SHA-256/size manifest;
-- verification before restore;
-- explicit target URL;
-- explicit confirmation;
-- additional override when target matches configured live DB;
-- `pg_restore --single-transaction` behavior through the backend;
-- post-restore analysis.
-
-Private DKIM/TLS/configuration files are outside PostgreSQL and must be backed up separately.
-
-## 15. Configuration
-
-Public configuration keys use `POSTLANE_*`; database connectivity uses `DATABASE_URL`.
-
-Configuration is validated at startup. Offline commands load only the minimum required subset (for example DKIM generation does not require a database connection).
-
-## 16. Deployment model
-
-Recommended production services:
-
-```text
-nginx
-Postlane
-PostgreSQL
-```
-
-Public ports:
-
-```text
-25   SMTP
-80   HTTP redirect / certificate workflow
-443  webmail HTTPS
-587  optional authenticated submission
-```
-
-PostgreSQL and Postlane's internal HTTP port are not public.
-
-## 17. Reliability invariants
-
-- SMTP success means the accepted message is durable.
-- Queue state survives restart.
-- Queue claims use leases and deterministic PostgreSQL locking.
-- Local cross-sends acquire account/address locks in deterministic order.
-- Migrations are checksum-verified and unknown future migrations are rejected.
-- Per-job delivery panics are contained at worker boundaries.
-- parsers/readers have explicit bounds.
-
-## 18. Testing requirements
-
-Release gates include:
-
-- formatting;
-- module checksum verification;
-- `go vet`;
-- race-enabled unit tests;
-- PostgreSQL integration tests;
-- fuzz smoke tests for addressing, SMTP, MIME, and HTML isolation;
-- vulnerability scan;
-- runtime container build/version verification.
+Production release procedure is snapshot/backup -> stop or drain old release -> migrate explicitly -> start immutable new release -> validate. Binary rollback after a schema migration is not assumed; restoring the pre-upgrade database snapshot is the safe rollback boundary when an older binary does not understand newer migrations.
