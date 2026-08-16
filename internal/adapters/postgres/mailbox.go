@@ -13,6 +13,8 @@ import (
 
 type MailboxRepository struct{ pool *pgxpool.Pool }
 
+var _ mailbox.Repository = (*MailboxRepository)(nil)
+
 func NewMailboxRepository(pool *pgxpool.Pool) *MailboxRepository {
 	return &MailboxRepository{pool: pool}
 }
@@ -247,19 +249,99 @@ func (r *MailboxRepository) SetStarred(ctx context.Context, accountID, mailboxID
 }
 
 func (r *MailboxRepository) MoveMessage(ctx context.Context, accountID, mailboxID string, folder mailbox.Folder) error {
-	tag, err := r.pool.Exec(ctx, `
-        UPDATE mailbox_messages
-        SET folder = $3,
-            is_spam = ($3 = 'spam'),
-            deleted_at = CASE WHEN $3 = 'trash' THEN COALESCE(deleted_at, now()) ELSE NULL END,
-            updated_at = now()
-        WHERE account_id = $1::uuid AND id = $2::uuid
-    `, accountID, mailboxID, string(folder))
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("move mailbox message: %w", err)
+		return fmt.Errorf("begin mailbox move: %w", err)
 	}
-	if tag.RowsAffected() == 0 {
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := moveMailboxProjectionTx(ctx, tx, accountID, mailboxID, folder); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit mailbox move: %w", err)
+	}
+	return nil
+}
+
+// moveMailboxProjectionTx moves one mailbox projection without tripping the
+// unique (account,message,folder) constraint. Self-sent mail can legitimately
+// have Sent and Inbox projections for the same physical message; if one was
+// already moved to the destination folder, merge user-visible state into that
+// projection and remove only the redundant source row. The account still
+// references the same physical message, so storage accounting is unchanged.
+func moveMailboxProjectionTx(ctx context.Context, tx pgx.Tx, accountID, mailboxID string, folder mailbox.Folder) error {
+	var messageID, currentFolder string
+	var isRead, isStarred bool
+	var deliveryAddressID, envelopeRecipient, senderAddressID string
+	err := tx.QueryRow(ctx, `
+		SELECT message_id::text, folder, is_read, is_starred,
+		       COALESCE(delivery_address_id::text, ''), COALESCE(envelope_recipient, ''), COALESCE(sender_address_id::text, '')
+		FROM mailbox_messages
+		WHERE account_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, accountID, mailboxID).Scan(&messageID, &currentFolder, &isRead, &isStarred, &deliveryAddressID, &envelopeRecipient, &senderAddressID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return mailbox.ErrMessageNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("lock mailbox message for move: %w", err)
+	}
+	if currentFolder == string(folder) {
+		return nil
+	}
+
+	// Serialize folder transitions for all projections of one physical message.
+	// Without this lock, two concurrent moves from different folders can both
+	// observe an empty destination and race into the unique
+	// (account_id,message_id,folder) constraint.
+	var lockedMessage int
+	if err := tx.QueryRow(ctx, `SELECT 1 FROM messages WHERE id = $1::uuid FOR UPDATE`, messageID).Scan(&lockedMessage); err != nil {
+		return fmt.Errorf("lock message for mailbox move: %w", err)
+	}
+
+	var targetID string
+	err = tx.QueryRow(ctx, `
+		SELECT id::text
+		FROM mailbox_messages
+		WHERE account_id = $1::uuid AND message_id = $2::uuid AND folder = $3 AND id <> $4::uuid
+		FOR UPDATE
+	`, accountID, messageID, string(folder), mailboxID).Scan(&targetID)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		if _, err := tx.Exec(ctx, `
+			UPDATE mailbox_messages
+			SET folder = $3,
+			    is_spam = ($3 = 'spam'),
+			    deleted_at = CASE WHEN $3 = 'trash' THEN COALESCE(deleted_at, now()) ELSE NULL END,
+			    updated_at = now()
+			WHERE account_id = $1::uuid AND id = $2::uuid
+		`, accountID, mailboxID, string(folder)); err != nil {
+			return fmt.Errorf("move mailbox message: %w", err)
+		}
+	case err != nil:
+		return fmt.Errorf("check destination mailbox projection: %w", err)
+	default:
+		if _, err := tx.Exec(ctx, `
+			UPDATE mailbox_messages
+			SET is_read = is_read AND $2,
+			    is_starred = is_starred OR $3,
+			    delivery_address_id = COALESCE(delivery_address_id, NULLIF($4, '')::uuid),
+			    envelope_recipient = COALESCE(envelope_recipient, NULLIF($5, '')),
+			    sender_address_id = COALESCE(sender_address_id, NULLIF($6, '')::uuid),
+			    is_spam = ($7 = 'spam'),
+			    -- If another projection of this same physical message was already
+			    in Trash, the user's latest delete should restart the retention
+			    window rather than inherit an old deletion timestamp and vanish
+			    immediately under the janitor.
+			    deleted_at = CASE WHEN $7 = 'trash' THEN now() ELSE NULL END,
+			    updated_at = now()
+			WHERE id = $1::uuid
+		`, targetID, isRead, isStarred, deliveryAddressID, envelopeRecipient, senderAddressID, string(folder)); err != nil {
+			return fmt.Errorf("merge mailbox projection: %w", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM mailbox_messages WHERE account_id = $1::uuid AND id = $2::uuid`, accountID, mailboxID); err != nil {
+			return fmt.Errorf("remove redundant mailbox projection: %w", err)
+		}
 	}
 	return nil
 }
@@ -273,4 +355,130 @@ func (r *MailboxRepository) updateState(ctx context.Context, sql, accountID, mai
 		return mailbox.ErrMessageNotFound
 	}
 	return nil
+}
+
+// DeleteMessage moves a message to Trash on the first delete and permanently
+// removes the mailbox projection when it is already in Trash. The underlying
+// message row is removed only when no mailbox or delivery-queue reference still
+// needs it.
+func (r *MailboxRepository) DeleteMessage(ctx context.Context, accountID, mailboxID string) (bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin mailbox delete: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var messageID, folder string
+	err = tx.QueryRow(ctx, `
+		SELECT message_id::text, folder
+		FROM mailbox_messages
+		WHERE account_id = $1::uuid AND id = $2::uuid
+		FOR UPDATE
+	`, accountID, mailboxID).Scan(&messageID, &folder)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, mailbox.ErrMessageNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("lock mailbox message for delete: %w", err)
+	}
+
+	if folder != string(mailbox.FolderTrash) {
+		if err := moveMailboxProjectionTx(ctx, tx, accountID, mailboxID, mailbox.FolderTrash); err != nil {
+			return false, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, fmt.Errorf("commit move to trash: %w", err)
+		}
+		return false, nil
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM mailbox_messages WHERE account_id = $1::uuid AND id = $2::uuid`, accountID, mailboxID); err != nil {
+		return false, fmt.Errorf("permanently delete mailbox message: %w", err)
+	}
+	if err := releaseMailboxReferenceTx(ctx, tx, accountID, messageID); err != nil {
+		return false, err
+	}
+	if err := deleteOrphanMessageTx(ctx, tx, messageID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit permanent mailbox delete: %w", err)
+	}
+	return true, nil
+}
+
+func (r *MailboxRepository) EmptyTrash(ctx context.Context, accountID string, limit int) (int, bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("begin empty trash: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT id::text, message_id::text
+		FROM mailbox_messages
+		WHERE account_id = $1::uuid AND folder = 'trash'
+		ORDER BY deleted_at NULLS FIRST, id
+		FOR UPDATE SKIP LOCKED
+		LIMIT $2
+	`, accountID, limit)
+	if err != nil {
+		return 0, false, fmt.Errorf("select trash batch: %w", err)
+	}
+	type candidate struct{ mailboxID, messageID string }
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.mailboxID, &c.messageID); err != nil {
+			rows.Close()
+			return 0, false, fmt.Errorf("scan trash batch: %w", err)
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, false, fmt.Errorf("iterate trash batch: %w", err)
+	}
+	rows.Close()
+
+	for _, c := range candidates {
+		if _, err := tx.Exec(ctx, `DELETE FROM mailbox_messages WHERE account_id = $1::uuid AND id = $2::uuid`, accountID, c.mailboxID); err != nil {
+			return 0, false, fmt.Errorf("delete trash message: %w", err)
+		}
+	}
+	messageIDs := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		messageIDs = append(messageIDs, c.messageID)
+	}
+	// One physical message can have multiple mailbox projections for the same
+	// account (for example a self-send that creates Sent and Inbox copies).
+	// Release the account-level charge once per account/message pair after all
+	// selected projections are gone, never once per projection.
+	for _, messageID := range uniqueSortedStrings(messageIDs) {
+		if err := releaseMailboxReferenceTx(ctx, tx, accountID, messageID); err != nil {
+			return 0, false, err
+		}
+	}
+	for _, messageID := range uniqueSortedStrings(messageIDs) {
+		if err := deleteOrphanMessageTx(ctx, tx, messageID); err != nil {
+			return 0, false, err
+		}
+	}
+	var more bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM mailbox_messages WHERE account_id = $1::uuid AND folder = 'trash')`, accountID).Scan(&more); err != nil {
+		return 0, false, fmt.Errorf("check remaining trash: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, false, fmt.Errorf("commit empty trash: %w", err)
+	}
+	return len(candidates), more, nil
+}
+
+func (r *MailboxRepository) StorageUsage(ctx context.Context, accountID string) (int64, error) {
+	var used int64
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE((SELECT logical_bytes FROM mailbox_usage WHERE account_id = $1::uuid), 0)`, accountID).Scan(&used)
+	if err != nil {
+		return 0, fmt.Errorf("query mailbox storage usage: %w", err)
+	}
+	return used, nil
 }

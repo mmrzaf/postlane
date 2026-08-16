@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
+
+	"postlane/internal/domain/identifier"
 )
 
 var (
@@ -15,11 +18,17 @@ var (
 )
 
 type Service struct {
-	repo    Repository
-	metrics RuntimeMetrics
-	logs    LogSource
-	started time.Time
-	now     func() time.Time
+	repo          Repository
+	metrics       RuntimeMetrics
+	logs          LogSource
+	started       time.Time
+	now           func() time.Time
+	cacheMu       sync.Mutex
+	cachedSummary Summary
+	cachedAt      time.Time
+	readyMu       sync.Mutex
+	readyAt       time.Time
+	readyErr      error
 }
 
 func NewService(repo Repository, metrics RuntimeMetrics, logs LogSource, started time.Time) (*Service, error) {
@@ -40,6 +49,17 @@ func NewService(repo Repository, metrics RuntimeMetrics, logs LogSource, started
 
 func (s *Service) Summary(ctx context.Context) (Summary, error) {
 	now := s.now()
+	// /metrics and the admin dashboard can arrive concurrently. The summary
+	// query intentionally aggregates a lot of operational state, including
+	// database size; a short cache prevents monitoring itself becoming load.
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if !s.cachedAt.IsZero() && now.Sub(s.cachedAt) < 10*time.Second {
+		summary := s.cachedSummary
+		summary.GeneratedAt = now
+		summary.Uptime = now.Sub(s.started)
+		return summary, nil
+	}
 	summary, err := s.repo.Summary(ctx, now)
 	if err != nil {
 		return Summary{}, fmt.Errorf("operations summary: %w", err)
@@ -47,6 +67,8 @@ func (s *Service) Summary(ctx context.Context) (Summary, error) {
 	summary.GeneratedAt = now
 	summary.StartedAt = s.started
 	summary.Uptime = now.Sub(s.started)
+	s.cachedSummary = summary
+	s.cachedAt = now
 	return summary, nil
 }
 
@@ -86,7 +108,7 @@ func (s *Service) ListQueue(ctx context.Context, filter QueueFilter) ([]QueueJob
 
 func (s *Service) QueueJob(ctx context.Context, id string) (JobDetail, error) {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if !identifier.ValidUUID(id) {
 		return JobDetail{}, ErrJobNotFound
 	}
 	job, err := s.repo.QueueJob(ctx, id)
@@ -98,7 +120,7 @@ func (s *Service) QueueJob(ctx context.Context, id string) (JobDetail, error) {
 
 func (s *Service) RetryQueueJob(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
-	if id == "" {
+	if !identifier.ValidUUID(id) {
 		return ErrJobNotFound
 	}
 	if err := s.repo.RetryQueueJob(ctx, id, s.now()); err != nil {
@@ -108,8 +130,28 @@ func (s *Service) RetryQueueJob(ctx context.Context, id string) error {
 }
 
 func (s *Service) Ready(ctx context.Context) error {
-	if err := s.repo.Ping(ctx); err != nil {
-		return fmt.Errorf("database readiness: %w", err)
+	// Readiness is commonly scraped by both an orchestrator and an external
+	// load balancer. Coalesce those probes so an accidentally public /readyz
+	// endpoint cannot become an unbounded PostgreSQL ping amplifier. Keep the
+	// TTL deliberately short so real database failures still surface quickly.
+	const cacheTTL = 2 * time.Second
+	now := s.now()
+
+	s.readyMu.Lock()
+	defer s.readyMu.Unlock()
+	if !s.readyAt.IsZero() && now.Sub(s.readyAt) < cacheTTL {
+		return s.readyErr
 	}
-	return nil
+
+	err := s.repo.Ping(ctx)
+	if err != nil {
+		err = fmt.Errorf("database readiness: %w", err)
+	}
+	// Do not let one caller's canceled/deadline-exceeded context poison the
+	// shared readiness cache for otherwise healthy callers.
+	if ctx.Err() == nil {
+		s.readyAt = now
+		s.readyErr = err
+	}
+	return err
 }

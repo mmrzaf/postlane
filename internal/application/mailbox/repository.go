@@ -10,4 +10,7 @@ type Repository interface {
 	SetRead(ctx context.Context, accountID, mailboxID string, read bool) error
 	SetStarred(ctx context.Context, accountID, mailboxID string, starred bool) error
 	MoveMessage(ctx context.Context, accountID, mailboxID string, folder Folder) error
+	DeleteMessage(ctx context.Context, accountID, mailboxID string) (permanent bool, err error)
+	EmptyTrash(ctx context.Context, accountID string, limit int) (deleted int, more bool, err error)
+	StorageUsage(ctx context.Context, accountID string) (int64, error)
 }

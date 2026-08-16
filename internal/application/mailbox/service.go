@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"postlane/internal/domain/identifier"
 )
 
 var (
@@ -54,6 +56,9 @@ func (s *Service) List(ctx context.Context, accountID string, opts ListOptions) 
 }
 
 func (s *Service) Open(ctx context.Context, accountID, mailboxID string) (MessageDetail, error) {
+	if !identifier.ValidUUID(mailboxID) {
+		return MessageDetail{}, ErrMessageNotFound
+	}
 	detail, err := s.repo.GetMessage(ctx, accountID, mailboxID)
 	if err != nil {
 		return MessageDetail{}, err
@@ -68,6 +73,9 @@ func (s *Service) Open(ctx context.Context, accountID, mailboxID string) (Messag
 }
 
 func (s *Service) Attachment(ctx context.Context, accountID, attachmentID string) (Attachment, error) {
+	if !identifier.ValidUUID(attachmentID) {
+		return Attachment{}, ErrAttachmentNotFound
+	}
 	attachment, err := s.repo.GetAttachment(ctx, accountID, attachmentID)
 	if err != nil {
 		return Attachment{}, err
@@ -84,20 +92,52 @@ func (s *Service) Counts(ctx context.Context, accountID string) (FolderCounts, e
 }
 
 func (s *Service) SetRead(ctx context.Context, accountID, mailboxID string, read bool) error {
+	if !identifier.ValidUUID(mailboxID) {
+		return ErrMessageNotFound
+	}
 	return s.repo.SetRead(ctx, accountID, mailboxID, read)
 }
 
 func (s *Service) SetStarred(ctx context.Context, accountID, mailboxID string, starred bool) error {
+	if !identifier.ValidUUID(mailboxID) {
+		return ErrMessageNotFound
+	}
 	return s.repo.SetStarred(ctx, accountID, mailboxID, starred)
 }
 
 func (s *Service) Move(ctx context.Context, accountID, mailboxID string, folder Folder) error {
+	if !identifier.ValidUUID(mailboxID) {
+		return ErrMessageNotFound
+	}
 	if !folder.UserMovable() {
 		return ErrInvalidFolder
 	}
 	return s.repo.MoveMessage(ctx, accountID, mailboxID, folder)
 }
 
-func (s *Service) Delete(ctx context.Context, accountID, mailboxID string) error {
-	return s.repo.MoveMessage(ctx, accountID, mailboxID, FolderTrash)
+func (s *Service) Delete(ctx context.Context, accountID, mailboxID string) (bool, error) {
+	if strings.TrimSpace(accountID) == "" || !identifier.ValidUUID(strings.TrimSpace(mailboxID)) {
+		return false, ErrMessageNotFound
+	}
+	return s.repo.DeleteMessage(ctx, accountID, mailboxID)
+}
+
+func (s *Service) EmptyTrash(ctx context.Context, accountID string, limit int) (int, bool, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return 0, false, ErrMessageNotFound
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 2000 {
+		limit = 2000
+	}
+	return s.repo.EmptyTrash(ctx, accountID, limit)
+}
+
+func (s *Service) StorageUsage(ctx context.Context, accountID string) (int64, error) {
+	if strings.TrimSpace(accountID) == "" {
+		return 0, ErrMessageNotFound
+	}
+	return s.repo.StorageUsage(ctx, accountID)
 }

@@ -8,13 +8,14 @@ import (
 )
 
 type operationsRepoFake struct {
-	summary Summary
-	jobs    []QueueJob
-	detail  JobDetail
-	pingErr error
-	retryID string
-	retryAt time.Time
-	filter  QueueFilter
+	summary   Summary
+	jobs      []QueueJob
+	detail    JobDetail
+	pingErr   error
+	pingCalls int
+	retryID   string
+	retryAt   time.Time
+	filter    QueueFilter
 }
 
 func (f *operationsRepoFake) Summary(context.Context, time.Time) (Summary, error) {
@@ -32,7 +33,10 @@ func (f *operationsRepoFake) RetryQueueJob(_ context.Context, id string, now tim
 	f.retryAt = now
 	return nil
 }
-func (f *operationsRepoFake) Ping(context.Context) error { return f.pingErr }
+func (f *operationsRepoFake) Ping(context.Context) error {
+	f.pingCalls++
+	return f.pingErr
+}
 
 type metricsFake map[string]uint64
 
@@ -80,10 +84,13 @@ func TestServiceNormalizesOperationalInputs(t *testing.T) {
 	if repo.filter.Status != "pending" || repo.filter.Limit != 500 {
 		t.Fatalf("filter=%#v", repo.filter)
 	}
-	if err := service.RetryQueueJob(context.Background(), " job-1 "); err != nil {
+	if err := service.RetryQueueJob(context.Background(), "not-a-uuid"); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("malformed retry id err=%v", err)
+	}
+	if err := service.RetryQueueJob(context.Background(), " 550e8400-e29b-41d4-a716-446655440000 "); err != nil {
 		t.Fatal(err)
 	}
-	if repo.retryID != "job-1" || !repo.retryAt.Equal(now) {
+	if repo.retryID != "550e8400-e29b-41d4-a716-446655440000" || !repo.retryAt.Equal(now) {
 		t.Fatalf("retry=%q %v", repo.retryID, repo.retryAt)
 	}
 }
@@ -96,8 +103,23 @@ func TestServiceReadinessAndLogLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	now := time.Date(2026, 8, 16, 0, 0, 0, 0, time.UTC)
+	service.now = func() time.Time { return now }
 	if err := service.Ready(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("Ready=%v", err)
+	}
+	if err := service.Ready(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("cached Ready=%v", err)
+	}
+	if repo.pingCalls != 1 {
+		t.Fatalf("readiness pings=%d, want 1 inside cache window", repo.pingCalls)
+	}
+	now = now.Add(3 * time.Second)
+	if err := service.Ready(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("refreshed Ready=%v", err)
+	}
+	if repo.pingCalls != 2 {
+		t.Fatalf("readiness pings=%d, want refresh after cache expiry", repo.pingCalls)
 	}
 	if got := service.RecentLogs(1); len(got) != 1 || got[0].Message != "one" {
 		t.Fatalf("logs=%#v", got)
