@@ -1,31 +1,25 @@
-ARG GO_IMAGE=golang:1.26.5-bookworm
-ARG RUNTIME_IMAGE=postgres:17.10-bookworm
+ARG GO_IMAGE=golang:1.26-bookworm
+ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 
-FROM ${GO_IMAGE} AS go-base
+FROM ${GO_IMAGE} AS builder
 
-ARG DEBIAN_MIRROR=
-ARG DEBIAN_SECURITY_MIRROR=
-ARG GOPROXY=https://proxy.golang.org,direct
+ARG DEBIAN_MIRROR=http://linux-mirror.liara.ir/repository/debian
+ARG DEBIAN_SECURITY_MIRROR=http://linux-mirror.liara.ir/repository/debian-security
+ARG GOPROXY=https://mirror.abrha.net/repository/go/,direct
 
 ENV GOPROXY=${GOPROXY} \
     GOTOOLCHAIN=local
 
 RUN set -eu; \
-    if [ -n "$DEBIAN_MIRROR" ]; then \
-        if [ -z "$DEBIAN_SECURITY_MIRROR" ]; then \
-            DEBIAN_SECURITY_MIRROR="$DEBIAN_MIRROR"; \
-        fi; \
-        rm -f /etc/apt/sources.list.d/debian.sources; \
-        printf '%s\n' \
-            "deb $DEBIAN_MIRROR bookworm main" \
-            "deb $DEBIAN_MIRROR bookworm-updates main" \
-            "deb $DEBIAN_SECURITY_MIRROR bookworm-security main" \
-            > /etc/apt/sources.list; \
-    fi; \
+    rm -f /etc/apt/sources.list.d/debian.sources; \
+    printf 'deb %s bookworm main\ndeb %s bookworm-updates main\ndeb %s bookworm-security main\n' \
+        "$DEBIAN_MIRROR" \
+        "$DEBIAN_MIRROR" \
+        "$DEBIAN_SECURITY_MIRROR" \
+        > /etc/apt/sources.list; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        --no-install-recommends \
+    apt-get install -y --no-install-recommends \
         git \
         ca-certificates; \
     rm -rf /var/lib/apt/lists/*
@@ -34,18 +28,9 @@ WORKDIR /src
 
 COPY go.mod go.sum ./
 
-RUN go mod download \
-    && go mod verify
-
-
-FROM go-base AS source
+RUN go mod download && go mod verify
 
 COPY . .
-
-
-FROM source AS ci
-
-FROM source AS build
 
 ARG VERSION=dev
 ARG COMMIT=unknown
@@ -58,33 +43,28 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
       -X postlane/internal/platform/buildinfo.Version=${VERSION} \
       -X postlane/internal/platform/buildinfo.Commit=${COMMIT} \
       -X postlane/internal/platform/buildinfo.BuiltAt=${BUILD_DATE}" \
-    -o /out/postlane \
+    -o /postlane \
     ./cmd/postlane
 
 
-FROM ${RUNTIME_IMAGE} AS runtime
+FROM ${RUNTIME_IMAGE}
 
-ARG DEBIAN_MIRROR=
-ARG DEBIAN_SECURITY_MIRROR=
+ARG DEBIAN_MIRROR=http://linux-mirror.liara.ir/repository/debian
+ARG DEBIAN_SECURITY_MIRROR=http://linux-mirror.liara.ir/repository/debian-security
 
 RUN set -eu; \
-    if [ -n "$DEBIAN_MIRROR" ]; then \
-        if [ -z "$DEBIAN_SECURITY_MIRROR" ]; then \
-            DEBIAN_SECURITY_MIRROR="$DEBIAN_MIRROR"; \
-        fi; \
-        rm -f /etc/apt/sources.list.d/debian.sources; \
-        printf '%s\n' \
-            "deb $DEBIAN_MIRROR bookworm main" \
-            "deb $DEBIAN_MIRROR bookworm-updates main" \
-            "deb $DEBIAN_SECURITY_MIRROR bookworm-security main" \
-            > /etc/apt/sources.list; \
-    fi; \
+    rm -f /etc/apt/sources.list.d/debian.sources; \
+    printf 'deb %s bookworm main\ndeb %s bookworm-updates main\ndeb %s bookworm-security main\n' \
+        "$DEBIAN_MIRROR" \
+        "$DEBIAN_MIRROR" \
+        "$DEBIAN_SECURITY_MIRROR" \
+        > /etc/apt/sources.list; \
     apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        --no-install-recommends \
+    apt-get install -y --no-install-recommends \
         ca-certificates \
         tzdata \
-        curl; \
+        curl \
+        postgresql-client; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --gid 10001 postlane; \
     useradd \
@@ -100,7 +80,7 @@ RUN set -eu; \
     command -v pg_restore >/dev/null; \
     command -v psql >/dev/null
 
-COPY --from=build /out/postlane /usr/local/bin/postlane
+COPY --from=builder /postlane /usr/local/bin/postlane
 
 USER postlane:postlane
 
