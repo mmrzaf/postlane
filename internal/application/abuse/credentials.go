@@ -8,19 +8,23 @@ import (
 )
 
 type CredentialOptions struct {
-	AttemptRate   int
-	AttemptWindow time.Duration
-	FailureLimit  int
-	FailureWindow time.Duration
-	BlockDuration time.Duration
+	SourceAttemptRate   int
+	SourceAttemptWindow time.Duration
+	AttemptRate         int
+	AttemptWindow       time.Duration
+	FailureLimit        int
+	FailureWindow       time.Duration
+	BlockDuration       time.Duration
 }
 
 const maxTrackedCredentialStates = 16_384
 
 // CredentialGate bounds expensive password verification and repeated bad
-// credentials. Keys are deliberately supplied by the protocol adapter so HTTP
-// can use source+username behind a reverse proxy while SMTP can use its direct
-// peer address+username.
+// credentials. It applies two independent token buckets: one to the source
+// identity (normally the client IP) and one to source+username. The source
+// bucket prevents username rotation from bypassing admission control while the
+// credential bucket keeps brute-force attempts against one account tightly
+// constrained.
 type CredentialGate struct {
 	mu     sync.Mutex
 	opts   CredentialOptions
@@ -37,43 +41,55 @@ type credentialState struct {
 }
 
 func NewCredentialGate(opts CredentialOptions) (*CredentialGate, error) {
-	if opts.AttemptRate <= 0 || opts.FailureLimit <= 0 {
+	if opts.SourceAttemptRate <= 0 || opts.AttemptRate <= 0 || opts.FailureLimit <= 0 {
 		return nil, errors.New("credential abuse limits must be positive")
 	}
-	if opts.AttemptWindow <= 0 || opts.FailureWindow <= 0 || opts.BlockDuration <= 0 {
+	if opts.SourceAttemptWindow <= 0 || opts.AttemptWindow <= 0 || opts.FailureWindow <= 0 || opts.BlockDuration <= 0 {
 		return nil, errors.New("credential abuse windows must be positive")
 	}
 	return &CredentialGate{opts: opts, states: make(map[string]*credentialState), now: time.Now}, nil
 }
 
-func (g *CredentialGate) Allow(key string) error {
-	key = normalizeCredentialKey(key)
-	if key == "" {
+func (g *CredentialGate) Allow(sourceKey, credentialKey string) error {
+	sourceKey = normalizeCredentialKey(sourceKey)
+	credentialKey = normalizeCredentialKey(credentialKey)
+	if sourceKey == "" || credentialKey == "" {
 		return ErrRateLimited
 	}
+	// Prefix the namespaces so an unusual username/source string can never make
+	// the source and credential buckets accidentally alias each other.
+	sourceKey = "source:" + sourceKey
+	credentialKey = "credential:" + credentialKey
+
 	now := g.now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	state := g.stateLocked(key, now)
-	if now.Before(state.blockedTil) {
+
+	credential := g.stateLocked(credentialKey, now)
+	if now.Before(credential.blockedTil) {
 		return ErrBlocked
 	}
-	if !takeToken(&state.attempts, now, g.opts.AttemptRate, g.opts.AttemptWindow) {
+	source := g.stateLocked(sourceKey, now)
+	if !takeToken(&source.attempts, now, g.opts.SourceAttemptRate, g.opts.SourceAttemptWindow) {
+		return ErrRateLimited
+	}
+	if !takeToken(&credential.attempts, now, g.opts.AttemptRate, g.opts.AttemptWindow) {
 		return ErrRateLimited
 	}
 	return nil
 }
 
 // RecordFailure returns true when this failure crosses the blocking threshold.
-func (g *CredentialGate) RecordFailure(key string) bool {
-	key = normalizeCredentialKey(key)
-	if key == "" {
+func (g *CredentialGate) RecordFailure(credentialKey string) bool {
+	credentialKey = normalizeCredentialKey(credentialKey)
+	if credentialKey == "" {
 		return false
 	}
+	credentialKey = "credential:" + credentialKey
 	now := g.now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	state := g.stateLocked(key, now)
+	state := g.stateLocked(credentialKey, now)
 	if state.failStart.IsZero() || now.Sub(state.failStart) >= g.opts.FailureWindow {
 		state.failStart = now
 		state.failures = 0
@@ -88,13 +104,14 @@ func (g *CredentialGate) RecordFailure(key string) bool {
 	return false
 }
 
-func (g *CredentialGate) RecordSuccess(key string) {
-	key = normalizeCredentialKey(key)
-	if key == "" {
+func (g *CredentialGate) RecordSuccess(credentialKey string) {
+	credentialKey = normalizeCredentialKey(credentialKey)
+	if credentialKey == "" {
 		return
 	}
+	credentialKey = "credential:" + credentialKey
 	g.mu.Lock()
-	if state := g.states[key]; state != nil {
+	if state := g.states[credentialKey]; state != nil {
 		state.failures = 0
 		state.failStart = time.Time{}
 		state.blockedTil = time.Time{}

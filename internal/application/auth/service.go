@@ -10,12 +10,15 @@ import (
 	"time"
 
 	"postlane/internal/domain/addressing"
+	"postlane/internal/domain/identifier"
 	domainidentity "postlane/internal/domain/identity"
 )
 
 var (
-	ErrInvalidCredentials = errors.New("invalid credentials")
-	ErrInvalidSession     = errors.New("invalid session")
+	ErrInvalidCredentials   = errors.New("invalid credentials")
+	ErrInvalidSession       = errors.New("invalid session")
+	ErrAuthenticationBusy   = errors.New("authentication capacity exhausted")
+	ErrSecondFactorRequired = errors.New("multi-factor authentication is required")
 )
 
 type PasswordVerifier interface {
@@ -24,27 +27,35 @@ type PasswordVerifier interface {
 	NeedsRehash(encoded string) bool
 }
 
+type SecondFactorVerifier interface {
+	Enabled(ctx context.Context, accountID string) (bool, error)
+	Verify(ctx context.Context, accountID, code string) (bool, error)
+}
+
 type CredentialRepository interface {
 	FindCredentialsByUsername(ctx context.Context, username string) (domainidentity.Credentials, error)
-	UpdatePasswordHash(ctx context.Context, username, passwordHash string) error
+	UpdatePasswordHashIfCurrent(ctx context.Context, username, currentHash, passwordHash string) error
 }
 
 type SessionRepository interface {
-	CreateSession(ctx context.Context, session SessionRecord) error
+	CreateSession(ctx context.Context, session SessionRecord, authenticatedPasswordHash string, secondFactorVerified bool) error
 	FindSessionByTokenHash(ctx context.Context, tokenHash []byte, now time.Time) (SessionRecord, error)
 	RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) error
 	DeleteExpiredSessions(ctx context.Context, now time.Time) error
 	RevokeSessionsByAccountID(ctx context.Context, accountID string) error
+	ListSessionsByAccountID(ctx context.Context, accountID string, now time.Time) ([]SessionRecord, error)
+	RevokeSessionByIDAndAccountID(ctx context.Context, accountID, sessionID string) error
 }
 
 type SessionRecord struct {
-	ID        string
-	Account   domainidentity.Account
-	TokenHash []byte
-	UserAgent string
-	RemoteIP  string
-	CreatedAt time.Time
-	ExpiresAt time.Time
+	ID         string
+	Account    domainidentity.Account
+	TokenHash  []byte
+	UserAgent  string
+	RemoteIP   string
+	CreatedAt  time.Time
+	LastSeenAt time.Time
+	ExpiresAt  time.Time
 }
 
 type LoginResult struct {
@@ -55,15 +66,16 @@ type LoginResult struct {
 }
 
 type Service struct {
-	credentials CredentialRepository
-	sessions    SessionRepository
-	passwords   PasswordVerifier
-	dummyHash   string
-	sessionTTL  time.Duration
-	now         func() time.Time
+	credentials  CredentialRepository
+	sessions     SessionRepository
+	passwords    PasswordVerifier
+	secondFactor SecondFactorVerifier
+	dummyHash    string
+	sessionTTL   time.Duration
+	now          func() time.Time
 }
 
-func NewService(credentials CredentialRepository, sessions SessionRepository, passwords PasswordVerifier, sessionTTL time.Duration) (*Service, error) {
+func NewService(credentials CredentialRepository, sessions SessionRepository, passwords PasswordVerifier, secondFactor SecondFactorVerifier, sessionTTL time.Duration) (*Service, error) {
 	if credentials == nil {
 		return nil, errors.New("credential repository is required")
 	}
@@ -81,54 +93,84 @@ func NewService(credentials CredentialRepository, sessions SessionRepository, pa
 		return nil, fmt.Errorf("create authentication dummy hash: %w", err)
 	}
 	return &Service{
-		credentials: credentials,
-		sessions:    sessions,
-		passwords:   passwords,
-		dummyHash:   dummyHash,
-		sessionTTL:  sessionTTL,
-		now:         func() time.Time { return time.Now().UTC() },
+		credentials:  credentials,
+		sessions:     sessions,
+		passwords:    passwords,
+		secondFactor: secondFactor,
+		dummyHash:    dummyHash,
+		sessionTTL:   sessionTTL,
+		now:          func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
-func (s *Service) Authenticate(ctx context.Context, username, password string) (domainidentity.Account, bool, error) {
+func (s *Service) authenticateCredentials(ctx context.Context, username, password string) (domainidentity.Credentials, bool, error) {
 	if len(password) > 1024 {
-		_, _ = s.passwords.Compare("postlane-overlong-input", s.dummyHash)
-		return domainidentity.Account{}, false, ErrInvalidCredentials
+		if _, err := s.passwords.Compare("postlane-overlong-input", s.dummyHash); passwordCapacityExceeded(err) {
+			return domainidentity.Credentials{}, false, ErrAuthenticationBusy
+		}
+		return domainidentity.Credentials{}, false, ErrInvalidCredentials
 	}
 	normalized, err := addressing.NormalizeUsername(username)
 	if err != nil {
-		_, _ = s.passwords.Compare(password, s.dummyHash)
-		return domainidentity.Account{}, false, ErrInvalidCredentials
+		if _, compareErr := s.passwords.Compare(password, s.dummyHash); passwordCapacityExceeded(compareErr) {
+			return domainidentity.Credentials{}, false, ErrAuthenticationBusy
+		}
+		return domainidentity.Credentials{}, false, ErrInvalidCredentials
 	}
 
 	credentials, err := s.credentials.FindCredentialsByUsername(ctx, normalized)
 	if errors.Is(err, domainidentity.ErrAccountNotFound) {
-		_, _ = s.passwords.Compare(password, s.dummyHash)
-		return domainidentity.Account{}, false, ErrInvalidCredentials
+		if _, compareErr := s.passwords.Compare(password, s.dummyHash); passwordCapacityExceeded(compareErr) {
+			return domainidentity.Credentials{}, false, ErrAuthenticationBusy
+		}
+		return domainidentity.Credentials{}, false, ErrInvalidCredentials
 	}
 	if err != nil {
-		return domainidentity.Account{}, false, err
+		return domainidentity.Credentials{}, false, err
 	}
 
 	ok, err := s.passwords.Compare(password, credentials.PasswordHash)
 	if err != nil {
-		return domainidentity.Account{}, false, fmt.Errorf("verify stored password hash: %w", err)
+		if passwordCapacityExceeded(err) {
+			return domainidentity.Credentials{}, false, ErrAuthenticationBusy
+		}
+		return domainidentity.Credentials{}, false, fmt.Errorf("verify stored password hash: %w", err)
 	}
 	if !ok || credentials.Account.Status != domainidentity.StatusActive {
-		return domainidentity.Account{}, false, ErrInvalidCredentials
+		return domainidentity.Credentials{}, false, ErrInvalidCredentials
 	}
-	return credentials.Account, s.passwords.NeedsRehash(credentials.PasswordHash), nil
+	return credentials, s.passwords.NeedsRehash(credentials.PasswordHash), nil
 }
 
-func (s *Service) Login(ctx context.Context, username, password, userAgent, remoteIP string) (LoginResult, error) {
-	account, needsRehash, err := s.Authenticate(ctx, username, password)
+func (s *Service) Authenticate(ctx context.Context, username, password string) (domainidentity.Account, bool, error) {
+	credentials, needsRehash, err := s.authenticateCredentials(ctx, username, password)
+	if err != nil {
+		return domainidentity.Account{}, false, err
+	}
+	return credentials.Account, needsRehash, nil
+}
+
+func (s *Service) Login(ctx context.Context, username, password, secondFactorCode, userAgent, remoteIP string) (LoginResult, error) {
+	credentials, needsRehash, err := s.authenticateCredentials(ctx, username, password)
 	if err != nil {
 		return LoginResult{}, err
 	}
-
-	if needsRehash {
-		if hash, hashErr := s.passwords.Hash(password); hashErr == nil {
-			_ = s.credentials.UpdatePasswordHash(ctx, account.Username, hash)
+	account := credentials.Account
+	secondFactorVerified := false
+	if s.secondFactor != nil {
+		enabled, factorErr := s.secondFactor.Enabled(ctx, account.ID)
+		if factorErr != nil {
+			return LoginResult{}, fmt.Errorf("check multi-factor status: %w", factorErr)
+		}
+		if enabled {
+			ok, factorErr := s.secondFactor.Verify(ctx, account.ID, secondFactorCode)
+			if factorErr != nil {
+				return LoginResult{}, fmt.Errorf("verify multi-factor code: %w", factorErr)
+			}
+			if !ok {
+				return LoginResult{}, ErrInvalidCredentials
+			}
+			secondFactorVerified = true
 		}
 	}
 
@@ -139,16 +181,28 @@ func (s *Service) Login(ctx context.Context, username, password, userAgent, remo
 	now := s.now()
 	expiresAt := now.Add(s.sessionTTL)
 	if err := s.sessions.CreateSession(ctx, SessionRecord{
-		Account:   account,
-		TokenHash: hash,
-		UserAgent: truncate(userAgent, 512),
-		RemoteIP:  truncate(remoteIP, 64),
-		CreatedAt: now,
-		ExpiresAt: expiresAt,
-	}); err != nil {
+		Account:    account,
+		TokenHash:  hash,
+		UserAgent:  truncate(userAgent, 512),
+		RemoteIP:   truncate(remoteIP, 64),
+		CreatedAt:  now,
+		LastSeenAt: now,
+		ExpiresAt:  expiresAt,
+	}, credentials.PasswordHash, secondFactorVerified); err != nil {
+		if errors.Is(err, ErrInvalidCredentials) {
+			return LoginResult{}, ErrInvalidCredentials
+		}
 		return LoginResult{}, fmt.Errorf("create session: %w", err)
 	}
-	_ = s.sessions.DeleteExpiredSessions(ctx, now)
+
+	// Rehash only after the session transaction has verified that the same
+	// password hash is still current. The compare-and-swap update prevents an
+	// opportunistic rehash from overwriting a concurrent intentional reset.
+	if needsRehash {
+		if newHash, hashErr := s.passwords.Hash(password); hashErr == nil {
+			_ = s.credentials.UpdatePasswordHashIfCurrent(ctx, account.Username, credentials.PasswordHash, newHash)
+		}
+	}
 	return LoginResult{Account: account, SessionToken: token, ExpiresAt: expiresAt, PasswordNeedsRehash: needsRehash}, nil
 }
 
@@ -191,6 +245,30 @@ func (s *Service) RevokeAccountSessions(ctx context.Context, accountID string) e
 	return nil
 }
 
+func (s *Service) ListAccountSessions(ctx context.Context, accountID string) ([]SessionRecord, error) {
+	if accountID == "" {
+		return nil, ErrInvalidSession
+	}
+	sessions, err := s.sessions.ListSessionsByAccountID(ctx, accountID, s.now())
+	if err != nil {
+		return nil, fmt.Errorf("list account sessions: %w", err)
+	}
+	return sessions, nil
+}
+
+func (s *Service) RevokeAccountSession(ctx context.Context, accountID, sessionID string) error {
+	if accountID == "" || !identifier.ValidUUID(sessionID) {
+		return ErrInvalidSession
+	}
+	if err := s.sessions.RevokeSessionByIDAndAccountID(ctx, accountID, sessionID); err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			return ErrInvalidSession
+		}
+		return fmt.Errorf("revoke account session: %w", err)
+	}
+	return nil
+}
+
 func newSessionToken() (string, []byte, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
@@ -219,20 +297,41 @@ func truncate(value string, max int) string {
 	return value[:max]
 }
 
+type passwordCapacityError interface {
+	PasswordCapacityExceeded() bool
+}
+
+func passwordCapacityExceeded(err error) bool {
+	if err == nil {
+		return false
+	}
+	var capacity passwordCapacityError
+	return errors.As(err, &capacity) && capacity.PasswordCapacityExceeded()
+}
+
 var ErrSessionNotFound = errors.New("session not found")
 
 // AuthenticateProtocol verifies credentials for non-HTTP protocol adapters
 // such as SMTP submission. It performs the same opportunistic password-hash
 // upgrade as web login without creating a web session.
 func (s *Service) AuthenticateProtocol(ctx context.Context, username, password string) (domainidentity.Account, error) {
-	account, needsRehash, err := s.Authenticate(ctx, username, password)
+	credentials, needsRehash, err := s.authenticateCredentials(ctx, username, password)
 	if err != nil {
 		return domainidentity.Account{}, err
 	}
-	if needsRehash {
-		if hash, hashErr := s.passwords.Hash(password); hashErr == nil {
-			_ = s.credentials.UpdatePasswordHash(ctx, account.Username, hash)
+	if s.secondFactor != nil {
+		enabled, factorErr := s.secondFactor.Enabled(ctx, credentials.Account.ID)
+		if factorErr != nil {
+			return domainidentity.Account{}, fmt.Errorf("check protocol multi-factor status: %w", factorErr)
+		}
+		if enabled {
+			return domainidentity.Account{}, ErrSecondFactorRequired
 		}
 	}
-	return account, nil
+	if needsRehash {
+		if newHash, hashErr := s.passwords.Hash(password); hashErr == nil {
+			_ = s.credentials.UpdatePasswordHashIfCurrent(ctx, credentials.Account.Username, credentials.PasswordHash, newHash)
+		}
+	}
+	return credentials.Account, nil
 }

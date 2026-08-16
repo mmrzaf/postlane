@@ -18,31 +18,40 @@ const (
 )
 
 var (
-	ErrInvalidPasswordHash = errors.New("invalid password hash")
-	ErrPasswordTooLong     = errors.New("password exceeds maximum length")
+	ErrInvalidPasswordHash       = errors.New("invalid password hash")
+	ErrPasswordTooLong           = errors.New("password exceeds maximum length")
+	ErrPasswordBusy        error = passwordCapacityError{}
 )
 
+type passwordCapacityError struct{}
+
+func (passwordCapacityError) Error() string                  { return "password hashing capacity exhausted" }
+func (passwordCapacityError) PasswordCapacityExceeded() bool { return true }
+
 type PasswordParams struct {
-	MemoryKiB   uint32
-	Iterations  uint32
-	Parallelism uint8
-	SaltLength  uint32
-	KeyLength   uint32
+	MemoryKiB     uint32
+	Iterations    uint32
+	Parallelism   uint8
+	SaltLength    uint32
+	KeyLength     uint32
+	MaxConcurrent int
 }
 
 func DefaultPasswordParams() PasswordParams {
 	return PasswordParams{
-		MemoryKiB:   64 * 1024,
-		Iterations:  3,
-		Parallelism: 4,
-		SaltLength:  16,
-		KeyLength:   32,
+		MemoryKiB:     64 * 1024,
+		Iterations:    3,
+		Parallelism:   4,
+		SaltLength:    16,
+		KeyLength:     32,
+		MaxConcurrent: 4,
 	}
 }
 
 type PasswordHasher struct {
 	params PasswordParams
 	random io.Reader
+	sem    chan struct{}
 }
 
 func NewPasswordHasher(params PasswordParams) (*PasswordHasher, error) {
@@ -52,6 +61,7 @@ func NewPasswordHasher(params PasswordParams) (*PasswordHasher, error) {
 	return &PasswordHasher{
 		params: params,
 		random: rand.Reader,
+		sem:    make(chan struct{}, params.MaxConcurrent),
 	}, nil
 }
 
@@ -59,6 +69,11 @@ func (h *PasswordHasher) Hash(password string) (string, error) {
 	if len(password) > 1024 {
 		return "", ErrPasswordTooLong
 	}
+	release, err := h.acquire()
+	if err != nil {
+		return "", err
+	}
+	defer release()
 
 	salt := make([]byte, h.params.SaltLength)
 	if _, err := io.ReadFull(h.random, salt); err != nil {
@@ -86,6 +101,11 @@ func (h *PasswordHasher) Compare(password, encoded string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	release, err := h.acquire()
+	if err != nil {
+		return false, err
+	}
+	defer release()
 
 	actual := argon2.IDKey(
 		[]byte(password),
@@ -110,6 +130,15 @@ func (h *PasswordHasher) NeedsRehash(encoded string) bool {
 		params.Parallelism != h.params.Parallelism ||
 		uint32(len(salt)) != h.params.SaltLength ||
 		uint32(len(key)) != h.params.KeyLength
+}
+
+func (h *PasswordHasher) acquire() (func(), error) {
+	select {
+	case h.sem <- struct{}{}:
+		return func() { <-h.sem }, nil
+	default:
+		return nil, ErrPasswordBusy
+	}
 }
 
 func encodePHC(params PasswordParams, salt, key []byte) string {
@@ -216,6 +245,9 @@ func validateParams(params PasswordParams) error {
 	}
 	if params.KeyLength < 16 || params.KeyLength > 64 {
 		return fmt.Errorf("argon2 key length must be between 16 and 64 bytes")
+	}
+	if params.MaxConcurrent < 1 || params.MaxConcurrent > 128 {
+		return fmt.Errorf("argon2 max concurrency must be between 1 and 128")
 	}
 	return nil
 }

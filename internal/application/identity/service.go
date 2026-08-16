@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -9,6 +10,8 @@ import (
 	"postlane/internal/domain/addressing"
 	domainidentity "postlane/internal/domain/identity"
 )
+
+var ErrPasswordCapacity = errors.New("password hashing capacity exhausted")
 
 type PasswordHasher interface {
 	Hash(password string) (string, error)
@@ -108,9 +111,12 @@ func (s *Service) SetPassword(ctx context.Context, username, password string) er
 	}
 	hash, err := s.hasher.Hash(password)
 	if err != nil {
+		if passwordCapacityExceeded(err) {
+			return ErrPasswordCapacity
+		}
 		return fmt.Errorf("hash password: %w", err)
 	}
-	return s.repo.UpdatePasswordHash(ctx, normalized, hash)
+	return s.repo.UpdatePasswordHashAndRevokeSessions(ctx, normalized, hash)
 }
 
 func (s *Service) CreateAddress(ctx context.Context, address string) (domainidentity.Address, error) {
@@ -202,9 +208,21 @@ func (s *Service) validateCreateAccount(input CreateAccountInput) (validatedCrea
 	}
 	passwordHash, err := s.hasher.Hash(input.Password)
 	if err != nil {
+		if passwordCapacityExceeded(err) {
+			return validatedCreateAccount{}, ErrPasswordCapacity
+		}
 		return validatedCreateAccount{}, fmt.Errorf("hash password: %w", err)
 	}
 	return validatedCreateAccount{username: username, displayName: displayName, passwordHash: passwordHash, localPart: localPart}, nil
+}
+
+type passwordCapacityError interface {
+	PasswordCapacityExceeded() bool
+}
+
+func passwordCapacityExceeded(err error) bool {
+	var capacity passwordCapacityError
+	return errors.As(err, &capacity) && capacity.PasswordCapacityExceeded()
 }
 
 func validatePassword(password string) error {
