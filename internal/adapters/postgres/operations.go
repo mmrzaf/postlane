@@ -14,6 +14,8 @@ import (
 
 type OperationsRepository struct{ pool *pgxpool.Pool }
 
+var _ operations.Repository = (*OperationsRepository)(nil)
+
 func NewOperationsRepository(pool *pgxpool.Pool) *OperationsRepository {
 	return &OperationsRepository{pool: pool}
 }
@@ -47,6 +49,7 @@ func (r *OperationsRepository) Summary(ctx context.Context, now time.Time) (oper
 			(SELECT count(*) FROM delivery_jobs WHERE status='delivered'),
 			(SELECT count(*) FROM delivery_jobs WHERE status='failed'),
 			pg_database_size(current_database()),
+			COALESCE((SELECT logical_bytes FROM mail_storage_usage WHERE singleton = TRUE), 0),
 			COALESCE((SELECT sum(size_bytes) FROM messages), 0),
 			COALESCE((SELECT sum(size_bytes) FROM attachments), 0),
 			(SELECT count(*) FROM message_security WHERE created_at >= $1 - interval '24 hours'),
@@ -62,7 +65,7 @@ func (r *OperationsRepository) Summary(ctx context.Context, now time.Time) (oper
 		&s.MessagesTotal, &s.MessagesInbound, &s.MessagesOutbound, &s.MessagesSystem,
 		&s.SpamMessages, &s.AttachmentsTotal,
 		&s.QueuePending, &s.QueueProcessing, &s.QueueDeferred, &s.QueueDelivered, &s.QueueFailed,
-		&s.DatabaseBytes, &s.RawMessageBytes, &s.AttachmentBytes,
+		&s.DatabaseBytes, &s.LogicalMailStorageBytes, &s.RawMessageBytes, &s.AttachmentBytes,
 		&s.SecurityLast24h.Evaluated, &s.SecurityLast24h.Spam, &s.SecurityLast24h.SPFFail,
 		&s.SecurityLast24h.DKIMFail, &s.SecurityLast24h.DMARCFail, &s.SecurityLast24h.DMARCPass,
 		&s.SecurityLast24h.AuthErrors,
