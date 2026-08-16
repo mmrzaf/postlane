@@ -178,7 +178,7 @@ func LoadDatabaseURL() (string, error) {
 		return "", errors.New("DATABASE_URL is required")
 	}
 	if err := validateDatabaseURL(value); err != nil {
-	return "", fmt.Errorf("DATABASE_URL: %w", err)
+		return "", fmt.Errorf("DATABASE_URL: %w", err)
 	}
 	return value, nil
 }

@@ -55,13 +55,17 @@ The numeric GID in `deploy/.env` must match `postlane-secrets`.
 
 Create a dedicated Postlane database/user. Prefer a managed service with snapshots/PITR.
 
-Production DSN example:
+Postlane does not force a PostgreSQL TLS mode. Choose `sslmode` according to the network trust boundary and your database provider. For example:
 
 ```env
-DATABASE_URL=postgres://postlane:...@db.example.net:5432/postlane?sslmode=verify-full&sslrootcert=/path/if-required
+# TLS without hostname/CA verification (provider/private-network dependent)
+DATABASE_URL=postgres://postlane:...@db.example.net:5432/postlane?sslmode=require
+
+# Strong verification across an untrusted network
+DATABASE_URL=postgres://postlane:...@db.example.net:5432/postlane?sslmode=verify-full&sslrootcert=/path/to/ca.pem
 ```
 
-If your provider requires a CA file, make it available to the container using a read-only secret mount and reference it in the PostgreSQL connection configuration supported by your provider/driver environment.
+`sslmode=disable` is also supported when the database connection is already protected by a trusted local/private transport and that choice is intentional. If your provider requires a CA file, mount it read-only and reference it in the PostgreSQL connection settings.
 
 Size the pool against the provider limit. The default production example uses ten maximum connections; do not raise it casually because SMTP, webmail, delivery, housekeeping, diagnostics/readiness, and admin work share the same pool.
 
