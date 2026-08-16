@@ -19,7 +19,7 @@ RUN set -eu; \
         "$DEBIAN_SECURITY_MIRROR" \
         > /etc/apt/sources.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         git \
         ca-certificates; \
     rm -rf /var/lib/apt/lists/*
@@ -60,7 +60,7 @@ RUN set -eu; \
         "$DEBIAN_SECURITY_MIRROR" \
         > /etc/apt/sources.list; \
     apt-get update; \
-    apt-get install -y --no-install-recommends \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         tzdata \
         curl \
