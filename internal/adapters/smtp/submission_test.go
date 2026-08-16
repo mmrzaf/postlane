@@ -46,14 +46,24 @@ func (r submissionAuthRepo) FindCredentialsByUsername(_ context.Context, usernam
 	}
 	return r.credentials, nil
 }
-func (submissionAuthRepo) UpdatePasswordHash(context.Context, string, string) error   { return nil }
-func (submissionAuthRepo) CreateSession(context.Context, appauth.SessionRecord) error { return nil }
+func (submissionAuthRepo) UpdatePasswordHashIfCurrent(context.Context, string, string, string) error {
+	return nil
+}
+func (submissionAuthRepo) CreateSession(context.Context, appauth.SessionRecord, string, bool) error {
+	return nil
+}
 func (submissionAuthRepo) FindSessionByTokenHash(context.Context, []byte, time.Time) (appauth.SessionRecord, error) {
 	return appauth.SessionRecord{}, appauth.ErrSessionNotFound
 }
 func (submissionAuthRepo) RevokeSessionByTokenHash(context.Context, []byte) error  { return nil }
 func (submissionAuthRepo) RevokeSessionsByAccountID(context.Context, string) error { return nil }
-func (submissionAuthRepo) DeleteExpiredSessions(context.Context, time.Time) error  { return nil }
+func (submissionAuthRepo) ListSessionsByAccountID(context.Context, string, time.Time) ([]appauth.SessionRecord, error) {
+	return nil, nil
+}
+func (submissionAuthRepo) RevokeSessionByIDAndAccountID(context.Context, string, string) error {
+	return nil
+}
+func (submissionAuthRepo) DeleteExpiredSessions(context.Context, time.Time) error { return nil }
 
 type submissionRecipientRouter struct{}
 
@@ -81,7 +91,7 @@ func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
 	certFile, keyFile := writeTestCertificate(t)
 	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
 	authRepo := submissionAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret"}}
-	authService, err := appauth.NewService(authRepo, authRepo, submissionPasswordVerifier{}, time.Hour)
+	authService, err := appauth.NewService(authRepo, authRepo, submissionPasswordVerifier{}, nil, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +108,7 @@ func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	credentialGate, err := abuse.NewCredentialGate(abuse.CredentialOptions{AttemptRate: 100, AttemptWindow: time.Minute, FailureLimit: 10, FailureWindow: time.Minute, BlockDuration: time.Minute})
+	credentialGate, err := abuse.NewCredentialGate(abuse.CredentialOptions{SourceAttemptRate: 1000, SourceAttemptWindow: time.Minute, AttemptRate: 100, AttemptWindow: time.Minute, FailureLimit: 10, FailureWindow: time.Minute, BlockDuration: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}

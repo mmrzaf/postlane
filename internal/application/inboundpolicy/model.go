@@ -33,8 +33,9 @@ type ReputationResult struct {
 }
 
 type Input struct {
-	Auth   AuthInput
-	Parsed domainmail.Parsed
+	Auth        AuthInput
+	Parsed      domainmail.Parsed
+	ParseFailed bool
 }
 
 type Assessment struct {

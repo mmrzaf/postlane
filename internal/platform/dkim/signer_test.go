@@ -46,6 +46,9 @@ func TestSignerProducesVerifiableRelaxedSignature(t *testing.T) {
 	}
 
 	hNames := strings.Split(tags["h"], ":")
+	if strings.Count(tags["h"], "from") < 2 || strings.Count(tags["h"], "subject") < 2 {
+		t.Fatalf("identity-sensitive headers were not oversigned: h=%q", tags["h"])
+	}
 	var canonical bytes.Buffer
 	for _, field := range selectHeaders(fields[1:], hNames) {
 		canonical.WriteString(relaxedHeader(field.name, field.value))

@@ -11,4 +11,5 @@ var (
 	ErrTooManyRecipients  = errors.New("too many recipients")
 	ErrMessageTooLarge    = errors.New("message exceeds maximum size")
 	ErrInvalidMessage     = errors.New("invalid outbound message")
+	ErrRateLimited        = errors.New("outbound account rate limit exceeded")
 )

@@ -108,7 +108,14 @@ func readLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 
 		switch {
 		case err == nil:
-			line = trimLineEnding(line)
+			// SMTP commands and DATA lines are CRLF framed. Accepting bare LF
+			// creates parser differentials with downstream MTAs and has been a
+			// recurring ingredient in SMTP-smuggling attacks. Fail the session
+			// rather than normalizing an ambiguous wire representation.
+			if !bytes.HasSuffix(line, []byte("\r\n")) {
+				return nil, overLimit, errInvalidLineEnding
+			}
+			line = bytes.TrimSuffix(line, []byte("\r\n"))
 			return line, overLimit, nil
 		case errors.Is(err, bufio.ErrBufferFull):
 			continue

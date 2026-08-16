@@ -28,7 +28,7 @@ func (allowAuthenticator) Evaluate(context.Context, inboundpolicy.AuthInput) (au
 func newAllowPolicy(t *testing.T) *inboundpolicy.Service {
 	t.Helper()
 	policy, err := inboundpolicy.NewService(allowAuthenticator{}, nil, inboundpolicy.Options{
-		SpamThreshold: 6, DNSBLScore: 5, SPFFailScore: 2, SPFSoftFailScore: 1, DKIMFailScore: 1, DMARCFailScore: 4,
+		LocalDomain: "example.com", SpamThreshold: 6, DNSBLScore: 5, SPFFailScore: 2, SPFSoftFailScore: 1, DKIMFailScore: 1, DMARCFailScore: 4,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +84,7 @@ func newTestService(t *testing.T, directory routing.Directory, store Store, pars
 		t.Fatal(err)
 	}
 	service, err := NewService(router, store, parser, newAllowPolicy(t), slog.New(slog.NewTextHandler(io.Discard, nil)), Options{
-		MaxMessageBytes: 1024 * 1024,
+		MaxMessageBytes: 1024 * 1024, Hostname: "mail.example.com",
 	})
 	if err != nil {
 		t.Fatal(err)

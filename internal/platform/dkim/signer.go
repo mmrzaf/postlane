@@ -92,8 +92,12 @@ func (s *Signer) Sign(raw []byte) ([]byte, error) {
 	bodySum := sha256.Sum256(bodyCanonical)
 	bodyHash := base64.StdEncoding.EncodeToString(bodySum[:])
 
-	preferred := []string{"from", "to", "cc", "subject", "date", "message-id", "in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding"}
+	preferred := []string{"from", "to", "cc", "subject", "date", "message-id", "reply-to", "in-reply-to", "references", "mime-version", "content-type", "content-transfer-encoding"}
 	signedNames := existingHeaderNames(fields, preferred)
+	// Oversign identity/display-sensitive singleton fields. Listing a field one
+	// more time than it is present means a later intermediary cannot prepend a
+	// second From/Subject/etc. while leaving this DKIM signature valid.
+	signedNames = append(signedNames, "from", "subject", "date", "message-id", "reply-to")
 	hTag := strings.Join(signedNames, ":")
 	valueWithoutSignature := fmt.Sprintf(
 		"v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; t=%d; h=%s; bh=%s; b=",

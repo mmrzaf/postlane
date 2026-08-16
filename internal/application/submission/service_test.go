@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"postlane/internal/application/routing"
 	domainmail "postlane/internal/domain/mail"
@@ -214,5 +215,93 @@ func TestCheckRecipientRejectsUnknownLocalAddressButAllowsExternal(t *testing.T)
 	}
 	if _, err := service.CheckRecipient(context.Background(), "missing@example.com"); !errors.Is(err, ErrRecipientRejected) {
 		t.Fatalf("local error=%v", err)
+	}
+}
+
+func TestSubmitRawRejectsDuplicateAndServerOwnedHeaders(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{"duplicate From", "From: support@example.com\r\nFrom: attacker@example.net\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"Sender", "From: support@example.com\r\nSender: attacker@example.net\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"Received", "From: support@example.com\r\nReceived: from attacker.example\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"Authentication-Results", "From: support@example.com\r\nAuthentication-Results: example.com; dkim=pass\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"Received-SPF", "From: support@example.com\r\nReceived-SPF: pass\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"Delivered-To", "From: support@example.com\r\nDelivered-To: victim@example.com\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"reserved X-Postlane", "From: support@example.com\r\nX-Postlane-Trusted: yes\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"DKIM-Signature", "From: support@example.com\r\nDKIM-Signature: v=1; d=evil.example; b=x\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"duplicate Date", "From: support@example.com\r\nDate: Sun, 16 Aug 2026 12:00:00 +0000\r\nDate: Sun, 16 Aug 2026 12:01:00 +0000\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &testSubmissionRepo{}
+			service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, fixedParser{parsed: domainmail.Parsed{FromHeader: "support@example.com"}}, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = service.SubmitRaw(context.Background(), RawInput{AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"bob@example.net"}, RawMessage: []byte(tc.raw)})
+			if !errors.Is(err, ErrInvalidMessage) {
+				t.Fatalf("error=%v", err)
+			}
+			if repo.stored.TraceID != "" {
+				t.Fatal("invalid raw message was stored")
+			}
+		})
+	}
+}
+
+func TestSharedAccountRateLimitCoversCompose(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	builder := &recordingBuilder{}
+	parser := fixedParser{parsed: domainmail.Parsed{InternetMessageID: "<generated@example.com>", FromHeader: "support@example.com", TextBody: "body", Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "bob@example.net"}}}}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), builder, parser, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20, AccountMessageRate: 1, AccountMessageWindow: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := ComposeInput{AccountID: "acct-1", From: "support@example.com", To: []string{"bob@example.net"}, Subject: "hello", TextBody: "body"}
+	if _, err := service.SubmitCompose(context.Background(), input); err != nil {
+		t.Fatalf("first submit: %v", err)
+	}
+	if _, err := service.SubmitCompose(context.Background(), input); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("second submit error=%v", err)
+	}
+}
+
+func TestSharedAccountRecipientRateLimitCoversComposeAndRaw(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	builder := &recordingBuilder{}
+	parser := fixedParser{parsed: domainmail.Parsed{InternetMessageID: "<generated@example.com>", FromHeader: "support@example.com", TextBody: "body", Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "one@example.net"}, {Type: domainmail.RecipientTo, Address: "two@example.net"}}}}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), builder, parser, nil, Options{
+		Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20,
+		AccountMessageRate: 10, AccountMessageWindow: time.Hour,
+		AccountRecipientRate: 3, AccountRecipientWindow: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.SubmitCompose(context.Background(), ComposeInput{
+		AccountID: "acct-1", From: "support@example.com", To: []string{"one@example.net", "two@example.net"}, Subject: "hello", TextBody: "body",
+	}); err != nil {
+		t.Fatalf("compose submit: %v", err)
+	}
+
+	// The same account's SMTP/raw path shares the remaining recipient budget.
+	if _, err := service.SubmitRaw(context.Background(), RawInput{
+		AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"three@example.net", "four@example.net"},
+		RawMessage: []byte("From: support@example.com\r\nTo: three@example.net\r\n\r\nbody\r\n"),
+	}); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("raw submit over shared recipient budget err=%v", err)
+	}
+
+	// A failed two-recipient charge must be atomic; one recipient remains.
+	parser.parsed = domainmail.Parsed{FromHeader: "support@example.com"}
+	service.parser = parser
+	if _, err := service.SubmitRaw(context.Background(), RawInput{
+		AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"three@example.net"},
+		RawMessage: []byte("From: support@example.com\r\nTo: three@example.net\r\n\r\nbody\r\n"),
+	}); err != nil {
+		t.Fatalf("single remaining recipient should be allowed: %v", err)
 	}
 }
