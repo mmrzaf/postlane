@@ -1,0 +1,247 @@
+image: docker:29.6.2-cli
+
+docker: true
+
+env:
+  IMAGE_NAME: postlane
+
+  GO_IMAGE: golang:1.26.5-bookworm
+  RUNTIME_IMAGE: postgres:17.10-bookworm
+  POSTGRES_IMAGE: postgres:17.10-bookworm
+
+  DEBIAN_MIRROR: http://linux-mirror.liara.ir/repository/debian
+  DEBIAN_SECURITY_MIRROR: http://linux-mirror.liara.ir/repository/debian-security
+  GOPROXY: https://mirror.abrha.net/repository/go/,direct
+
+steps:
+  - name: verify docker access
+    run: |
+      set -eu
+      docker version
+
+  - name: verify local base images
+    run: |
+      set -eu
+
+      docker image inspect "$GO_IMAGE" >/dev/null
+      docker image inspect "$RUNTIME_IMAGE" >/dev/null
+      docker image inspect "$POSTGRES_IMAGE" >/dev/null
+
+  - name: resolve ci identity
+    run: |
+      set -eu
+
+      COMMIT="${GITMAN_COMMIT:-$(git rev-parse HEAD)}"
+      SHORT_COMMIT="$(printf '%s' "$COMMIT" | cut -c1-12)"
+      BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+      RAW_TAG="${POSTLANE_TAG:-${GITMAN_TAG:-}}"
+
+      if [ -z "$RAW_TAG" ]; then
+        RAW_TAG="$(git describe --tags --exact-match "$COMMIT" 2>/dev/null || true)"
+      fi
+
+      if [ -n "$RAW_TAG" ]; then
+        IMAGE_TAG="$(
+          printf '%s' "$RAW_TAG" \
+            | sed 's/[^A-Za-z0-9_.-]/-/g' \
+            | sed 's/^[.-]*//' \
+            | sed 's/[.-]*$//' \
+            | cut -c1-128
+        )"
+
+        VERSION="$RAW_TAG"
+        REF_KIND="tag"
+      else
+        IMAGE_TAG="ci-$SHORT_COMMIT"
+        VERSION="dev+$SHORT_COMMIT"
+        REF_KIND="commit"
+      fi
+
+      if [ -z "$IMAGE_TAG" ]; then
+        echo "resolved image tag is empty" >&2
+        exit 1
+      fi
+
+      cat > .postlane-ci.env <<EOF_ENV
+      COMMIT=$COMMIT
+      SHORT_COMMIT=$SHORT_COMMIT
+      BUILD_DATE=$BUILD_DATE
+      RAW_TAG=$RAW_TAG
+      REF_KIND=$REF_KIND
+      VERSION=$VERSION
+      IMAGE_TAG=$IMAGE_TAG
+      IMAGE_REF=$IMAGE_NAME:$IMAGE_TAG
+      CI_IMAGE=$IMAGE_NAME:ci-tools-$SHORT_COMMIT
+      EOF_ENV
+
+      cat .postlane-ci.env
+
+  - name: build ci image
+    run: |
+      set -eu
+      . ./.postlane-ci.env
+
+      docker build \
+        --pull=false \
+        --target ci \
+        --build-arg GO_IMAGE="$GO_IMAGE" \
+        --build-arg DEBIAN_MIRROR="$DEBIAN_MIRROR" \
+        --build-arg DEBIAN_SECURITY_MIRROR="$DEBIAN_SECURITY_MIRROR" \
+        --build-arg GOPROXY="$GOPROXY" \
+        --tag "$CI_IMAGE" \
+        .
+
+  - name: verify formatting modules vet and unit tests
+    run: |
+      set -eu
+      . ./.postlane-ci.env
+
+      docker run --rm "$CI_IMAGE" sh -lc '
+        set -eu
+
+        files="$(find . -name "*.go" -not -path "./vendor/*" -print | xargs gofmt -l)"
+
+        if [ -n "$files" ]; then
+          echo "unformatted Go files:" >&2
+          echo "$files" >&2
+          exit 1
+        fi
+
+        go mod verify
+        go vet ./...
+        go test -race ./...
+      '
+
+  - name: vulnerability scan
+    run: |
+      set -eu
+      . ./.postlane-ci.env
+
+      docker run --rm "$CI_IMAGE" sh -lc '
+        set -eu
+        go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
+      '
+
+  - name: fuzz smoke
+    run: |
+      set -eu
+      . ./.postlane-ci.env
+
+      docker run --rm "$CI_IMAGE" sh -lc '
+        set -eu
+
+        go test ./internal/domain/addressing \
+          -run=^$ \
+          -fuzz=FuzzNormalizeDomain \
+          -fuzztime=5s
+
+        go test ./internal/adapters/smtp \
+          -run=^$ \
+          -fuzz=FuzzParseSMTPPath \
+          -fuzztime=5s
+
+        go test ./internal/platform/mime \
+          -run=^$ \
+          -fuzz=FuzzParser \
+          -fuzztime=5s
+
+        go test ./internal/adapters/httpweb \
+          -run=^$ \
+          -fuzz=FuzzHTMLIsolation \
+          -fuzztime=5s
+      '
+
+  - name: postgres integration tests
+    run: |
+      set -eu
+      . ./.postlane-ci.env
+
+      NETWORK="postlane-ci-$SHORT_COMMIT"
+      DB="postlane-ci-db-$SHORT_COMMIT"
+
+      cleanup() {
+        docker rm -f "$DB" >/dev/null 2>&1 || true
+        docker network rm "$NETWORK" >/dev/null 2>&1 || true
+      }
+
+      trap cleanup EXIT INT TERM
+
+      docker network create "$NETWORK" >/dev/null
+
+      docker run -d \
+        --name "$DB" \
+        --network "$NETWORK" \
+        -e POSTGRES_DB=postlane_test \
+        -e POSTGRES_USER=postlane \
+        -e POSTGRES_PASSWORD=postlane \
+        "$POSTGRES_IMAGE" >/dev/null
+
+      i=0
+
+      until docker exec "$DB" \
+        pg_isready -U postlane -d postlane_test >/dev/null 2>&1
+      do
+        i=$((i + 1))
+
+        if [ "$i" -ge 40 ]; then
+          echo "PostgreSQL failed to become ready" >&2
+          docker logs "$DB" >&2 || true
+          exit 1
+        fi
+
+        sleep 1
+      done
+
+      docker run --rm \
+        --network "$NETWORK" \
+        -e TEST_DATABASE_URL="postgres://postlane:postlane@$DB:5432/postlane_test?sslmode=disable" \
+        "$CI_IMAGE" \
+        sh -lc '
+          set -eu
+          go test -race -tags=integration ./...
+        '
+
+  - name: build release-shaped runtime image
+    run: |
+      set -eu
+      . ./.postlane-ci.env
+
+      docker build \
+        --pull=false \
+        --build-arg GO_IMAGE="$GO_IMAGE" \
+        --build-arg RUNTIME_IMAGE="$RUNTIME_IMAGE" \
+        --build-arg DEBIAN_MIRROR="$DEBIAN_MIRROR" \
+        --build-arg DEBIAN_SECURITY_MIRROR="$DEBIAN_SECURITY_MIRROR" \
+        --build-arg GOPROXY="$GOPROXY" \
+        --build-arg VERSION="$VERSION" \
+        --build-arg COMMIT="$COMMIT" \
+        --build-arg BUILD_DATE="$BUILD_DATE" \
+        --label "org.opencontainers.image.title=Postlane" \
+        --label "org.opencontainers.image.revision=$COMMIT" \
+        --label "org.opencontainers.image.version=$VERSION" \
+        --tag "$IMAGE_REF" \
+        .
+
+  - name: verify built image
+    run: |
+      set -eu
+      . ./.postlane-ci.env
+
+      docker image inspect "$IMAGE_REF" >/dev/null
+      docker run --rm "$IMAGE_REF" version
+
+      got_revision="$(
+        docker image inspect \
+          -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+          "$IMAGE_REF"
+      )"
+
+      got_version="$(
+        docker image inspect \
+          -f '{{ index .Config.Labels "org.opencontainers.image.version" }}' \
+          "$IMAGE_REF"
+      )"
+
+      test "$got_revision" = "$COMMIT"
+      test "$got_version" = "$VERSION"
