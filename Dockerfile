@@ -1,11 +1,18 @@
 ARG GO_IMAGE=golang:1.26-bookworm
-ARG RUNTIME_IMAGE=alpine:3.24
+ARG RUNTIME_IMAGE=postgres:17.10-bookworm
 
 FROM ${GO_IMAGE} AS go-base
 
+# Official Go proxy is the production default. Operators that require an
+# organization-controlled module proxy can override GOPROXY at build time.
 ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY} \
     GOTOOLCHAIN=local
+
+RUN set -eu; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates; \
+    rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -14,12 +21,8 @@ RUN go mod download && go mod verify
 FROM go-base AS source
 COPY . .
 
-# CI builds this target once, then runs unit/race/fuzz/integration commands
-# from the exact same source/dependency image.
-FROM source AS ci
-
 FROM source AS build
-ARG VERSION=dev
+ARG VERSION=source
 ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 RUN CGO_ENABLED=0 GOOS=linux go build \
@@ -31,18 +34,23 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
       -X postlane/internal/platform/buildinfo.BuiltAt=${BUILD_DATE}" \
     -o /out/postlane ./cmd/postlane
 
+# The PostgreSQL 17 Debian image is used as the runtime base on purpose: Postlane's
+# backup/restore commands invoke pg_dump/pg_restore, so the runtime carries a
+# client toolchain matching the supported PostgreSQL major version without
+# reaching a separate PGDG package repository during the build.
 FROM ${RUNTIME_IMAGE}
 
-ARG ALPINE_MIRROR=
 RUN set -eu; \
-    if [ -n "$ALPINE_MIRROR" ]; then \
-      sed -i "s#https\?://[^/]*/alpine#$ALPINE_MIRROR#g" /etc/apk/repositories; \
-    fi; \
-    apk add --no-cache ca-certificates tzdata postgresql17-client; \
-    addgroup -S -g 10001 postlane; \
-    adduser -S -D -H -u 10001 -G postlane -h /var/lib/postlane postlane; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates tzdata curl; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd --gid 10001 postlane; \
+    useradd --uid 10001 --gid postlane --no-create-home --home-dir /var/lib/postlane --shell /usr/sbin/nologin postlane; \
     mkdir -p /var/lib/postlane/backups; \
-    chown -R postlane:postlane /var/lib/postlane
+    chown -R postlane:postlane /var/lib/postlane; \
+    command -v pg_dump >/dev/null; \
+    command -v pg_restore >/dev/null; \
+    command -v psql >/dev/null
 
 COPY --from=build /out/postlane /usr/local/bin/postlane
 
