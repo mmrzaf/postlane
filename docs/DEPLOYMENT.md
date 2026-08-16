@@ -1,206 +1,292 @@
-# Production Docker deployment
+# Production deployment
 
-This guide assumes one Linux VPS, one mail domain, a static public IP, and Docker Compose.
+This is the supported production topology:
 
-Do not publish the domain MX until the production SMTP/storage path has been tested successfully.
+```text
+Internet TCP/25 -----------------------> Postlane SMTP
+Internet TCP/587 ----------------------> Postlane submission (optional)
+Browser HTTPS --> external proxy ------> 127.0.0.1:8080 Postlane HTTP
+Postlane -----------------------------> external PostgreSQL (verified TLS)
+Postlane -- TCP/25 --------------------> remote MX hosts
+```
+
+Postlane delivers external mail directly. There is no outbound smart-host mode.
 
 ## 1. Prerequisites
 
-You need:
+Before cutover, obtain:
 
-- public hostname such as `mail.example.com`;
-- static IP;
-- inbound TCP/25;
-- outbound TCP/25 for direct delivery, or a configured SMTP relay;
-- provider-controlled PTR/reverse DNS;
-- TLS certificate for the mail hostname;
-- Docker/Compose;
-- a tagged Postlane image that passed CI.
+- a static public IP with inbound and outbound TCP/25;
+- `mail.example.com` (or your chosen hostname) A/AAAA and matching PTR/rDNS;
+- external PostgreSQL reachable privately or over authenticated TLS;
+- TLS certificate/key covering the SMTP hostname;
+- an external HTTPS reverse proxy;
+- durable storage for Postlane backup files;
+- an off-host encrypted backup destination;
+- monitoring/alerting destination.
 
-## 2. DNS preparation
+Do not publish the final MX until the validation section succeeds.
 
-Before MX cutover prepare:
+## 2. Host directories and ownership
 
-```text
-mail.example.com       A     <server-ip>
-example.com            TXT   SPF policy
-mail._domainkey...     TXT   DKIM public key
-_dmarc.example.com     TXT   DMARC policy
-<server-ip>            PTR   mail.example.com
-```
-
-Only configure AAAA if IPv6 delivery and reverse DNS are fully working.
-
-Publish MX last:
-
-```text
-example.com MX 10 mail.example.com.
-```
-
-## 3. Server directories
+The container runs as UID/GID `10001`. Use a separate group for read-only TLS/DKIM material if desired.
 
 Example:
 
 ```bash
-sudo install -d -m 0750 /opt/postlane
-sudo install -d -m 0750 /opt/postlane/tls
-sudo install -d -m 0750 /opt/postlane/secrets
-sudo install -d -m 0750 /opt/postlane/backups
+sudo groupadd --gid 10002 postlane-secrets || true
+sudo install -d -o root -g postlane-secrets -m 0750 /opt/postlane/tls
+sudo install -d -o root -g postlane-secrets -m 0750 /opt/postlane/secrets
+sudo install -d -o 10001 -g 10001 -m 0750 /opt/postlane/backups
+sudo install -d -o root -g root -m 0750 /opt/postlane
 ```
 
-Create a host group allowed to read TLS/DKIM private material and note its numeric GID. The Compose file adds that group to the non-root Postlane container user.
-
-## 4. DKIM
-
-Generate a 2048-bit key using the release image or binary:
+Install private material with restrictive permissions:
 
 ```bash
-POSTLANE_DOMAIN=example.com \
-POSTLANE_DKIM_SELECTOR=mail \
-postlane dkim generate --out /opt/postlane/secrets/dkim.pem --bits 2048
+sudo install -o root -g postlane-secrets -m 0640 fullchain.pem /opt/postlane/tls/fullchain.pem
+sudo install -o root -g postlane-secrets -m 0640 privkey.pem   /opt/postlane/tls/privkey.pem
+sudo install -o root -g postlane-secrets -m 0640 dkim.pem      /opt/postlane/secrets/dkim.pem
 ```
 
-Publish exactly the TXT record printed by the command.
+The numeric GID in `deploy/.env` must match `postlane-secrets`.
 
-## 5. TLS
+## 3. PostgreSQL
 
-Obtain a certificate for `mail.example.com` using your normal ACME workflow. Place/copy the active material as:
+Create a dedicated Postlane database/user. Prefer a managed service with snapshots/PITR.
 
-```text
-/opt/postlane/tls/fullchain.pem
-/opt/postlane/tls/privkey.pem
-```
-
-Postlane uses it for SMTP STARTTLS; nginx uses the same certificate for webmail HTTPS.
-
-Automate renewal and reload/restart as required by your certificate workflow.
-
-## 6. Production environment
-
-Copy deployment files:
-
-```bash
-cp deploy/compose.yaml /opt/postlane/compose.yaml
-cp -R deploy/nginx /opt/postlane/nginx
-cp deploy/.env.example /opt/postlane/.env
-```
-
-Edit `/opt/postlane/.env`.
-
-At minimum set:
+Production DSN example:
 
 ```env
-POSTLANE_IMAGE=postlane:v1.0.0
-POSTLANE_POSTGRES_PASSWORD=<random-secret>
-POSTLANE_DOMAIN=example.com
-POSTLANE_HOSTNAME=mail.example.com
-POSTLANE_PUBLIC_ORIGIN=https://mail.example.com
-POSTLANE_TLS_DIR=/opt/postlane/tls
-POSTLANE_SECRETS_DIR=/opt/postlane/secrets
-POSTLANE_BACKUP_DIR=/opt/postlane/backups
-POSTLANE_SECRETS_GID=<numeric-gid>
-POSTLANE_HTTP_TRUSTED_PROXY_CIDRS=172.30.50.0/24
-POSTLANE_AUTO_MIGRATE=false
-POSTLANE_DKIM_ENABLED=true
-POSTLANE_DKIM_SELECTOR=mail
-POSTLANE_OUTBOUND_MODE=direct
-POSTLANE_SUBMISSION_ENABLED=false
+DATABASE_URL=postgres://postlane:...@db.example.net:5432/postlane?sslmode=verify-full&sslrootcert=/path/if-required
 ```
 
-Protect it:
+If your provider requires a CA file, make it available to the container using a read-only secret mount and reference it in the PostgreSQL connection configuration supported by your provider/driver environment.
+
+Size the pool against the provider limit. The default production example uses ten maximum connections; do not raise it casually because SMTP, webmail, delivery, housekeeping, diagnostics/readiness, and admin work share the same pool.
+
+## 4. Configuration
 
 ```bash
-chmod 600 /opt/postlane/.env
+cd deploy
+cp .env.example .env
+chmod 0600 .env
 ```
 
-## 7. Database and migrations
+Replace every placeholder, especially:
 
-Start PostgreSQL:
+- image identity;
+- domain/hostname;
+- database credentials/host;
+- host secret/backup paths;
+- public origin;
+- trusted proxy CIDRs;
+- storage ceiling;
+- metrics token if used.
+
+Generate the MFA encryption key once:
 
 ```bash
-cd /opt/postlane
-docker compose --env-file .env up -d postgres
+openssl rand -base64 32
 ```
 
-Run migrations explicitly with the release image:
+Put the result in `POSTLANE_MFA_MASTER_KEY` and store a protected copy outside the Postlane database/host. Do not casually change this value after users enroll MFA; the database contains TOTP secrets encrypted under this key.
+
+`POSTLANE_AUTO_MIGRATE=false` is the supported production setting.
+
+## 5. DKIM
+
+Build/run the image with the production environment and generate a DKIM key to a protected temporary path or use the binary directly:
 
 ```bash
-docker compose --env-file .env run --rm postlane migrate
+postlane dkim generate --path ./dkim.pem --bits 2048
 ```
 
-Initialize the first administrator:
+Publish the printed TXT record at the selector name, then install the private key at `/opt/postlane/secrets/dkim.pem` as described above.
+
+DKIM signing is mandatory; configure `POSTLANE_DKIM_PRIVATE_KEY` and publish the matching DNS record.
+
+## 6. Database migration
+
+Take a provider snapshot/backup first. Then run the exact new image as a one-shot migration process with the same environment and database reachability as production.
+
+Example using Compose configuration:
 
 ```bash
-docker compose --env-file .env run --rm postlane \
+docker compose run --rm --no-deps postlane migrate
+```
+
+Run migration only once per release process; a second run should be harmless and verify the already-applied checksums.
+
+Migration `007` backfills logical mail accounting and can touch existing mail rows. On a large existing database, schedule migration time accordingly.
+
+## 7. First administrator
+
+```bash
+docker compose run --rm --no-deps postlane \
   init --username admin --address admin@example.com --name Administrator
 ```
 
-Create/assign `postmaster@`, `abuse@`, and your normal mail addresses.
+Start the service, sign in through the final HTTPS origin, open **Security**, and enable TOTP MFA immediately. Store recovery codes offline.
 
-## 8. Start services
+## 8. Reverse proxy
 
-```bash
-docker compose --env-file .env up -d
-```
+Publish Postlane HTTP on loopback only unless the proxy runs in a network namespace that requires a different private bind.
 
-Production Compose publishes:
+The proxy must:
 
-- TCP/25 to Postlane inbound SMTP;
-- TCP/587 to the submission container port (the application listener remains disabled unless configured);
-- TCP/80 and 443 to nginx;
-- no PostgreSQL port;
-- no Postlane HTTP port.
+- terminate HTTPS with a valid certificate;
+- forward to Postlane HTTP;
+- overwrite `X-Forwarded-For` and `X-Forwarded-Proto` based on the real connection;
+- use a stable source IP/range that is the only value configured in `POSTLANE_HTTP_TRUSTED_PROXY_CIDRS`;
+- enforce reasonable connection/header/body/time limits;
+- not expose Postlane's internal HTTP port directly.
 
-## 9. Verify before MX
+If the proxy connects from the Docker bridge gateway, identify that exact address/subnet rather than trusting all RFC1918 networks. Trusting an unnecessarily broad proxy CIDR can let an attacker forge client IPs and bypass source-based authentication limits.
 
-Check:
+`POSTLANE_PUBLIC_ORIGIN` must exactly match what users type, e.g. `https://mail.example.com`, and Postlane always issues secure `__Host-` cookies.
 
-```bash
-docker compose --env-file .env ps
-docker compose --env-file .env logs postlane
-```
+## 9. SMTP ports
 
-Then:
+Port 25 is required for Internet inbound mail and direct outbound delivery.
 
-```bash
-docker compose --env-file .env run --rm postlane diagnostics
-```
+Submission port 587 is optional. Keep `POSTLANE_SUBMISSION_ENABLED=false` unless an application/client needs SMTP submission. Compose binds 587 to loopback by default; change `POSTLANE_SUBMISSION_PUBLISH_HOST` to a public interface only when you intentionally want Internet-facing submission. When enabled, Postlane requires STARTTLS before AUTH.
 
-Externally verify SMTP STARTTLS and HTTPS. Confirm outbound TCP/25 if direct mode is enabled.
+MFA-enabled human accounts cannot use password-only SMTP AUTH. Create a dedicated application account, assign only the sending address it needs, use a long unique password, and leave receive permissions off if the account does not need a mailbox.
 
-Create and verify the first backup before accepting real mail.
+## 10. DNS
 
-## 10. Publish MX and test
-
-After all checks pass, publish the MX record. Test both directions with at least two large external providers and inspect received authentication results.
-
-Start DMARC enforcement conservatively; observe real traffic first.
-
-## 11. Upgrade procedure
-
-For a new tagged image:
-
-1. back up and verify;
-2. pull/load the new immutable image;
-3. read migration notes;
-4. stop the Postlane application if required by the release;
-5. run `postlane migrate` using the new image;
-6. start the new image;
-7. verify `/readyz`, diagnostics, SMTP, webmail, queue, and logs;
-8. keep the old tagged image available for binary rollback—but never run an older binary against a schema it refuses to verify.
-
-## 12. Gitman release image
-
-`.gitman-ci.yml` is designed to build the runtime image from the exact tested source. Exact Git tags become the injected Postlane version and Docker image tag; commit/date become build metadata and OCI labels.
-
-If your environment uses local/preloaded base images and a private Go proxy, override:
+A typical minimum set is:
 
 ```text
-GO_IMAGE
-RUNTIME_IMAGE
-POSTGRES_IMAGE
-GOPROXY
-ALPINE_MIRROR
+example.com.             MX 10 mail.example.com.
+mail.example.com.        A     203.0.113.10
+203.0.113.10 PTR         mail.example.com.
+example.com.             TXT   "v=spf1 ip4:203.0.113.10 -all"
+mail._domainkey.example.com. TXT "v=DKIM1; k=rsa; p=..."
+_dmarc.example.com.      TXT   "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"
 ```
 
-without changing application source.
+Use your real address/records. Confirm forward and reverse DNS before sending.
+
+Start DMARC reporting early. Move the domain policy to the enforcement level appropriate for your environment after you have confirmed every legitimate sender path.
+
+## 11. TLS
+
+SMTP STARTTLS should serve a certificate whose identity matches `POSTLANE_HOSTNAME`. Automate renewal and deploy renewed files atomically; restart/reload the container according to your certificate workflow.
+
+The reverse proxy separately owns the browser HTTPS certificate.
+
+Outbound MTA-STS evaluation is always enabled for direct delivery. Cached policies periodically re-check the DNS policy id and remain enforced through transient refresh failures until their authenticated `max_age` expires.
+
+## 12. Start
+
+```bash
+docker compose up -d
+
+docker compose ps
+docker compose logs --tail=200 postlane
+```
+
+Verify:
+
+```bash
+curl -fsS http://127.0.0.1:8080/readyz
+```
+
+The public web origin should only be tested through HTTPS/proxy.
+
+## 13. Diagnostics
+
+Run:
+
+```bash
+docker compose exec postlane postlane status
+docker compose exec postlane postlane diagnostics
+```
+
+Resolve every failed DNS/TLS/DKIM item before MX cutover.
+
+Then perform the end-to-end scenarios in `docs/VALIDATION.md`, including mail to/from multiple unrelated providers.
+
+## 14. Backups
+
+Create and verify the first backup before accepting important mail:
+
+```bash
+docker compose exec postlane postlane backup create
+docker compose exec postlane postlane backup verify /var/lib/postlane/backups/<backup>
+```
+
+Copy backups off-host using an encrypted backup system. Also keep provider snapshots/PITR where available.
+
+Perform a restore drill into a separate database. Never discover restore credentials/options during an outage.
+
+Back up configuration secrets separately, especially:
+
+- MFA master key;
+- DKIM private key;
+- TLS key/certificate automation state;
+- database credentials/CA information.
+
+## 15. Monitoring
+
+Monitor at least:
+
+- process/container availability;
+- `/readyz`;
+- PostgreSQL availability and connection saturation;
+- physical database/storage size;
+- Postlane logical mail usage versus configured ceiling;
+- deferred/failed delivery jobs and oldest deferred age;
+- authentication/rate-limit events;
+- SMTP reject/defer rate;
+- outbound delivery failures by class;
+- MTA-STS failures;
+- backup success/age;
+- TLS certificate expiry;
+- DNS/PTR/DKIM/DMARC configuration drift;
+- CPU/RAM/file descriptors/disk.
+
+A business mailbox needs alerts that reach you somewhere other than the mailbox being monitored.
+
+## 16. Cutover
+
+Before changing MX:
+
+1. release CI is green for the exact commit/tag;
+2. image is immutable and recorded by digest;
+3. migration completed;
+4. admin MFA enabled;
+5. backup + restore drill completed;
+6. inbound SMTP/TLS verified externally;
+7. outbound delivery with SPF/DKIM/DMARC verified externally;
+8. queue/retry and restart drills passed;
+9. alerts are active.
+
+Lower DNS TTL in advance if you need a controlled migration. Keep the previous service available during DNS propagation where possible.
+
+## 17. Upgrade and rollback
+
+Safe upgrade sequence:
+
+1. identify exact current image/commit and database migration level;
+2. snapshot/backup PostgreSQL;
+3. pull/build the new immutable image;
+4. stop/drain the old Postlane process;
+5. run `postlane migrate` from the new image;
+6. start the new image;
+7. run readiness/diagnostics/smoke mail;
+8. watch queue/errors/storage before declaring success.
+
+Do not assume an older binary can run against a database with newer migrations. If rollback requires an older schema, restore the pre-upgrade database snapshot together with the previous image.
+
+## 18. Emergency MFA reset
+
+If a user loses both authenticator and recovery codes, an operator with host access can run:
+
+```bash
+docker compose exec postlane postlane account mfa-reset USERNAME
+```
+
+This removes the account's MFA configuration and revokes its web sessions. The user must authenticate again and should re-enroll MFA immediately.
