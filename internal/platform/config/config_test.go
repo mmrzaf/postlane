@@ -180,18 +180,26 @@ func TestLoadRejectsExcessiveHTTPHeaderLimit(t *testing.T) {
 	}
 }
 
-func TestLoadDatabaseVerifyFullGuard(t *testing.T) {
-	cleanConfigEnv(t)
-	t.Setenv("POSTLANE_DOMAIN", "example.com")
-	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://postlane:secret@db.example/postlane?sslmode=require")
-	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "sslmode=verify-full") {
-		t.Fatalf("Load() with sslmode=require err=%v", err)
-	}
+func TestLoadDatabaseSSLModeIsOperatorControlled(t *testing.T) {
+	for _, sslmode := range []string{
+		"disable",
+		"require",
+		"verify-ca",
+		"verify-full",
+	} {
+		t.Run(sslmode, func(t *testing.T) {
+			cleanConfigEnv(t)
+			t.Setenv("POSTLANE_DOMAIN", "example.com")
+			t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
+			t.Setenv(
+				"DATABASE_URL",
+				"postgres://postlane:secret@db.example/postlane?sslmode="+sslmode,
+			)
 
-	t.Setenv("DATABASE_URL", "postgres://postlane:secret@db.example/postlane?sslmode=verify-full")
-	if _, err := Load(); err != nil {
-		t.Fatalf("Load() with verify-full error=%v", err)
+			if _, err := Load(); err != nil {
+				t.Fatalf("Load() with sslmode=%s error=%v", sslmode, err)
+			}
+		})
 	}
 }
 func TestLoadRequiresSMTPSTARTTLSCertificate(t *testing.T) {

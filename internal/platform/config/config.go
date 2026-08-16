@@ -177,8 +177,8 @@ func LoadDatabaseURL() (string, error) {
 	if value == "" {
 		return "", errors.New("DATABASE_URL is required")
 	}
-	if err := requireDatabaseVerifyFull(value); err != nil {
-		return "", fmt.Errorf("DATABASE_URL: %w", err)
+	if err := validateDatabaseURL(value); err != nil {
+	return "", fmt.Errorf("DATABASE_URL: %w", err)
 	}
 	return value, nil
 }
@@ -679,14 +679,16 @@ func Load() (Config, error) {
 	return cfg, nil
 }
 
-func requireDatabaseVerifyFull(value string) error {
+func validateDatabaseURL(value string) error {
 	parsed, err := url.Parse(value)
-	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || parsed.Host == "" {
+	if err != nil {
+		return errors.New("DATABASE_URL must be a valid postgres:// or postgresql:// URL")
+	}
+
+	if parsed.Scheme != "postgres" && parsed.Scheme != "postgresql" {
 		return errors.New("DATABASE_URL must be a postgres:// or postgresql:// URL")
 	}
-	if !strings.EqualFold(strings.TrimSpace(parsed.Query().Get("sslmode")), "verify-full") {
-		return errors.New("sslmode=verify-full is required")
-	}
+
 	return nil
 }
 
