@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -27,12 +28,14 @@ type Config struct {
 	Security    SecurityConfig
 	Abuse       AbuseConfig
 	Operations  OperationsConfig
+	Storage     StorageConfig
 	LogLevel    slog.Level
 	LogFormat   string
 	AutoMigrate bool
 }
 
 type SecurityConfig struct {
+	MFAMasterKey         string
 	SpamThreshold        int
 	DeferOnAuthTempError bool
 	EnforceDMARC         bool
@@ -54,11 +57,23 @@ type AbuseConfig struct {
 	BadRecipientWindow time.Duration
 	BlockDuration      time.Duration
 
-	CredentialAttemptRate   int
-	CredentialAttemptWindow time.Duration
-	CredentialFailureLimit  int
-	CredentialFailureWindow time.Duration
-	CredentialBlockDuration time.Duration
+	CredentialSourceAttemptRate   int
+	CredentialSourceAttemptWindow time.Duration
+	CredentialAttemptRate         int
+	CredentialAttemptWindow       time.Duration
+	CredentialFailureLimit        int
+	CredentialFailureWindow       time.Duration
+	CredentialBlockDuration       time.Duration
+}
+
+type StorageConfig struct {
+	MailboxQuotaBytes         int64
+	MailboxSystemReserveBytes int64
+	SystemMaxBytes            int64
+	TrashRetention            time.Duration
+	DeliveryHistoryRetention  time.Duration
+	JanitorInterval           time.Duration
+	JanitorBatchSize          int
 }
 
 type OperationsConfig struct {
@@ -121,29 +136,24 @@ type SMTPSubmissionConfig struct {
 }
 
 type OutboundConfig struct {
-	Mode           string
-	Concurrency    int
-	BatchSize      int
-	PollInterval   time.Duration
-	Lease          time.Duration
-	MaxAttempts    int
-	MaxAge         time.Duration
-	ConnectTimeout time.Duration
-	CommandTimeout time.Duration
-	DataTimeout    time.Duration
-	Relay          RelayConfig
-}
-
-type RelayConfig struct {
-	Host       string
-	Port       int
-	Username   string
-	Password   string
-	RequireTLS bool
+	Concurrency            int
+	BatchSize              int
+	PollInterval           time.Duration
+	Lease                  time.Duration
+	MaxAttempts            int
+	MaxAge                 time.Duration
+	ConnectTimeout         time.Duration
+	CommandTimeout         time.Duration
+	DataTimeout            time.Duration
+	MTASTSTimeout          time.Duration
+	MTASTSCacheEntries     int
+	AccountMessageRate     int
+	AccountMessageWindow   time.Duration
+	AccountRecipientRate   int
+	AccountRecipientWindow time.Duration
 }
 
 type DKIMConfig struct {
-	Enabled        bool
 	Selector       string
 	PrivateKeyFile string
 }
@@ -167,6 +177,9 @@ func LoadDatabaseURL() (string, error) {
 	if value == "" {
 		return "", errors.New("DATABASE_URL is required")
 	}
+	if err := requireDatabaseVerifyFull(value); err != nil {
+		return "", fmt.Errorf("DATABASE_URL: %w", err)
+	}
 	return value, nil
 }
 
@@ -185,7 +198,6 @@ func LoadDKIMIdentity() (DKIMIdentityConfig, error) {
 type HTTPConfig struct {
 	ListenAddress     string
 	PublicOrigin      string
-	SecureCookies     bool
 	TrustedProxyCIDRs []netip.Prefix
 	SessionTTL        time.Duration
 	ReadHeaderTimeout time.Duration
@@ -205,9 +217,10 @@ type DatabaseConfig struct {
 }
 
 type PasswordConfig struct {
-	MemoryKiB   uint32
-	Iterations  uint32
-	Parallelism uint8
+	MemoryKiB     uint32
+	Iterations    uint32
+	Parallelism   uint8
+	MaxConcurrent int
 }
 
 func Load() (Config, error) {
@@ -224,9 +237,9 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("POSTLANE_HOSTNAME: %w", err)
 	}
 
-	cfg.Database.URL = strings.TrimSpace(os.Getenv("DATABASE_URL"))
-	if cfg.Database.URL == "" {
-		return Config{}, errors.New("DATABASE_URL is required")
+	cfg.Database.URL, err = LoadDatabaseURL()
+	if err != nil {
+		return Config{}, err
 	}
 
 	cfg.LogLevel, err = parseLogLevel(envOrDefault("POSTLANE_LOG_LEVEL", "info"))
@@ -241,7 +254,7 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("POSTLANE_LOG_FORMAT must be json or text")
 	}
 
-	cfg.AutoMigrate, err = envBool("POSTLANE_AUTO_MIGRATE", true)
+	cfg.AutoMigrate, err = envBool("POSTLANE_AUTO_MIGRATE", false)
 	if err != nil {
 		return Config{}, err
 	}
@@ -254,6 +267,38 @@ func Load() (Config, error) {
 	)
 	if err != nil {
 		return Config{}, err
+	}
+
+	cfg.Storage.MailboxQuotaBytes, err = envInt64("POSTLANE_MAILBOX_QUOTA_BYTES", 5*1024*1024*1024, 128*1024*1024, 1<<60)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Storage.MailboxSystemReserveBytes, err = envInt64("POSTLANE_MAILBOX_SYSTEM_RESERVE_BYTES", 128*1024*1024, 0, 1<<50)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Storage.SystemMaxBytes, err = envInt64("POSTLANE_SYSTEM_MAIL_STORAGE_MAX_BYTES", 20*1024*1024*1024, 128*1024*1024, 1<<62)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Storage.TrashRetention, err = envDuration("POSTLANE_TRASH_RETENTION", 30*24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Storage.DeliveryHistoryRetention, err = envDuration("POSTLANE_DELIVERY_HISTORY_RETENTION", 30*24*time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Storage.JanitorInterval, err = envDuration("POSTLANE_STORAGE_JANITOR_INTERVAL", 10*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Storage.JanitorBatchSize, err = envInt("POSTLANE_STORAGE_JANITOR_BATCH_SIZE", 500, 1, 10000)
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.Storage.SystemMaxBytes < cfg.Storage.MailboxQuotaBytes+cfg.Storage.MailboxSystemReserveBytes {
+		return Config{}, errors.New("POSTLANE_SYSTEM_MAIL_STORAGE_MAX_BYTES must be at least POSTLANE_MAILBOX_QUOTA_BYTES + POSTLANE_MAILBOX_SYSTEM_RESERVE_BYTES")
 	}
 
 	cfg.Mail.CatchAll.Enabled, err = envBool("POSTLANE_CATCH_ALL_ENABLED", false)
@@ -271,6 +316,7 @@ func Load() (Config, error) {
 		}
 	}
 
+	cfg.Security.MFAMasterKey = strings.TrimSpace(os.Getenv("POSTLANE_MFA_MASTER_KEY"))
 	cfg.Security.SpamThreshold, err = envInt("POSTLANE_SPAM_THRESHOLD", 6, 1, 1000)
 	if err != nil {
 		return Config{}, err
@@ -279,7 +325,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.Security.EnforceDMARC, err = envBool("POSTLANE_DMARC_ENFORCE", false)
+	cfg.Security.EnforceDMARC, err = envBool("POSTLANE_DMARC_ENFORCE", true)
 	if err != nil {
 		return Config{}, err
 	}
@@ -334,6 +380,15 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.Abuse.BlockDuration, err = envDuration("POSTLANE_SMTP_BLOCK_DURATION", 30*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
+
+	cfg.Abuse.CredentialSourceAttemptRate, err = envInt("POSTLANE_AUTH_SOURCE_ATTEMPT_RATE", 30, 1, 1000000)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Abuse.CredentialSourceAttemptWindow, err = envDuration("POSTLANE_AUTH_SOURCE_ATTEMPT_WINDOW", time.Minute)
 	if err != nil {
 		return Config{}, err
 	}
@@ -393,8 +448,8 @@ func Load() (Config, error) {
 	}
 	cfg.SMTP.Inbound.TLS.CertFile = strings.TrimSpace(os.Getenv("POSTLANE_SMTP_TLS_CERT"))
 	cfg.SMTP.Inbound.TLS.KeyFile = strings.TrimSpace(os.Getenv("POSTLANE_SMTP_TLS_KEY"))
-	if (cfg.SMTP.Inbound.TLS.CertFile == "") != (cfg.SMTP.Inbound.TLS.KeyFile == "") {
-		return Config{}, errors.New("POSTLANE_SMTP_TLS_CERT and POSTLANE_SMTP_TLS_KEY must be configured together")
+	if cfg.SMTP.Inbound.TLS.CertFile == "" || cfg.SMTP.Inbound.TLS.KeyFile == "" {
+		return Config{}, errors.New("POSTLANE_SMTP_TLS_CERT and POSTLANE_SMTP_TLS_KEY are required")
 	}
 
 	cfg.SMTP.Submission.Enabled, err = envBool("POSTLANE_SUBMISSION_ENABLED", false)
@@ -406,7 +461,7 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.SMTP.Submission.MaxRecipients, err = envInt("POSTLANE_SUBMISSION_MAX_RECIPIENTS", 100, 1, 10_000)
+	cfg.SMTP.Submission.MaxRecipients, err = envInt("POSTLANE_SUBMISSION_MAX_RECIPIENTS", 50, 1, 10_000)
 	if err != nil {
 		return Config{}, err
 	}
@@ -446,10 +501,6 @@ func Load() (Config, error) {
 		return Config{}, errors.New("SMTP submission requires TLS; configure POSTLANE_SUBMISSION_TLS_CERT/KEY or POSTLANE_SMTP_TLS_CERT/KEY")
 	}
 
-	cfg.Outbound.Mode = strings.ToLower(envOrDefault("POSTLANE_OUTBOUND_MODE", "direct"))
-	if cfg.Outbound.Mode != "direct" && cfg.Outbound.Mode != "relay" {
-		return Config{}, errors.New("POSTLANE_OUTBOUND_MODE must be direct or relay")
-	}
 	cfg.Outbound.Concurrency, err = envInt("POSTLANE_DELIVERY_CONCURRENCY", 5, 1, 256)
 	if err != nil {
 		return Config{}, err
@@ -489,49 +540,48 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.Outbound.Relay.Host = strings.TrimSpace(os.Getenv("POSTLANE_RELAY_HOST"))
-	cfg.Outbound.Relay.Port, err = envInt("POSTLANE_RELAY_PORT", 587, 1, 65535)
+	cfg.Outbound.MTASTSTimeout, err = envDuration("POSTLANE_MTA_STS_TIMEOUT", 15*time.Second)
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.Outbound.Relay.Username = strings.TrimSpace(os.Getenv("POSTLANE_RELAY_USERNAME"))
-	cfg.Outbound.Relay.Password = os.Getenv("POSTLANE_RELAY_PASSWORD")
-	cfg.Outbound.Relay.RequireTLS, err = envBool("POSTLANE_RELAY_REQUIRE_TLS", true)
+	if cfg.Outbound.MTASTSTimeout < time.Second || cfg.Outbound.MTASTSTimeout > time.Minute {
+		return Config{}, errors.New("POSTLANE_MTA_STS_TIMEOUT must be between 1s and 1m")
+	}
+	cfg.Outbound.MTASTSCacheEntries, err = envInt("POSTLANE_MTA_STS_CACHE_ENTRIES", 4096, 1, 100000)
 	if err != nil {
 		return Config{}, err
 	}
-	if cfg.Outbound.Mode == "relay" && cfg.Outbound.Relay.Host == "" {
-		return Config{}, errors.New("POSTLANE_RELAY_HOST is required in relay mode")
+	cfg.Outbound.AccountMessageRate, err = envInt("POSTLANE_OUTBOUND_ACCOUNT_MESSAGE_RATE", 200, 1, 1_000_000)
+	if err != nil {
+		return Config{}, err
 	}
-	if (cfg.Outbound.Relay.Username == "") != (cfg.Outbound.Relay.Password == "") {
-		return Config{}, errors.New("POSTLANE_RELAY_USERNAME and POSTLANE_RELAY_PASSWORD must be configured together")
+	cfg.Outbound.AccountMessageWindow, err = envDuration("POSTLANE_OUTBOUND_ACCOUNT_MESSAGE_WINDOW", time.Hour)
+	if err != nil {
+		return Config{}, err
 	}
-	if cfg.Outbound.Relay.Username != "" && !cfg.Outbound.Relay.RequireTLS {
-		return Config{}, errors.New("authenticated SMTP relay requires POSTLANE_RELAY_REQUIRE_TLS=true")
+	cfg.Outbound.AccountRecipientRate, err = envInt("POSTLANE_OUTBOUND_ACCOUNT_RECIPIENT_RATE", 500, 1, 5_000_000)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Outbound.AccountRecipientWindow, err = envDuration("POSTLANE_OUTBOUND_ACCOUNT_RECIPIENT_WINDOW", time.Hour)
+	if err != nil {
+		return Config{}, err
 	}
 
-	cfg.DKIM.Enabled, err = envBool("POSTLANE_DKIM_ENABLED", false)
-	if err != nil {
-		return Config{}, err
-	}
 	dkimIdentity, err := LoadDKIMIdentity()
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.DKIM.Selector = dkimIdentity.Selector
 	cfg.DKIM.PrivateKeyFile = strings.TrimSpace(os.Getenv("POSTLANE_DKIM_PRIVATE_KEY"))
-	if cfg.DKIM.Enabled && cfg.DKIM.PrivateKeyFile == "" {
-		return Config{}, errors.New("POSTLANE_DKIM_PRIVATE_KEY is required when DKIM is enabled")
+	if cfg.DKIM.PrivateKeyFile == "" {
+		return Config{}, errors.New("POSTLANE_DKIM_PRIVATE_KEY is required")
 	}
 
 	cfg.HTTP.ListenAddress = envOrDefault("POSTLANE_HTTP_LISTEN", ":8080")
 	cfg.HTTP.PublicOrigin = strings.TrimRight(envOrDefault("POSTLANE_PUBLIC_ORIGIN", "https://"+cfg.Server.Hostname), "/")
-	if !strings.HasPrefix(cfg.HTTP.PublicOrigin, "https://") && !strings.HasPrefix(cfg.HTTP.PublicOrigin, "http://") {
-		return Config{}, errors.New("POSTLANE_PUBLIC_ORIGIN must start with http:// or https://")
-	}
-	cfg.HTTP.SecureCookies, err = envBool("POSTLANE_HTTP_SECURE_COOKIES", true)
-	if err != nil {
-		return Config{}, err
+	if !strings.HasPrefix(cfg.HTTP.PublicOrigin, "https://") {
+		return Config{}, errors.New("POSTLANE_PUBLIC_ORIGIN must use https://")
 	}
 	cfg.HTTP.TrustedProxyCIDRs, err = envPrefixes("POSTLANE_HTTP_TRUSTED_PROXY_CIDRS")
 	if err != nil {
@@ -616,12 +666,28 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	maxConcurrent, err := envInt("POSTLANE_PASSWORD_MAX_CONCURRENT", 4, 1, 128)
+	if err != nil {
+		return Config{}, err
+	}
 
 	cfg.Password.MemoryKiB = uint32(memory)
 	cfg.Password.Iterations = uint32(iterations)
 	cfg.Password.Parallelism = uint8(parallelism)
+	cfg.Password.MaxConcurrent = maxConcurrent
 
 	return cfg, nil
+}
+
+func requireDatabaseVerifyFull(value string) error {
+	parsed, err := url.Parse(value)
+	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") || parsed.Host == "" {
+		return errors.New("DATABASE_URL must be a postgres:// or postgresql:// URL")
+	}
+	if !strings.EqualFold(strings.TrimSpace(parsed.Query().Get("sslmode")), "verify-full") {
+		return errors.New("sslmode=verify-full is required")
+	}
+	return nil
 }
 
 func envOrDefault(key, fallback string) string {

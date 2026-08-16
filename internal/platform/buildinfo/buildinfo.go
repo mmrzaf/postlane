@@ -8,7 +8,7 @@ import (
 // These values are intentionally variables so release builds can inject them
 // with -ldflags without coupling the rest of the application to a build system.
 var (
-	Version = "dev"
+	Version = "source"
 	Commit  = "unknown"
 	BuiltAt = "unknown"
 )
@@ -16,7 +16,7 @@ var (
 func String() string {
 	version := strings.TrimSpace(Version)
 	if version == "" {
-		version = "dev"
+		version = "source"
 	}
 	commit := strings.TrimSpace(Commit)
 	builtAt := strings.TrimSpace(BuiltAt)

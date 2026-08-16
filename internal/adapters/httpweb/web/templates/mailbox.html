@@ -13,10 +13,15 @@
     <main class="main-panel">
       <header class="mail-header">
         <div><p class="eyebrow">Mailbox</p><h1>{{folderTitle .Folder}}</h1></div>
+        <div class="mail-header-actions">
+        {{if and (eq .Folder "trash") (gt (count .Counts "trash") 0)}}<a class="danger" href="/mail/trash/empty">Empty trash</a>{{end}}
         <form class="search" method="get" action="/mail/{{.Folder}}">
           <input type="search" name="q" value="{{.Query}}" placeholder="Search mail" aria-label="Search mail">
         </form>
+        </div>
       </header>
+
+      {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
 
       <section class="mail-list" aria-label="Messages">
         {{if .Page.Messages}}

@@ -1,0 +1,30 @@
+{{define "empty-trash"}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.Title}} · {{.Domain}}</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="app-shell">
+    {{template "sidebar" .}}
+    <main class="main-panel">
+      <section class="confirm-card">
+        <p class="eyebrow">Permanent action</p>
+        <h1>Empty trash?</h1>
+        <p>This permanently deletes all {{count .Counts "trash"}} messages currently in Trash. This cannot be undone.</p>
+        <div class="confirm-actions">
+          <a class="secondary" href="/mail/trash">Cancel</a>
+          <form method="post" action="/mail/trash/empty">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <button class="danger" type="submit">Permanently delete all</button>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>
+{{end}}

@@ -15,7 +15,6 @@ import (
 type Options struct {
 	Domain             string
 	Hostname           string
-	DKIMEnabled        bool
 	DKIMSelector       string
 	DKIMPrivateKeyFile string
 	SMTPPort           int
@@ -44,8 +43,8 @@ func NewService(resolver Resolver, tls TLSProbe, dkim DKIMInspector, opts Option
 	if opts.Domain == "" || opts.Hostname == "" {
 		return nil, errors.New("diagnostic domain and hostname are required")
 	}
-	if opts.DKIMEnabled && (strings.TrimSpace(opts.DKIMSelector) == "" || strings.TrimSpace(opts.DKIMPrivateKeyFile) == "") {
-		return nil, errors.New("enabled DKIM diagnostics require selector and private key file")
+	if strings.TrimSpace(opts.DKIMSelector) == "" || strings.TrimSpace(opts.DKIMPrivateKeyFile) == "" {
+		return nil, errors.New("DKIM diagnostics require selector and private key file")
 	}
 	if opts.SMTPPort <= 0 || opts.SMTPPort > 65535 {
 		opts.SMTPPort = 25
@@ -205,9 +204,6 @@ func (s *Service) checkSPF(ctx context.Context) Check {
 
 func (s *Service) checkDKIM(ctx context.Context) Check {
 	return s.timed("dns-dkim", "DKIM", func() (Status, string, string) {
-		if !s.opts.DKIMEnabled {
-			return StatusWarn, "DKIM signing is disabled", "Enable signing and publish a selector record before direct internet delivery."
-		}
 		key, err := s.dkim.Inspect(s.opts.DKIMPrivateKeyFile)
 		if err != nil {
 			return StatusFail, "cannot inspect configured DKIM private key", errorDetail(err)

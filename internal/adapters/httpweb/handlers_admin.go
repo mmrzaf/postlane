@@ -27,8 +27,6 @@ type adminBaseData struct {
 type adminDashboardData struct {
 	adminBaseData
 	Summary         operations.Summary
-	OutboundMode    string
-	DKIMEnabled     bool
 	DKIMSelector    string
 	CatchAllEnabled bool
 	CatchAllAccount string
@@ -83,7 +81,7 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, http.StatusOK, "admin-dashboard", adminDashboardData{
 		adminBaseData: s.baseWithWriter(w, r, "Admin", "dashboard"), Summary: summary,
-		OutboundMode: s.cfg.OutboundMode, DKIMEnabled: s.cfg.DKIMEnabled, DKIMSelector: s.cfg.DKIMSelector,
+		DKIMSelector:    s.cfg.DKIMSelector,
 		CatchAllEnabled: s.cfg.CatchAllEnabled, CatchAllAccount: s.cfg.CatchAllAccount,
 	})
 }
@@ -127,11 +125,6 @@ func (s *Server) handleAdminAccountStatus(w http.ResponseWriter, r *http.Request
 		s.adminMutationError(w, r, err)
 		return
 	}
-	if status == domainidentity.StatusDisabled {
-		if account, err := s.identity.FindAccount(r.Context(), target); err == nil {
-			_ = s.auth.RevokeAccountSessions(r.Context(), account.ID)
-		}
-	}
 	s.logger.Info("admin changed account status", "component", "admin", "actor", session.Account.Username, "target", target, "status", status)
 	s.metric("admin_actions_total")
 	s.adminRedirect(w, r, "/admin/accounts", "Account updated")
@@ -142,9 +135,6 @@ func (s *Server) handleAdminAccountPassword(w http.ResponseWriter, r *http.Reque
 	if err := s.identity.SetPassword(r.Context(), target, r.Form.Get("password")); err != nil {
 		s.adminMutationError(w, r, err)
 		return
-	}
-	if account, err := s.identity.FindAccount(r.Context(), target); err == nil {
-		_ = s.auth.RevokeAccountSessions(r.Context(), account.ID)
 	}
 	s.logger.Info("admin reset account password", "component", "admin", "actor", sessionFromContext(r.Context()).Account.Username, "target", target)
 	s.metric("admin_actions_total")
@@ -278,6 +268,9 @@ func (s *Server) adminError(w http.ResponseWriter, r *http.Request, operation st
 }
 func (s *Server) adminMutationError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
+	case errors.Is(err, appidentity.ErrPasswordCapacity):
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "password hashing is temporarily busy; try again in a few seconds", http.StatusServiceUnavailable)
 	case errors.Is(err, domainidentity.ErrAccountNotFound), errors.Is(err, domainidentity.ErrAddressNotFound), errors.Is(err, operations.ErrJobNotFound):
 		http.NotFound(w, r)
 	case errors.Is(err, operations.ErrJobBusy), errors.Is(err, operations.ErrJobNotRetryable), errors.Is(err, domainidentity.ErrAddressInUse):
@@ -303,6 +296,11 @@ func isAdminValidationError(err error) bool {
 }
 
 func (s *Server) renderAdminAccountsError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, appidentity.ErrPasswordCapacity) {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "password hashing is temporarily busy; try again in a few seconds", http.StatusServiceUnavailable)
+		return
+	}
 	if !isAdminValidationError(err) {
 		s.adminError(w, r, "create account", err)
 		return

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"postlane/internal/application/mailbox"
+	appstorage "postlane/internal/application/storage"
 	"postlane/internal/application/submission"
 	"postlane/internal/domain/addressing"
 )
@@ -130,6 +131,7 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 		References:  data.References,
 	})
 	if err != nil {
+		status := http.StatusBadRequest
 		switch {
 		case errors.Is(err, submission.ErrUnauthorizedSender):
 			data.Error = "That From address is not authorized for your account."
@@ -141,12 +143,23 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			data.Error = "The encoded message is larger than the server limit."
 		case errors.Is(err, submission.ErrInvalidMessage):
 			data.Error = "The message contains invalid header data."
+		case errors.Is(err, submission.ErrRateLimited):
+			status = http.StatusTooManyRequests
+			w.Header().Set("Retry-After", "300")
+			data.Error = "You are sending messages too quickly. Try again in a few minutes."
+		case errors.Is(err, appstorage.ErrMailboxQuotaExceeded):
+			status = http.StatusInsufficientStorage
+			data.Error = "Your mailbox storage quota is full. Permanently delete mail from Trash and try again."
+		case errors.Is(err, appstorage.ErrSystemStorageExceeded):
+			status = http.StatusServiceUnavailable
+			w.Header().Set("Retry-After", "300")
+			data.Error = "Mail storage is temporarily full. Try again later."
 		default:
 			s.logger.Error("queue composed message", "error", err, "account_id", session.Account.ID)
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}
-		s.render(w, http.StatusBadRequest, "compose", data)
+		s.render(w, status, "compose", data)
 		return
 	}
 	s.metric("webmail_messages_submitted_total")

@@ -51,7 +51,7 @@ func (diagDKIMFake) Inspect(string) (DKIMKeyInfo, error) {
 
 func TestDiagnosticsAllConfiguredChecksPass(t *testing.T) {
 	t.Parallel()
-	service, err := NewService(diagResolverFake{}, diagTLSFake{}, diagDKIMFake{}, Options{Domain: "example.com", Hostname: "mail.example.com", DKIMEnabled: true, DKIMSelector: "mail", DKIMPrivateKeyFile: "/key", SMTPPort: 25, SubmissionEnabled: true, SubmissionPort: 587, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true, Timeout: time.Second})
+	service, err := NewService(diagResolverFake{}, diagTLSFake{}, diagDKIMFake{}, Options{Domain: "example.com", Hostname: "mail.example.com", DKIMSelector: "mail", DKIMPrivateKeyFile: "/key", SMTPPort: 25, SubmissionEnabled: true, SubmissionPort: 587, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true, Timeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ func TestDiagnosticsAllConfiguredChecksPass(t *testing.T) {
 
 func TestDiagnosticsDetectsDKIMMismatch(t *testing.T) {
 	t.Parallel()
-	service, err := NewService(diagResolverFake{mismatchDKIM: true}, diagTLSFake{}, diagDKIMFake{}, Options{Domain: "example.com", Hostname: "mail.example.com", DKIMEnabled: true, DKIMSelector: "mail", DKIMPrivateKeyFile: "/key", SMTPPort: 25, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true})
+	service, err := NewService(diagResolverFake{mismatchDKIM: true}, diagTLSFake{}, diagDKIMFake{}, Options{Domain: "example.com", Hostname: "mail.example.com", DKIMSelector: "mail", DKIMPrivateKeyFile: "/key", SMTPPort: 25, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true})
 	if err != nil {
 		t.Fatal(err)
 	}

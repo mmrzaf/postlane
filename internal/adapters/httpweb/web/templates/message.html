@@ -28,18 +28,21 @@
             <button class="secondary" type="submit">Archive</button>
           </form>
           {{end}}
-          {{if ne .Message.Folder "spam"}}
+          {{if eq .Message.Folder "spam"}}
+          <form method="post" action="/messages/{{.Message.MailboxID}}/move">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="folder" value="inbox"><input type="hidden" name="return_to" value="/mail/spam">
+            <button class="secondary" type="submit">Not spam</button>
+          </form>
+          {{else}}
           <form method="post" action="/messages/{{.Message.MailboxID}}/move">
             <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="folder" value="spam"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
             <button class="secondary" type="submit">Spam</button>
           </form>
           {{end}}
-          {{if ne .Message.Folder "trash"}}
           <form method="post" action="/messages/{{.Message.MailboxID}}/delete">
             <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
-            <button class="danger" type="submit">Trash</button>
+            <button class="danger" type="submit">{{if eq .Message.Folder "trash"}}Delete permanently{{else}}Trash{{end}}</button>
           </form>
-          {{end}}
         </div>
       </header>
 

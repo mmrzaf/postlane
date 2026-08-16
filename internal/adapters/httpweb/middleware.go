@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	sessionCookieName = "mail_session"
-	csrfCookieName    = "mail_csrf"
+	sessionCookieName = "__Host-postlane_session"
+	csrfCookieName    = "__Host-postlane_csrf"
 )
 
 type sessionContextKey struct{}
@@ -108,8 +108,8 @@ func (s *Server) ensureCSRFCookie(w http.ResponseWriter, r *http.Request) string
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
 	http.SetCookie(w, &http.Cookie{
-		Name: csrfCookieName, Value: token, Path: "/", Secure: s.cfg.SecureCookies,
-		HttpOnly: false, SameSite: http.SameSiteStrictMode, MaxAge: 7 * 24 * 60 * 60,
+		Name: csrfCookieName, Value: token, Path: "/", Secure: true,
+		HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 7 * 24 * 60 * 60,
 	})
 	return token
 }
@@ -132,7 +132,7 @@ func (s *Server) redirectLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) setSessionCookie(w http.ResponseWriter, token string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
-		Name: sessionCookieName, Value: token, Path: "/", Secure: s.cfg.SecureCookies,
+		Name: sessionCookieName, Value: token, Path: "/", Secure: true,
 		HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: maxAge,
 	})
 }
@@ -250,6 +250,16 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		session := sessionFromContext(r.Context())
 		if session.Account.Role != "admin" {
 			http.Error(w, "administrator access required", http.StatusForbidden)
+			return
+		}
+		enabled, err := s.mfa.Enabled(r.Context(), session.Account.ID)
+		if err != nil {
+			s.logger.Error("check administrator MFA", "error", err, "account_id", session.Account.ID)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		if !enabled {
+			http.Redirect(w, r, "/settings/security?mfa_required=1", http.StatusSeeOther)
 			return
 		}
 		next.ServeHTTP(w, r)

@@ -18,13 +18,16 @@ func cleanConfigEnv(t *testing.T) {
 			t.Setenv(key, "")
 		}
 	}
+	t.Setenv("POSTLANE_SMTP_TLS_CERT", "/run/tls/fullchain.pem")
+	t.Setenv("POSTLANE_SMTP_TLS_KEY", "/run/tls/privkey.pem")
+	t.Setenv("POSTLANE_DKIM_PRIVATE_KEY", "/run/secrets/dkim.pem")
 }
 
 func TestLoad(t *testing.T) {
 	cleanConfigEnv(t)
 	t.Setenv("POSTLANE_DOMAIN", "Example.COM")
 	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
 	t.Setenv("POSTLANE_LOG_FORMAT", "text")
 
 	cfg, err := Load()
@@ -38,14 +41,17 @@ func TestLoad(t *testing.T) {
 	if cfg.Mail.MaxMessageBytes != 25*1024*1024 {
 		t.Fatalf("MaxMessageBytes = %d", cfg.Mail.MaxMessageBytes)
 	}
+	if cfg.Storage.MailboxQuotaBytes != 5*1024*1024*1024 || cfg.Storage.SystemMaxBytes != 20*1024*1024*1024 {
+		t.Fatalf("storage defaults = mailbox=%d system=%d", cfg.Storage.MailboxQuotaBytes, cfg.Storage.SystemMaxBytes)
+	}
 	if cfg.SMTP.Inbound.ListenAddress != ":2525" {
 		t.Fatalf("SMTP listen address = %q", cfg.SMTP.Inbound.ListenAddress)
 	}
 	if cfg.SMTP.Inbound.MaxRecipients != 100 {
 		t.Fatalf("SMTP max recipients = %d", cfg.SMTP.Inbound.MaxRecipients)
 	}
-	if cfg.Outbound.Mode != "direct" || cfg.Outbound.MaxAttempts != 30 || cfg.Outbound.MaxAge != 5*24*time.Hour {
-		t.Fatalf("outbound defaults = mode=%q attempts=%d age=%s", cfg.Outbound.Mode, cfg.Outbound.MaxAttempts, cfg.Outbound.MaxAge)
+	if cfg.Outbound.MaxAttempts != 30 || cfg.Outbound.MaxAge != 5*24*time.Hour || cfg.Outbound.AccountMessageRate != 200 || cfg.Outbound.AccountMessageWindow != time.Hour || cfg.Outbound.AccountRecipientRate != 500 || cfg.Outbound.AccountRecipientWindow != time.Hour {
+		t.Fatalf("outbound defaults = attempts=%d age=%s message_rate=%d message_window=%s recipient_rate=%d recipient_window=%s", cfg.Outbound.MaxAttempts, cfg.Outbound.MaxAge, cfg.Outbound.AccountMessageRate, cfg.Outbound.AccountMessageWindow, cfg.Outbound.AccountRecipientRate, cfg.Outbound.AccountRecipientWindow)
 	}
 	if cfg.SMTP.Submission.Enabled {
 		t.Fatal("submission should be disabled by default until TLS is configured")
@@ -65,9 +71,6 @@ func TestLoad(t *testing.T) {
 	if cfg.Operations.RecentLogCapacity != 250 || cfg.Operations.DiagnosticTimeout != 5*time.Second || cfg.Operations.DiagnosticSMTPPort != 25 || cfg.Operations.DiagnosticSubmissionPort != 587 {
 		t.Fatalf("operations defaults = %+v", cfg.Operations)
 	}
-	if !cfg.HTTP.SecureCookies {
-		t.Fatal("secure cookies should default to true")
-	}
 	if cfg.Database.MaxConns != 10 {
 		t.Fatalf("MaxConns = %d", cfg.Database.MaxConns)
 	}
@@ -80,7 +83,7 @@ func TestLoadCatchAllRequiresAccount(t *testing.T) {
 	cleanConfigEnv(t)
 	t.Setenv("POSTLANE_DOMAIN", "example.com")
 	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
 	t.Setenv("POSTLANE_CATCH_ALL_ENABLED", "true")
 	t.Setenv("POSTLANE_CATCH_ALL_ACCOUNT", "")
 
@@ -89,34 +92,27 @@ func TestLoadCatchAllRequiresAccount(t *testing.T) {
 	}
 }
 
-func TestLoadRelayRequiresHost(t *testing.T) {
+func TestLoadSubmissionInheritsInboundTLS(t *testing.T) {
 	cleanConfigEnv(t)
 	t.Setenv("POSTLANE_DOMAIN", "example.com")
 	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://example")
-	t.Setenv("POSTLANE_OUTBOUND_MODE", "relay")
-	if _, err := Load(); err == nil {
-		t.Fatal("Load() expected relay host error")
-	}
-}
-
-func TestLoadSubmissionRequiresTLS(t *testing.T) {
-	cleanConfigEnv(t)
-	t.Setenv("POSTLANE_DOMAIN", "example.com")
-	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
 	t.Setenv("POSTLANE_SUBMISSION_ENABLED", "true")
-	if _, err := Load(); err == nil {
-		t.Fatal("Load() expected submission TLS error")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() submission with inbound TLS error=%v", err)
+	}
+	if cfg.SMTP.Submission.TLS.CertFile != cfg.SMTP.Inbound.TLS.CertFile || cfg.SMTP.Submission.TLS.KeyFile != cfg.SMTP.Inbound.TLS.KeyFile {
+		t.Fatalf("submission TLS=%+v inbound TLS=%+v", cfg.SMTP.Submission.TLS, cfg.SMTP.Inbound.TLS)
 	}
 }
 
-func TestLoadDKIMRequiresPrivateKeyWhenEnabled(t *testing.T) {
+func TestLoadRequiresDKIMPrivateKey(t *testing.T) {
 	cleanConfigEnv(t)
 	t.Setenv("POSTLANE_DOMAIN", "example.com")
 	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://example")
-	t.Setenv("POSTLANE_DKIM_ENABLED", "true")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
+	t.Setenv("POSTLANE_DKIM_PRIVATE_KEY", "")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load() expected DKIM private-key error")
 	}
@@ -152,7 +148,7 @@ func TestLoadRejectsShortMetricsToken(t *testing.T) {
 	cleanConfigEnv(t)
 	t.Setenv("POSTLANE_DOMAIN", "example.com")
 	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
 	t.Setenv("POSTLANE_METRICS_TOKEN", "too-short")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load() expected metrics-token validation error")
@@ -161,14 +157,14 @@ func TestLoadRejectsShortMetricsToken(t *testing.T) {
 
 func TestLoadDatabaseURLDoesNotRequireRuntimeConfig(t *testing.T) {
 	cleanConfigEnv(t)
-	t.Setenv("DATABASE_URL", "postgres://postlane:secret@db/postlane")
+	t.Setenv("DATABASE_URL", "postgres://postlane:secret@db/postlane?sslmode=verify-full")
 	t.Setenv("POSTLANE_DOMAIN", "")
 	t.Setenv("POSTLANE_HOSTNAME", "")
 	got, err := LoadDatabaseURL()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "postgres://postlane:secret@db/postlane" {
+	if got != "postgres://postlane:secret@db/postlane?sslmode=verify-full" {
 		t.Fatalf("LoadDatabaseURL()=%q", got)
 	}
 }
@@ -177,9 +173,57 @@ func TestLoadRejectsExcessiveHTTPHeaderLimit(t *testing.T) {
 	cleanConfigEnv(t)
 	t.Setenv("POSTLANE_DOMAIN", "example.com")
 	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
-	t.Setenv("DATABASE_URL", "postgres://example")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
 	t.Setenv("POSTLANE_HTTP_MAX_HEADER_BYTES", "2097152")
 	if _, err := Load(); err == nil {
 		t.Fatal("Load() expected max header bytes validation error")
+	}
+}
+
+func TestLoadDatabaseVerifyFullGuard(t *testing.T) {
+	cleanConfigEnv(t)
+	t.Setenv("POSTLANE_DOMAIN", "example.com")
+	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
+	t.Setenv("DATABASE_URL", "postgres://postlane:secret@db.example/postlane?sslmode=require")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "sslmode=verify-full") {
+		t.Fatalf("Load() with sslmode=require err=%v", err)
+	}
+
+	t.Setenv("DATABASE_URL", "postgres://postlane:secret@db.example/postlane?sslmode=verify-full")
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load() with verify-full error=%v", err)
+	}
+}
+func TestLoadRequiresSMTPSTARTTLSCertificate(t *testing.T) {
+	cleanConfigEnv(t)
+	t.Setenv("POSTLANE_DOMAIN", "example.com")
+	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
+	t.Setenv("POSTLANE_SMTP_TLS_CERT", "")
+	t.Setenv("POSTLANE_SMTP_TLS_KEY", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SMTP_TLS_CERT") {
+		t.Fatalf("Load() missing SMTP certificate err=%v", err)
+	}
+}
+
+func TestLoadRequiresHTTPSPublicOrigin(t *testing.T) {
+	cleanConfigEnv(t)
+	t.Setenv("POSTLANE_DOMAIN", "example.com")
+	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
+	t.Setenv("POSTLANE_PUBLIC_ORIGIN", "http://mail.example.com")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Fatalf("Load() insecure public origin err=%v", err)
+	}
+}
+
+func TestLoadRejectsUnlimitedStorage(t *testing.T) {
+	cleanConfigEnv(t)
+	t.Setenv("POSTLANE_DOMAIN", "example.com")
+	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
+	t.Setenv("POSTLANE_SYSTEM_MAIL_STORAGE_MAX_BYTES", "0")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SYSTEM_MAIL_STORAGE_MAX_BYTES") {
+		t.Fatalf("Load() unlimited storage err=%v", err)
 	}
 }

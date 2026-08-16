@@ -20,12 +20,14 @@
       <h1>Welcome back</h1>
       <p>Sign in to your mailbox.</p>
     </div>
+    {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
     {{if .Error}}<div class="alert" role="alert">{{.Error}}</div>{{end}}
     <form method="post" action="/login" class="stack-form">
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <input type="hidden" name="next" value="{{.Next}}">
       <label>Username<input name="username" autocomplete="username" required autofocus></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <label>Authenticator or recovery code <span class="muted small">if enabled</span><input name="second_factor" autocomplete="one-time-code" maxlength="32"></label>
       <button class="primary" type="submit">Sign in</button>
     </form>
   </main>
