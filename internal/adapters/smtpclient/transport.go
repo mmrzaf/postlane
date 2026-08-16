@@ -3,12 +3,12 @@ package smtpclient
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"sort"
 	"strings"
 	"time"
 
+	"postlane/internal/application/transportsecurity"
 	domaindelivery "postlane/internal/domain/delivery"
 )
 
@@ -19,19 +19,40 @@ type Config struct {
 	DataTimeout    time.Duration
 }
 
-type DirectTransport struct {
-	cfg      Config
-	resolver *net.Resolver
+type DirectConfig struct {
+	Config
+	MTASTSTimeout      time.Duration
+	MTASTSCacheEntries int
 }
 
-func NewDirectTransport(cfg Config, resolver *net.Resolver) (*DirectTransport, error) {
-	if err := validateConfig(cfg); err != nil {
+type dnsResolver interface {
+	LookupMX(context.Context, string) ([]*net.MX, error)
+	LookupIPAddr(context.Context, string) ([]net.IPAddr, error)
+	LookupTXT(context.Context, string) ([]string, error)
+}
+
+type DirectTransport struct {
+	cfg      DirectConfig
+	resolver dnsResolver
+	mtaSTS   *mtaSTSStore
+}
+
+func NewDirectTransport(cfg DirectConfig, resolver dnsResolver, policyCache transportsecurity.MTASTSCache) (*DirectTransport, error) {
+	if err := validateConfig(cfg.Config); err != nil {
 		return nil, err
 	}
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	return &DirectTransport{cfg: cfg, resolver: resolver}, nil
+	if cfg.MTASTSTimeout <= 0 {
+		return nil, errors.New("MTA-STS timeout must be positive")
+	}
+	if cfg.MTASTSCacheEntries <= 0 || cfg.MTASTSCacheEntries > 100000 {
+		return nil, errors.New("MTA-STS cache entries must be between 1 and 100000")
+	}
+	t := &DirectTransport{cfg: cfg, resolver: resolver}
+	t.mtaSTS = newMTASTSStore(resolver, policyCache, cfg.MTASTSTimeout, cfg.MTASTSCacheEntries)
+	return t, nil
 }
 
 func (t *DirectTransport) Deliver(ctx context.Context, job domaindelivery.Job, message domaindelivery.Message) domaindelivery.Result {
@@ -39,14 +60,31 @@ func (t *DirectTransport) Deliver(ctx context.Context, job domaindelivery.Job, m
 	if !ok {
 		return permanent("", 0, "invalid recipient domain", errors.New("invalid recipient domain"))
 	}
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
 	hosts, resolution := t.mxHosts(ctx, domain)
 	if resolution.Outcome != "" {
 		return resolution
 	}
 
+	policy := mtaSTSPolicy{}
+	if t.mtaSTS != nil {
+		discovered, ok, err := t.mtaSTS.Policy(ctx, domain)
+		if err != nil {
+			return temporary(domain, 0, "MTA-STS policy cache unavailable", err)
+		}
+		if ok {
+			policy = discovered
+		}
+	}
+
 	var last domaindelivery.Result
 	for _, host := range hosts {
-		result := t.deliverHost(ctx, host, message.EnvelopeSender, job.Recipient, message.Raw)
+		enforce := policy.Mode == mtaSTSModeEnforce
+		if enforce && !policy.MatchesMX(host) {
+			last = temporary(host, 0, "MX host does not match recipient MTA-STS policy", errors.New("MTA-STS MX validation failed"))
+			continue
+		}
+		result := t.deliverHost(ctx, host, message.EnvelopeSender, job.Recipient, message.Raw, enforce)
 		if result.Outcome == domaindelivery.OutcomeDelivered || result.Outcome == domaindelivery.OutcomePermanent {
 			return result
 		}
@@ -64,7 +102,7 @@ func (t *DirectTransport) mxHosts(ctx context.Context, domain string) ([]string,
 		sort.SliceStable(mx, func(i, j int) bool { return mx[i].Pref < mx[j].Pref })
 		var hosts []string
 		for _, record := range mx {
-			host := strings.TrimSuffix(strings.TrimSpace(record.Host), ".")
+			host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(record.Host), "."))
 			if host == "" {
 				return nil, permanent(domain, 0, "domain publishes a Null MX and does not accept mail", errors.New("null MX"))
 			}
@@ -84,7 +122,8 @@ func (t *DirectTransport) mxHosts(ctx context.Context, domain string) ([]string,
 
 	// RFC SMTP fallback applies only when the MX lookup conclusively yields no
 	// MX RRset. Then the domain itself is treated as an implicit MX if it has
-	// address records.
+	// address records. Public-address filtering happens again immediately
+	// before dialing, so this lookup is only an existence check.
 	ips, ipErr := t.resolver.LookupIPAddr(ctx, domain)
 	if ipErr == nil && len(ips) > 0 {
 		return []string{domain}, domaindelivery.Result{}
@@ -95,10 +134,37 @@ func (t *DirectTransport) mxHosts(ctx context.Context, domain string) ([]string,
 	return nil, permanent(domain, 0, "recipient domain has no deliverable MX or address records", firstError(err, ipErr))
 }
 
-func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipient string, raw []byte) domaindelivery.Result {
-	client, banner, err := dial(ctx, net.JoinHostPort(host, "25"), host, t.clientConfig())
+func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipient string, raw []byte, enforceMTASTS bool) domaindelivery.Result {
+	ips, err := publicHostIPs(ctx, t.resolver, host)
 	if err != nil {
-		if banner.code >= 500 {
+		if isTemporaryDNSError(err) {
+			return temporary(host, 0, "temporary MX address lookup failure", err)
+		}
+		return temporary(host, 0, "MX has no safe public delivery address", err)
+	}
+
+	var last domaindelivery.Result
+	for _, ip := range ips {
+		result := t.deliverAddress(ctx, host, ip, sender, recipient, raw, enforceMTASTS)
+		if result.Outcome == domaindelivery.OutcomeDelivered || result.Outcome == domaindelivery.OutcomePermanent {
+			return result
+		}
+		last = result
+	}
+	if last.Outcome == "" {
+		return temporary(host, 0, "MX has no usable public delivery address", errors.New("no usable MX address"))
+	}
+	return last
+}
+
+func (t *DirectTransport) deliverAddress(ctx context.Context, host string, ip net.IP, sender, recipient string, raw []byte, enforceMTASTS bool) domaindelivery.Result {
+	cfg := t.clientConfig(enforceMTASTS)
+	client, banner, err := dial(ctx, net.JoinHostPort(ip.String(), "25"), host, cfg)
+	if err != nil {
+		// Under an enforcing MTA-STS policy the peer is not authenticated until
+		// STARTTLS succeeds. Do not let an unauthenticated pre-TLS 5xx banner
+		// turn an active interception into a permanent bounce.
+		if banner.code >= 500 && !enforceMTASTS {
 			return permanent(host, banner.code, banner.text(), err)
 		}
 		return temporary(host, banner.code, nonempty(banner.text(), "SMTP connection failed"), err)
@@ -107,7 +173,7 @@ func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipie
 
 	ext, resp, err := client.hello()
 	if err != nil {
-		return classifySMTPError(host, resp, err)
+		return classifyPreTLSHelloError(host, resp, err, enforceMTASTS)
 	}
 	if _, ok := ext["STARTTLS"]; ok {
 		resp, err = client.startTLS()
@@ -117,6 +183,8 @@ func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipie
 		if _, resp, err = client.hello(); err != nil {
 			return classifySMTPError(host, resp, err)
 		}
+	} else if enforceMTASTS {
+		return temporary(host, 0, "MTA-STS policy requires STARTTLS", errors.New("MTA-STS STARTTLS required"))
 	}
 
 	resp, err = client.send(sender, recipient, raw)
@@ -127,93 +195,25 @@ func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipie
 	return domaindelivery.Result{Outcome: domaindelivery.OutcomeDelivered, RemoteHost: host, SMTPCode: resp.code, Response: resp.text()}
 }
 
-func (t *DirectTransport) clientConfig() clientConfig {
+func classifyPreTLSHelloError(host string, resp response, err error, enforceMTASTS bool) domaindelivery.Result {
+	// An enforcing MTA-STS destination is not authenticated until the TLS
+	// handshake succeeds. Pre-TLS SMTP responses therefore cannot safely cause
+	// a permanent bounce; an active interceptor could synthesize them.
+	if enforceMTASTS {
+		return temporary(host, resp.code, nonempty(resp.text(), "SMTP greeting failed before MTA-STS TLS"), err)
+	}
+	return classifySMTPError(host, resp, err)
+}
+
+func (t *DirectTransport) clientConfig(enforceMTASTS bool) clientConfig {
+	policy := tlsOpportunistic
+	if enforceMTASTS {
+		policy = tlsVerifyPKIX
+	}
 	return clientConfig{
 		heloName: t.cfg.HeloName, connectTimeout: t.cfg.ConnectTimeout, commandTimeout: t.cfg.CommandTimeout, dataTimeout: t.cfg.DataTimeout,
-		tlsPolicy: tlsOpportunistic,
+		tlsPolicy: policy,
 	}
-}
-
-type RelayConfig struct {
-	Config
-	Host       string
-	Port       int
-	Username   string
-	Password   string
-	RequireTLS bool
-}
-
-type RelayTransport struct{ cfg RelayConfig }
-
-func NewRelayTransport(cfg RelayConfig) (*RelayTransport, error) {
-	if err := validateConfig(cfg.Config); err != nil {
-		return nil, err
-	}
-	cfg.Host = strings.TrimSpace(cfg.Host)
-	if cfg.Host == "" || cfg.Port <= 0 || cfg.Port > 65535 {
-		return nil, errors.New("relay host and valid port are required")
-	}
-	if (cfg.Username == "") != (cfg.Password == "") {
-		return nil, errors.New("relay username and password must be configured together")
-	}
-	if cfg.Username != "" && !cfg.RequireTLS {
-		return nil, errors.New("authenticated relay requires TLS")
-	}
-	return &RelayTransport{cfg: cfg}, nil
-}
-
-func (t *RelayTransport) Deliver(ctx context.Context, job domaindelivery.Job, message domaindelivery.Message) domaindelivery.Result {
-	host := t.cfg.Host
-	client, banner, err := dial(ctx, net.JoinHostPort(host, fmt.Sprint(t.cfg.Port)), host, clientConfig{
-		heloName: t.cfg.HeloName, connectTimeout: t.cfg.ConnectTimeout, commandTimeout: t.cfg.CommandTimeout, dataTimeout: t.cfg.DataTimeout,
-		tlsPolicy: tlsVerifyPKIX,
-	})
-	if err != nil {
-		return temporary(host, banner.code, nonempty(banner.text(), "relay connection failed"), err)
-	}
-	defer client.close()
-
-	ext, resp, err := client.hello()
-	if err != nil {
-		return temporary(host, resp.code, nonempty(resp.text(), "relay EHLO failed"), err)
-	}
-	tlsActive := false
-	if _, ok := ext["STARTTLS"]; ok {
-		resp, err = client.startTLS()
-		if err != nil {
-			return temporary(host, resp.code, nonempty(resp.text(), "relay STARTTLS failed"), err)
-		}
-		ext, resp, err = client.hello()
-		if err != nil {
-			return temporary(host, resp.code, nonempty(resp.text(), "relay EHLO after TLS failed"), err)
-		}
-		tlsActive = true
-	} else if t.cfg.RequireTLS {
-		return temporary(host, 0, "relay does not advertise STARTTLS", errors.New("relay TLS required"))
-	}
-
-	if t.cfg.Username != "" {
-		if !tlsActive {
-			return temporary(host, 0, "refusing relay authentication without TLS", errors.New("relay authentication requires TLS"))
-		}
-		authExt, ok := ext["AUTH"]
-		if !ok || !containsWordFold(authExt, "PLAIN") {
-			return temporary(host, 0, "relay does not support AUTH PLAIN", errors.New("unsupported relay authentication"))
-		}
-		resp, err = client.authPlain(t.cfg.Username, t.cfg.Password)
-		if err != nil {
-			// Relay credentials are an operator configuration failure. Keep mail
-			// deferred rather than bouncing every user message as undeliverable.
-			return temporary(host, resp.code, nonempty(resp.text(), "relay authentication failed"), err)
-		}
-	}
-
-	resp, err = client.send(message.EnvelopeSender, job.Recipient, message.Raw)
-	if err != nil {
-		return classifySMTPError(host, resp, err)
-	}
-	client.quit()
-	return domaindelivery.Result{Outcome: domaindelivery.OutcomeDelivered, RemoteHost: host, SMTPCode: resp.code, Response: resp.text()}
 }
 
 func validateConfig(cfg Config) error {
@@ -259,15 +259,6 @@ func firstError(values ...error) error {
 		}
 	}
 	return errors.New("unknown DNS error")
-}
-
-func containsWordFold(value, word string) bool {
-	for _, field := range strings.Fields(value) {
-		if strings.EqualFold(field, word) {
-			return true
-		}
-	}
-	return false
 }
 
 func nonempty(value, fallback string) string {

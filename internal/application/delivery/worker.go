@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	appstorage "postlane/internal/application/storage"
 	domaindelivery "postlane/internal/domain/delivery"
 )
 
@@ -25,13 +26,14 @@ type WorkerConfig struct {
 }
 
 type Worker struct {
-	cfg       WorkerConfig
-	repo      Repository
-	transport Transport
-	bounces   BounceBuilder
-	logger    *slog.Logger
-	workerID  string
-	now       func() time.Time
+	cfg         WorkerConfig
+	repo        Repository
+	transport   Transport
+	bounces     BounceBuilder
+	logger      *slog.Logger
+	workerID    string
+	now         func() time.Time
+	retryJitter func(time.Duration) time.Duration
 }
 
 func NewWorker(cfg WorkerConfig, repo Repository, transport Transport, bounces BounceBuilder, logger *slog.Logger) (*Worker, error) {
@@ -66,7 +68,7 @@ func NewWorker(cfg WorkerConfig, repo Repository, transport Transport, bounces B
 	}
 	return &Worker{
 		cfg: cfg, repo: repo, transport: transport, bounces: bounces, logger: logger,
-		workerID: workerID, now: func() time.Time { return time.Now().UTC() },
+		workerID: workerID, now: func() time.Time { return time.Now().UTC() }, retryJitter: jitterRetryDelay,
 	}, nil
 }
 
@@ -253,7 +255,7 @@ func (w *Worker) finish(ctx context.Context, job domaindelivery.Job, message dom
 			w.failWithBounce(ctx, job, message, result, now)
 			return
 		}
-		next := now.Add(retryDelay(job.Attempt))
+		next := now.Add(w.retryJitter(retryBaseDelay(job.Attempt)))
 		if err := w.repo.FinishDeferred(ctx, job, result, next, now); err != nil {
 			w.logger.Error("defer delivery", "job_id", job.ID, "error", err)
 			return
@@ -286,22 +288,17 @@ func (w *Worker) failWithBounce(ctx context.Context, job domaindelivery.Job, mes
 		OccurredAt:         now,
 	})
 	if err != nil {
-		w.logger.Error("build delivery failure notification", "job_id", job.ID, "error", err)
-		// Keep the job retryable when we cannot atomically create the failure
-		// notification. Losing a DSN is worse than another delivery attempt.
-		deferResult := result
-		deferResult.Outcome = domaindelivery.OutcomeTemporary
-		deferResult.Response = "could not build delivery failure notification: " + err.Error()
-		if deferErr := w.repo.FinishDeferred(ctx, job, deferResult, now.Add(time.Hour), now); deferErr != nil {
-			w.logger.Error("defer delivery after bounce build failure", "job_id", job.ID, "error", deferErr)
+		w.logger.Error("delivery failure notification could not be built; recording remote permanent failure without DSN", "job_id", job.ID, "error", err)
+		if finishErr := w.repo.FinishFailed(ctx, job, result, now); finishErr != nil {
+			w.logger.Error("record permanent delivery failure after DSN build failure", "job_id", job.ID, "error", finishErr)
 		}
 		return
 	}
 	traceID, err := randomTraceID()
 	if err != nil {
-		w.logger.Error("generate bounce trace id", "job_id", job.ID, "error", err)
-		if deferErr := w.repo.FinishDeferred(ctx, job, result, now.Add(time.Hour), now); deferErr != nil {
-			w.logger.Error("defer delivery after bounce trace failure", "job_id", job.ID, "error", deferErr)
+		w.logger.Error("delivery failure notification trace could not be generated; recording remote permanent failure without DSN", "job_id", job.ID, "error", err)
+		if finishErr := w.repo.FinishFailed(ctx, job, result, now); finishErr != nil {
+			w.logger.Error("record permanent delivery failure after DSN trace failure", "job_id", job.ID, "error", finishErr)
 		}
 		return
 	}
@@ -316,14 +313,30 @@ func (w *Worker) failWithBounce(ctx context.Context, job domaindelivery.Job, mes
 		CreatedAt:         now,
 	}
 	if err := w.repo.FinishFailedWithBounce(ctx, job, result, local, now); err != nil {
-		w.logger.Error("record permanent delivery failure", "job_id", job.ID, "error", err)
+		if errors.Is(err, appstorage.ErrMailboxQuotaExceeded) || errors.Is(err, appstorage.ErrSystemStorageExceeded) {
+			w.logger.Error("local delivery failure notification dropped due to storage limit", "job_id", job.ID, "error", err)
+		} else {
+			w.logger.Error("local delivery failure notification could not be stored; recording remote permanent failure without DSN", "job_id", job.ID, "error", err)
+		}
+		// The remote destination has already rejected this message permanently.
+		// Any local DSN problem is independent and must not turn that response
+		// into another outbound attempt. If this fallback database write also
+		// fails, lease recovery is the unavoidable at-least-once boundary.
+		if finishErr := w.repo.FinishFailed(ctx, job, result, now); finishErr != nil {
+			w.logger.Error("record permanent delivery failure without local notification", "job_id", job.ID, "error", finishErr)
+		}
 		return
 	}
 	w.logger.Warn("message delivery failed permanently", "job_id", job.ID, "recipient", job.Recipient, "attempt", job.Attempt, "smtp_code", result.SMTPCode, "response", result.Response)
 }
 
-func retryDelay(attempt int) time.Duration {
+func retryBaseDelay(attempt int) time.Duration {
+	// Fast initial retries matter for interactive and transactional mail while
+	// the later steps back off enough to be polite to a struggling destination.
 	schedule := []time.Duration{
+		time.Minute,
+		5 * time.Minute,
+		15 * time.Minute,
 		30 * time.Minute,
 		time.Hour,
 		2 * time.Hour,
@@ -337,6 +350,21 @@ func retryDelay(attempt int) time.Duration {
 		return schedule[len(schedule)-1]
 	}
 	return schedule[attempt-1]
+}
+
+func jitterRetryDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	var entropy [1]byte
+	if _, err := rand.Read(entropy[:]); err != nil {
+		return base
+	}
+	// Spread retries uniformly across +/-10 percent. This prevents a remote
+	// outage from making many independently queued messages retry in lockstep.
+	span := base / 10
+	offset := time.Duration((int64(2*span)*int64(entropy[0]))/255) - span
+	return base + offset
 }
 
 func randomWorkerID() (string, error) {
