@@ -9,6 +9,15 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"postlane/internal/application/inbound"
+	"postlane/internal/application/inboundpolicy"
+	"postlane/internal/application/mailbox"
+	"postlane/internal/application/routing"
+	"postlane/internal/application/submission"
+	"postlane/internal/domain/authentication"
+	"postlane/internal/platform/config"
+	"postlane/internal/platform/database"
+	"postlane/internal/platform/password"
 	"strings"
 	"sync"
 	"testing"
@@ -19,18 +28,13 @@ import (
 	mailpostgres "postlane/internal/adapters/postgres"
 	appauth "postlane/internal/application/auth"
 	appidentity "postlane/internal/application/identity"
-	"postlane/internal/application/inbound"
-	"postlane/internal/application/inboundpolicy"
-	"postlane/internal/application/mailbox"
-	"postlane/internal/application/routing"
-	"postlane/internal/application/submission"
-	"postlane/internal/domain/authentication"
+
+	appstorage "postlane/internal/application/storage"
+
 	domaindelivery "postlane/internal/domain/delivery"
 	domainidentity "postlane/internal/domain/identity"
-	"postlane/internal/platform/config"
-	"postlane/internal/platform/database"
+
 	mailmime "postlane/internal/platform/mime"
-	"postlane/internal/platform/password"
 )
 
 func TestPostgresRepositoriesIntegration(t *testing.T) {
@@ -149,11 +153,11 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		}
 
 		sessionRepo := mailpostgres.NewSessionRepository(pool)
-		authService, err := appauth.NewService(identityRepo, sessionRepo, hasher, time.Hour)
+		authService, err := appauth.NewService(identityRepo, sessionRepo, hasher, nil, time.Hour)
 		if err != nil {
 			t.Fatalf("auth.NewService(): %v", err)
 		}
-		login, err := authService.Login(ctx, account.Username, "correct horse battery staple", "integration-test", "127.0.0.1")
+		login, err := authService.Login(ctx, account.Username, "correct horse battery staple", "", "integration-test", "127.0.0.1")
 		if err != nil {
 			t.Fatalf("Login(): %v", err)
 		}
@@ -203,8 +207,8 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		submissionRepo := mailpostgres.NewSubmissionRepository(pool, "example.com")
-		recipientRouter, err := routing.NewService(mailpostgres.NewInboundRepository(pool), routing.Options{Domain: "example.com"})
+		submissionRepo := mailpostgres.NewSubmissionRepository(pool, "example.com", appstorage.Limits{})
+		recipientRouter, err := routing.NewService(mailpostgres.NewInboundRepository(pool, appstorage.Limits{}), routing.Options{Domain: "example.com"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -286,7 +290,7 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 			t.Fatalf("sender cannot search own Bcc recipient: %+v", senderHiddenSearch)
 		}
 
-		deliveryRepo := mailpostgres.NewDeliveryRepository(pool)
+		deliveryRepo := mailpostgres.NewDeliveryRepository(pool, appstorage.Limits{})
 		now := time.Now().UTC().Add(time.Second)
 		jobs, err := deliveryRepo.ClaimDue(ctx, "integration-worker", now, 10, time.Minute)
 		if err != nil {
@@ -377,8 +381,8 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		submissionRepo := mailpostgres.NewSubmissionRepository(pool, "example.com")
-		recipientRouter, err := routing.NewService(mailpostgres.NewInboundRepository(pool), routing.Options{Domain: "example.com"})
+		submissionRepo := mailpostgres.NewSubmissionRepository(pool, "example.com", appstorage.Limits{})
+		recipientRouter, err := routing.NewService(mailpostgres.NewInboundRepository(pool, appstorage.Limits{}), routing.Options{Domain: "example.com"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -469,19 +473,19 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inboundRepo := mailpostgres.NewInboundRepository(pool)
+		inboundRepo := mailpostgres.NewInboundRepository(pool, appstorage.Limits{})
 		recipientRouter, err := routing.NewService(inboundRepo, routing.Options{Domain: "example.com"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		policy, err := inboundpolicy.NewService(integrationAuthenticator{}, nil, inboundpolicy.Options{
-			SpamThreshold: 6, DNSBLScore: 5, SPFFailScore: 2, SPFSoftFailScore: 1, DKIMFailScore: 1, DMARCFailScore: 4,
+			LocalDomain: "example.com", SpamThreshold: 6, DNSBLScore: 5, SPFFailScore: 2, SPFSoftFailScore: 1, DKIMFailScore: 1, DMARCFailScore: 4,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		inboundService, err := inbound.NewService(recipientRouter, inboundRepo, parser, policy, logger, inbound.Options{
-			MaxMessageBytes: 25 * 1024 * 1024,
+			Hostname: "mx.example.com", MaxMessageBytes: 25 * 1024 * 1024,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -490,10 +494,10 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if _, err := inboundService.CheckRecipient(ctx, "support+ticket123@example.com"); err != nil {
 			t.Fatalf("CheckRecipient(): %v", err)
 		}
-
 		raw := []byte("From: Alice <alice@example.net>\r\n" +
 			"To: Support <support@example.com>\r\n" +
 			"Subject: Integration test\r\n" +
+			"Date: Sun, 16 Aug 2026 12:00:00 +0000\r\n" +
 			"Message-ID: <integration@example.net>\r\n" +
 			"Content-Type: text/plain; charset=utf-8\r\n" +
 			"\r\n" +
@@ -548,6 +552,13 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if string(storedRaw) != string(raw) {
 			t.Fatalf("stored raw message changed")
 		}
+		var transportHeaders string
+		if err := pool.QueryRow(ctx, `SELECT transport_headers FROM messages WHERE id = $1::uuid`, accepted.MessageID).Scan(&transportHeaders); err != nil {
+			t.Fatalf("query transport headers: %v", err)
+		}
+		if !strings.Contains(transportHeaders, "Received:") || !strings.Contains(transportHeaders, "Authentication-Results:") || !strings.Contains(transportHeaders, "Return-Path:") {
+			t.Fatalf("transport headers missing required local trace fields: %q", transportHeaders)
+		}
 		if subject != "Integration test" {
 			t.Fatalf("subject = %q", subject)
 		}
@@ -578,6 +589,184 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if len(spamReasons) != 0 || len(dnsblHits) != 0 {
 			t.Fatalf("security arrays reasons=%v dnsbl=%v, want empty arrays", spamReasons, dnsblHits)
 		}
+
+		usageBefore, err := mailboxService.StorageUsage(ctx, account.ID)
+		if err != nil || usageBefore <= 0 {
+			t.Fatalf("StorageUsage() before delete = %d, %v", usageBefore, err)
+		}
+		permanent, err := mailboxService.Delete(ctx, account.ID, page.Messages[0].MailboxID)
+		if err != nil || permanent {
+			t.Fatalf("first Delete() permanent=%v err=%v", permanent, err)
+		}
+		permanent, err = mailboxService.Delete(ctx, account.ID, page.Messages[0].MailboxID)
+		if err != nil || !permanent {
+			t.Fatalf("Trash Delete() permanent=%v err=%v", permanent, err)
+		}
+		var messagesLeft int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM messages WHERE id=$1::uuid`, accepted.MessageID).Scan(&messagesLeft); err != nil {
+			t.Fatal(err)
+		}
+		usageAfter, err := mailboxService.StorageUsage(ctx, account.ID)
+		if err != nil || messagesLeft != 0 || usageAfter != 0 {
+			t.Fatalf("permanent delete messages=%d usage=%d err=%v", messagesLeft, usageAfter, err)
+		}
+	})
+
+	t.Run("empty trash releases self-send storage exactly once", func(t *testing.T) {
+		truncateAll(t, ctx, pool)
+		account, _, err := identityService.BootstrapAdmin(ctx, appidentity.CreateAccountInput{
+			Username: "selfquota", DisplayName: "Self Quota", Address: "selfquota@example.com",
+			Password: "correct horse battery staple", Role: domainidentity.RoleAdmin,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parser, err := mailmime.NewParser(25 * 1024 * 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		builder, err := mailmime.NewBuilder("example.com")
+		if err != nil {
+			t.Fatal(err)
+		}
+		repo := mailpostgres.NewSubmissionRepository(pool, "example.com", appstorage.Limits{})
+		router, err := routing.NewService(mailpostgres.NewInboundRepository(pool, appstorage.Limits{}), routing.Options{Domain: "example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		submitter, err := submission.NewService(repo, repo, router, builder, parser, nil, submission.Options{
+			Domain: "example.com", MaxBytes: 25 * 1024 * 1024, MaxRecipients: 100,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := submitter.SubmitCompose(ctx, submission.ComposeInput{
+			AccountID: account.ID, From: "selfquota@example.com", To: []string{"selfquota@example.com"},
+			Subject: "self one", TextBody: "small self-send",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := submitter.SubmitCompose(ctx, submission.ComposeInput{
+			AccountID: account.ID, From: "selfquota@example.com", To: []string{"selfquota@example.com"},
+			Subject: "self two", TextBody: strings.Repeat("keep-this-message-large ", 200),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		mailboxService, err := mailbox.NewService(mailpostgres.NewMailboxRepository(pool))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := pool.Query(ctx, `
+			SELECT id::text
+			FROM mailbox_messages
+			WHERE account_id=$1::uuid AND message_id=$2::uuid
+			ORDER BY id
+		`, account.ID, first.MessageID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mailboxIDs []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			mailboxIDs = append(mailboxIDs, id)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		rows.Close()
+		if len(mailboxIDs) != 2 {
+			t.Fatalf("self-send mailbox projections=%d, want 2", len(mailboxIDs))
+		}
+		for _, id := range mailboxIDs {
+			if err := mailboxService.Move(ctx, account.ID, id, mailbox.FolderTrash); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var trashCopies int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM mailbox_messages
+			WHERE account_id=$1::uuid AND message_id=$2::uuid AND folder='trash'
+		`, account.ID, first.MessageID).Scan(&trashCopies); err != nil {
+			t.Fatal(err)
+		}
+		if trashCopies != 1 {
+			t.Fatalf("merged self-send Trash projections=%d, want 1", trashCopies)
+		}
+		removed, more, err := mailboxService.EmptyTrash(ctx, account.ID, 500)
+		if err != nil || more || removed != 1 {
+			t.Fatalf("EmptyTrash() removed=%d more=%v err=%v", removed, more, err)
+		}
+
+		used, err := mailboxService.StorageUsage(ctx, account.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var expected int64
+		if err := pool.QueryRow(ctx, `
+			SELECT COALESCE(sum(m.storage_bytes), 0)::bigint
+			FROM messages m
+			JOIN (
+				SELECT DISTINCT message_id
+				FROM mailbox_messages
+				WHERE account_id=$1::uuid
+			) refs ON refs.message_id=m.id
+		`, account.ID).Scan(&expected); err != nil {
+			t.Fatal(err)
+		}
+		if expected <= 0 || used != expected {
+			t.Fatalf("storage usage after batch delete=%d, referenced-message total=%d", used, expected)
+		}
+	})
+
+	t.Run("inbound mailbox quota rejects atomically", func(t *testing.T) {
+		truncateAll(t, ctx, pool)
+		account, _, err := identityService.BootstrapAdmin(ctx, appidentity.CreateAccountInput{
+			Username: "quota", DisplayName: "Quota", Address: "quota@example.com",
+			Password: "correct horse battery staple", Role: domainidentity.RoleAdmin,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		parser, err := mailmime.NewParser(25 * 1024 * 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		limits := appstorage.Limits{MailboxQuotaBytes: 64, SystemMaxBytes: 1 << 20}
+		inboundRepo := mailpostgres.NewInboundRepository(pool, limits)
+		recipientRouter, err := routing.NewService(inboundRepo, routing.Options{Domain: "example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy, err := inboundpolicy.NewService(integrationAuthenticator{}, nil, inboundpolicy.Options{LocalDomain: "example.com", SpamThreshold: 6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		service, err := inbound.NewService(recipientRouter, inboundRepo, parser, policy, logger, inbound.Options{Hostname: "mx.example.com", MaxMessageBytes: 25 * 1024 * 1024})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := []byte("From: sender@example.net\r\nTo: quota@example.com\r\nSubject: quota\r\n\r\nthis message is intentionally larger than sixty four logical bytes\r\n")
+		_, err = service.Accept(ctx, inbound.AcceptInput{Envelope: inbound.Envelope{Sender: "sender@example.net", Recipients: []string{"quota@example.com"}, RemoteIP: net.ParseIP("203.0.113.10"), HeloName: "sender.example.net"}, RawMessage: raw})
+		if !errors.Is(err, appstorage.ErrMailboxQuotaExceeded) {
+			t.Fatalf("Accept() err=%v, want mailbox quota", err)
+		}
+		var messageCount, mailboxCount int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM messages`).Scan(&messageCount); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM mailbox_messages WHERE account_id=$1::uuid`, account.ID).Scan(&mailboxCount); err != nil {
+			t.Fatal(err)
+		}
+		if messageCount != 0 || mailboxCount != 0 {
+			t.Fatalf("quota rejection leaked rows: messages=%d mailbox=%d", messageCount, mailboxCount)
+		}
 	})
 }
 
@@ -595,7 +784,8 @@ func (integrationAuthenticator) Evaluate(context.Context, inboundpolicy.AuthInpu
 func truncateAll(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
 	t.Helper()
 	if _, err := pool.Exec(ctx, `
-		TRUNCATE attachments, message_recipients, mailbox_messages, messages,
+		TRUNCATE mta_sts_policies, mailbox_usage, mail_storage_usage,
+		         attachments, message_recipients, mailbox_messages, messages,
 		         account_addresses, addresses, accounts CASCADE
 	`); err != nil {
 		t.Fatalf("truncate tables: %v", err)

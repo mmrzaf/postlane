@@ -321,6 +321,10 @@ func moveMailboxProjectionTx(ctx context.Context, tx pgx.Tx, accountID, mailboxI
 	case err != nil:
 		return fmt.Errorf("check destination mailbox projection: %w", err)
 	default:
+		// If another projection of this same physical message was already
+		// in Trash, the user's latest delete should restart the retention
+		// window rather than inherit an old deletion timestamp and vanish
+		// immediately under the janitor.
 		if _, err := tx.Exec(ctx, `
 			UPDATE mailbox_messages
 			SET is_read = is_read AND $2,
@@ -329,10 +333,6 @@ func moveMailboxProjectionTx(ctx context.Context, tx pgx.Tx, accountID, mailboxI
 			    envelope_recipient = COALESCE(envelope_recipient, NULLIF($5, '')),
 			    sender_address_id = COALESCE(sender_address_id, NULLIF($6, '')::uuid),
 			    is_spam = ($7 = 'spam'),
-			    -- If another projection of this same physical message was already
-			    in Trash, the user's latest delete should restart the retention
-			    window rather than inherit an old deletion timestamp and vanish
-			    immediately under the janitor.
 			    deleted_at = CASE WHEN $7 = 'trash' THEN now() ELSE NULL END,
 			    updated_at = now()
 			WHERE id = $1::uuid
