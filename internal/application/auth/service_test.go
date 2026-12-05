@@ -227,8 +227,11 @@ func TestLoginRequiresSecondFactorWhenEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Login(context.Background(), "alice", "password", "", "test", "127.0.0.1"); !errors.Is(err, ErrInvalidCredentials) {
+	if _, err := service.Login(context.Background(), "alice", "password", "", "test", "127.0.0.1"); !errors.Is(err, ErrSecondFactorRequired) {
 		t.Fatalf("missing factor error=%v", err)
+	}
+	if _, err := service.Login(context.Background(), "alice", "password", "000000", "test", "127.0.0.1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("wrong factor error=%v", err)
 	}
 	if _, err := service.Login(context.Background(), "alice", "password", "123456", "test", "127.0.0.1"); err != nil {
 		t.Fatalf("valid factor login: %v", err)

@@ -72,7 +72,7 @@ func NewDaemon(app *App) (*Daemon, error) {
 	}
 
 	webServer, err := httpweb.NewServer(httpweb.Config{
-		ListenAddress: cfg.HTTP.ListenAddress, PublicOrigin: cfg.HTTP.PublicOrigin, Domain: cfg.Mail.Domain,
+		ListenAddress: cfg.HTTP.ListenAddress, PublicOrigin: cfg.HTTP.PublicOrigin, Domain: cfg.Mail.Domain, AdminMFAOptional: !cfg.HTTP.AdminRequireMFA,
 		TrustedProxyCIDRs: cfg.HTTP.TrustedProxyCIDRs,
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout, ReadTimeout: cfg.HTTP.ReadTimeout,
 		WriteTimeout: cfg.HTTP.WriteTimeout, IdleTimeout: cfg.HTTP.IdleTimeout, MaxMessageBytes: cfg.Mail.MaxMessageBytes, MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,

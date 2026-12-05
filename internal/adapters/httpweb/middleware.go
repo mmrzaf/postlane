@@ -252,6 +252,10 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			http.Error(w, "administrator access required", http.StatusForbidden)
 			return
 		}
+		if s.cfg.AdminMFAOptional {
+			next.ServeHTTP(w, r)
+			return
+		}
 		enabled, err := s.mfa.Enabled(r.Context(), session.Account.ID)
 		if err != nil {
 			s.logger.Error("check administrator MFA", "error", err, "account_id", session.Account.ID)

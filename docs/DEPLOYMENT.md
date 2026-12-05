@@ -98,6 +98,8 @@ Put the result in `POSTLANE_MFA_MASTER_KEY` and store a protected copy outside t
 
 `POSTLANE_AUTO_MIGRATE=false` is the supported production setting.
 
+Administration requires the administrator to have two-factor authentication. On a trusted private network you can set `POSTLANE_ADMIN_REQUIRE_MFA=false` to drop that requirement; accounts that have MFA enabled are still asked for a code at sign-in.
+
 ### Branding
 
 Webmail and administration can carry your own identity. All settings are optional:

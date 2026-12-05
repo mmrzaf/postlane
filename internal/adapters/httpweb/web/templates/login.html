@@ -18,9 +18,9 @@
     <form method="post" action="/login" class="stack-form">
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <input type="hidden" name="next" value="{{.Next}}">
-      <label>Username<input name="username" autocomplete="username" required autofocus></label>
+      <label>Username<input name="username" value="{{.Username}}" autocomplete="username" required {{if not .NeedCode}}autofocus{{end}}></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
-      <label><span>Authenticator or recovery code <span class="muted small">(only if enabled)</span></span><input name="second_factor" autocomplete="one-time-code" maxlength="32"></label>
+      {{if .NeedCode}}<label>Authenticator or recovery code<input name="second_factor" autocomplete="one-time-code" maxlength="32" required autofocus></label>{{end}}
       <button class="btn primary" type="submit">Sign in</button>
     </form>
     {{if brand.LoginNotice}}<p class="login-notice muted">{{brand.LoginNotice}}</p>{{end}}

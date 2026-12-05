@@ -177,6 +177,9 @@ func (s *Service) Login(ctx context.Context, username, password, secondFactorCod
 			return LoginResult{}, fmt.Errorf("check multi-factor status: %w", factorErr)
 		}
 		if enabled {
+			if secondFactorCode == "" {
+				return LoginResult{}, ErrSecondFactorRequired
+			}
 			ok, factorErr := s.secondFactor.Verify(ctx, account.ID, secondFactorCode)
 			if factorErr != nil {
 				return LoginResult{}, fmt.Errorf("verify multi-factor code: %w", factorErr)
