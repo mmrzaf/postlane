@@ -87,6 +87,18 @@ func (g *KeyRateGate) Available(key string) bool {
 	return takeTokens(&probe, now, g.rate, g.window, 1)
 }
 
+// Refund returns count units to an identity's budget, up to its capacity. A
+// submission that turns out to be a retry of an accepted message queued
+// nothing, so it must not use up the budget.
+func (g *KeyRateGate) Refund(key string, count int) {
+	key = strings.TrimSpace(key)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if state := g.states[key]; state != nil && count > 0 {
+		state.bucket.tokens = min(state.bucket.tokens+float64(count), float64(g.rate))
+	}
+}
+
 func (g *KeyRateGate) cleanupLocked(now time.Time) {
 	if len(g.states) <= 4096 {
 		return

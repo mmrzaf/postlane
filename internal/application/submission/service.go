@@ -215,7 +215,7 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	if err != nil {
 		return SubmitResult{}, err
 	}
-	return s.signAndStore(ctx, StoredMessage{
+	result, err := s.signAndStore(ctx, StoredMessage{
 		SubmitterAccountID: input.AccountID,
 		SenderAddressID:    senderID,
 		EnvelopeSender:     from,
@@ -229,6 +229,8 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 		Priority:           domaindelivery.PriorityStandard,
 		Fingerprint:        fingerprint,
 	})
+	s.refundDuplicate(result, err, input.AccountID, false, len(recipients))
+	return result, err
 }
 
 // queuePolicy derives queue behaviour from the submitting account.
@@ -334,7 +336,7 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 		return SubmitResult{}, err
 	}
 	priority, expiry := queuePolicy(input, now)
-	return s.signAndStore(ctx, StoredMessage{
+	result, err := s.signAndStore(ctx, StoredMessage{
 		SubmitterAccountID:         input.AccountID,
 		SubmitterCredentialVersion: input.CredentialVersion,
 		SubmitterAppCredentialID:   input.AppCredentialID,
@@ -351,6 +353,18 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 		ExpiresAt:                  expiry,
 		Fingerprint:                submissionFingerprint(input.EnvelopeSender, recipients, input.RawMessage),
 	})
+	s.refundDuplicate(result, err, input.AccountID, input.Application, len(recipients))
+	return result, err
+}
+
+// refundDuplicate gives back the budget a submission charged when storage
+// recognised it as a retry of a message it already holds.
+func (s *Service) refundDuplicate(result SubmitResult, err error, accountID string, application bool, recipients int) {
+	if err != nil || !result.Duplicate {
+		return
+	}
+	s.messageGate(application).Refund(accountID, 1)
+	s.recipientGate(application).Refund(accountID, recipients)
 }
 
 func (s *Service) classifyRecipients(ctx context.Context, recipients []string) ([]string, []routing.MailboxDelivery, error) {
