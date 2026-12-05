@@ -143,8 +143,8 @@ Do not weaken those settings to work around host filesystem ownership. Fix host 
 - [ ] Working tree is clean.
 - [ ] Release is committed and tagged.
 - [ ] Runtime image is immutable/digest-addressable.
-- [ ] Go 1.25 compatibility gate passes.
-- [ ] Go 1.26 race/vet/unit gate passes.
+- [ ] Go 1.27 compatibility gate passes.
+- [ ] Go 1.27 race/vet/unit gate passes.
 - [ ] PostgreSQL integration tests pass with race detector.
 - [ ] `govulncheck` passes or every finding is reviewed/documented.
 - [ ] Container build and `postlane version` verification pass.

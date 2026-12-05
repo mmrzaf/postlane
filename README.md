@@ -40,7 +40,7 @@ The production Compose file contains only Postlane. PostgreSQL and the HTTPS rev
 - an external PostgreSQL database; PostgreSQL 17 is the CI/runtime reference version;
 - TLS certificates for SMTP and the external HTTPS reverse proxy;
 - correct MX, SPF, DKIM, and DMARC DNS records;
-- Go 1.25+ when building from source, or the supplied container build;
+- Go 1.27+ when building from source, or the supplied container build;
 - durable encrypted backups outside the Postlane host.
 
 ## First production setup
