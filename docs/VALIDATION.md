@@ -14,6 +14,19 @@ go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
 
 The CI container/image build must also pass.
 
+The browser checks (message HTML isolation, WCAG 2.2 AA with axe at desktop and
+phone widths) need a Chromium and the Playwright and axe packages, so they are
+not part of CI. Run them before a release:
+
+```bash
+POSTLANE_PLAYWRIGHT_DIR=/path/with/node_modules \
+POSTLANE_AXE=/path/to/axe.min.js \
+POSTLANE_CHROMIUM=/usr/bin/chromium \
+make browser-test
+```
+
+`POSTLANE_SHOTS=/some/dir` additionally saves full-page screenshots.
+
 ## Database and migration
 
 1. Create/snapshot a disposable production-like database.
