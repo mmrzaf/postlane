@@ -113,11 +113,18 @@ Webmail compose and SMTP submission converge on the same `application/submission
 - sender authorization;
 - recipient normalization/classification;
 - message-size/recipient bounds;
-- one per-account outbound throughput budget;
+- the per-account outbound throughput budget (people and application accounts have separate budgets);
+- idempotent submission keyed on `(account, Message-ID)` with a fingerprint of what was submitted;
 - DKIM signing;
 - transactional queue/local-delivery storage.
 
 Raw SMTP submission receives additional strict RFC header validation. Client-controlled trace/authentication fields are rejected, singleton headers cannot be duplicated, and the visible `From` must be exactly one mailbox authorized for the authenticated envelope sender.
+
+## Application accounts and delivery status
+
+An application account is the identity of a backend. `app_credentials` holds revocable credentials; the submission transaction re-checks the credential under a row lock, so revocation, password reset and MFA enablement all end an open SMTP session at its next message. Jobs from application accounts are inserted with priority 0 and an `expires_at` derived from the account's lifetime; the worker orders by priority and expires, rather than bounces, jobs that are too old.
+
+`GET /api/v1/messages` is read-only and authenticated with the same credential. It has its own failure gate and per-account limiter, separate from webmail sign-in.
 
 ## Direct outbound delivery
 
@@ -159,7 +166,7 @@ This keeps security properties consistent across CLI, HTTP, SMTP, and background
 
 Webmail uses server-side sessions, secure cookies, same-origin checks, CSRF tokens, bounded request bodies, restrictive response headers, and trusted-proxy parsing that only honors forwarded headers from explicitly configured proxy ranges.
 
-HTML email is not inserted into the normal webmail DOM. It is isolated in a sandboxed iframe with a restrictive CSP and navigation/network-affecting metadata stripped. Attachments are served as downloads with `nosniff` rather than executed in the webmail origin.
+HTML email is not inserted into the normal webmail DOM. It is isolated in a sandboxed iframe with a restrictive CSP and navigation/network-affecting metadata stripped. The webmail pages run no JavaScript (`script-src 'none'`), so compose double-submit protection, the skip link and all navigation work server-side. Accessibility is checked in Chromium with axe (WCAG 2.2 AA) at desktop and phone widths. Remote images in HTML mail are never loaded; there is no opt-in, so opening a message cannot reveal that it was read. Attachments are served as downloads with `nosniff` rather than executed in the webmail origin.
 
 ## Operations
 

@@ -122,8 +122,6 @@ docker compose run --rm --no-deps postlane migrate
 
 Run migration only once per release process; a second run should be harmless and verify the already-applied checksums.
 
-Migration `007` backfills logical mail accounting and can touch existing mail rows. On a large existing database, schedule migration time accordingly.
-
 ## 7. First administrator
 
 ```bash
@@ -218,17 +216,31 @@ Then perform the end-to-end scenarios in `docs/VALIDATION.md`, including mail to
 Create and verify the first backup before accepting important mail:
 
 ```bash
-docker compose exec postlane postlane backup create
-docker compose exec postlane postlane backup verify /var/lib/postlane/backups/<backup>
+docker compose exec postlane postlane backup create --out /var/lib/postlane/backups/postlane-$(date +%F).pgbackup
+docker compose exec postlane postlane backup verify --in /var/lib/postlane/backups/postlane-<date>.pgbackup
 ```
+
+`create` refuses to overwrite an existing path and writes a manifest next to the archive. `verify` checks the archive against the manifest (a changed byte fails) and that `pg_restore` can read it.
 
 Copy backups off-host using an encrypted backup system. Also keep provider snapshots/PITR where available.
 
-Perform a restore drill into a separate database. Never discover restore credentials/options during an outage.
+### Restore drill
+
+Never discover restore options during an outage. Restore into a separate, empty database and point a throwaway instance at it:
+
+```bash
+createdb postlane_drill
+docker compose exec postlane postlane backup restore \
+  --in /var/lib/postlane/backups/postlane-<date>.pgbackup \
+  --target-url-env DRILL_DATABASE_URL --yes
+DATABASE_URL="$DRILL_DATABASE_URL" postlane account list      # accounts and kinds are back
+```
+
+Restoring over the configured database is refused unless you pass `--allow-configured-target`, which is for a controlled outage only. A drill on 2026-12-05 restored a database holding an administrator, an application account with a credential and the schema; row counts matched and the restored copy opened normally with the same configuration.
 
 Back up configuration secrets separately, especially:
 
-- MFA master key;
+- MFA master key (without it every enrolled TOTP secret is unreadable; recovery codes still work, but users must re-enrol);
 - DKIM private key;
 - TLS key/certificate automation state;
 - database credentials/CA information.

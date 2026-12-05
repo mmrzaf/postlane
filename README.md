@@ -9,6 +9,7 @@ Postlane is intentionally narrow: webmail is the mailbox client; IMAP, POP3, JMA
 ## Included
 
 - inbound SMTP with recipient validation, plus addressing, optional catch-all, STARTTLS, open-relay protection, bounded protocol reads, per-IP abuse controls, and transactional quota enforcement;
+- application accounts for backends: revocable `plk_` credentials, transactional queue priority and expiry, idempotent resubmission, and a read-only delivery status endpoint (see `docs/TRANSACTIONAL.md`);
 - inbound SPF, DKIM, DMARC, optional DNSBL checks, and native deterministic junk scoring for authentication failures, local-domain impersonation, suspicious links, malformed mail, and risky attachments;
 - original message preservation plus trusted local `Received`, `Return-Path`, and `Authentication-Results` metadata;
 - PostgreSQL mailboxes with folders, flags, search, attachments, per-account quotas, installation-wide storage limits, Trash retention, and physical orphan cleanup;
