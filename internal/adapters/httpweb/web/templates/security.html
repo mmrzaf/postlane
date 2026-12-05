@@ -8,9 +8,10 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
   <div class="app-shell">
     {{template "sidebar" .}}
-    <main class="main-panel security-panel">
+    <main id="main" tabindex="-1" class="main-panel security-panel">
       <header class="mail-header"><div><p class="eyebrow">Account</p><h1>Security</h1></div></header>
       {{if .Notice}}<div class="flash success">{{.Notice}}</div>{{end}}
       {{if .Error}}<div class="flash error" role="alert">{{.Error}}</div>{{end}}
@@ -45,6 +46,14 @@
             <div class="recovery-codes">{{range .MFARecoveryCodes}}<code>{{.}}</code>{{end}}</div>
           </div>
           {{end}}
+          <form class="admin-form" method="post" action="/settings/mfa/recovery">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <div class="form-grid">
+              <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+              <label>Authenticator or recovery code<input type="text" name="code" autocomplete="one-time-code" maxlength="32" required></label>
+              <div class="form-action"><button type="submit">Replace recovery codes</button></div>
+            </div>
+          </form>
           <form class="admin-form" method="post" action="/settings/mfa/disable">
             <input type="hidden" name="csrf_token" value="{{.CSRF}}">
             <div class="form-grid">
