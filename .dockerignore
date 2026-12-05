@@ -1,7 +1,8 @@
 .git
 .gitignore
-.env
-.env.*
+**/.env
+**/.env.*
+!**/.env.example
 bin
 data
 coverage.out
