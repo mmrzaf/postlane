@@ -8,9 +8,10 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
   <div class="app-shell">
     {{template "sidebar" .}}
-    <main class="main-panel compose-panel">
+    <main id="main" tabindex="-1" class="main-panel compose-panel">
       <header class="compose-header">
         <div><p class="eyebrow">New message</p><h1>{{.Title}}</h1></div>
         <a class="back-link" href="/mail/inbox">Cancel</a>
@@ -22,6 +23,7 @@
         <input type="hidden" name="in_reply_to" value="{{.InReplyTo}}">
         <input type="hidden" name="references" value="{{.References}}">
         <input type="hidden" name="forward_message_id" value="{{.ForwardMessageID}}">
+        <input type="hidden" name="submission_key" value="{{.SubmissionKey}}">
 
         <div class="compose-row">
           <label for="from">From</label>
@@ -29,11 +31,11 @@
             {{range .Senders}}<option value="{{.Address}}" {{if eq $.From .Address}}selected{{end}}>{{.Address}}{{if .Default}} · default{{end}}</option>{{end}}
           </select>
         </div>
-        <div class="compose-row"><label for="to">To</label><input id="to" name="to" value="{{.To}}" autocomplete="off" required placeholder="person@example.com"></div>
+        <div class="compose-row"><label for="to">To</label><input id="to" name="to" value="{{.To}}" autocomplete="off" {{if not .To}}autofocus{{end}} required placeholder="person@example.com"></div>
         <div class="compose-row"><label for="cc">Cc</label><input id="cc" name="cc" value="{{.CC}}" autocomplete="off" placeholder="Optional"></div>
         <div class="compose-row"><label for="bcc">Bcc</label><input id="bcc" name="bcc" value="{{.BCC}}" autocomplete="off" placeholder="Optional"></div>
         <div class="compose-row"><label for="subject">Subject</label><input id="subject" name="subject" value="{{.Subject}}" maxlength="998"></div>
-        <div class="compose-body"><textarea name="body" aria-label="Message body" autofocus>{{.Body}}</textarea></div>
+        <div class="compose-body"><textarea name="body" aria-label="Message body" {{if .To}}autofocus{{end}}>{{.Body}}</textarea></div>
         {{if .ForwardAttachments}}<div class="forwarded-attachments"><strong>Forwarding attachments:</strong> {{range .ForwardAttachments}}<span>{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span>{{end}}</div>{{end}}
         <div class="compose-footer">
           <label class="attachment-picker">Attach files<input type="file" name="attachments" multiple></label>

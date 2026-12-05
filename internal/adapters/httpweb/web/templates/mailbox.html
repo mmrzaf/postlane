@@ -8,9 +8,10 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
   <div class="app-shell">
     {{template "sidebar" .}}
-    <main class="main-panel">
+    <main id="main" tabindex="-1" class="main-panel">
       <header class="mail-header">
         <div><p class="eyebrow">Mailbox</p><h1>{{folderTitle .Folder}}</h1></div>
         <div class="mail-header-actions">

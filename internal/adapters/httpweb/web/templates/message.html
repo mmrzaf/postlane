@@ -8,9 +8,10 @@
   <link rel="stylesheet" href="/assets/app.css">
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to content</a>
   <div class="app-shell">
     {{template "sidebar" .}}
-    <main class="main-panel message-panel">
+    <main id="main" tabindex="-1" class="main-panel message-panel">
       <header class="message-toolbar">
         <a class="back-link" href="/mail/{{.Message.Folder}}">← {{folderTitle .Message.Folder}}</a>
         <div class="toolbar-actions">
@@ -70,7 +71,7 @@
         <details class="html-version">
           <summary>View HTML version</summary>
           <p>Remote resources and scripts are blocked.</p>
-          <iframe sandbox="" referrerpolicy="no-referrer" src="/messages/{{.Message.MailboxID}}/html" title="HTML email"></iframe>
+          <iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" src="/messages/{{.Message.MailboxID}}/html" title="HTML email"></iframe>
         </details>
         {{end}}
 
