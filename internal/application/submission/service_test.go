@@ -44,11 +44,14 @@ func externalOnlyRouter() testRecipientRouter {
 	return testRecipientRouter{routes: map[string]routing.ResolvedRecipient{}}
 }
 
-type testSubmissionRepo struct{ stored StoredMessage }
+type testSubmissionRepo struct {
+	stored    StoredMessage
+	duplicate bool
+}
 
 func (r *testSubmissionRepo) StoreOutbound(_ context.Context, message StoredMessage) (SubmitResult, error) {
 	r.stored = message
-	return SubmitResult{MessageID: "db-message-1", TraceID: message.TraceID, RecipientCount: len(message.EnvelopeRecipients)}, nil
+	return SubmitResult{MessageID: "db-message-1", TraceID: message.TraceID, RecipientCount: len(message.EnvelopeRecipients), Duplicate: r.duplicate}, nil
 }
 
 type recordingBuilder struct{ input domainmail.BuildInput }
@@ -396,5 +399,37 @@ func TestComposeSubmissionKeyMakesTheMessageIDStableAndTheFingerprintContentBoun
 	}
 	if builder.input.MessageID == firstID || len(repo.stored.Fingerprint) != 0 {
 		t.Fatal("a compose without a key must get a fresh Message-ID and no fingerprint")
+	}
+}
+
+func TestRetriedSubmissionDoesNotSpendBudget(t *testing.T) {
+	repo := &testSubmissionRepo{duplicate: true}
+	parser := fixedParser{parsed: domainmail.Parsed{InternetMessageID: "<generated@example.com>", FromHeader: "support@example.com", TextBody: "body", Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "bob@example.net"}}}}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, parser, nil, Options{
+		Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20,
+		AccountMessageRate: 2, AccountMessageWindow: time.Hour, AccountRecipientRate: 2, AccountRecipientWindow: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	submit := func() (SubmitResult, error) {
+		return service.SubmitRaw(context.Background(), RawInput{
+			AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"bob@example.net"},
+			RawMessage: []byte("From: support@example.com\r\nTo: bob@example.net\r\nSubject: x\r\n\r\nbody\r\n"),
+		})
+	}
+	for i := 0; i < 10; i++ {
+		if result, err := submit(); err != nil || !result.Duplicate {
+			t.Fatalf("retry %d = %+v, %v; want a duplicate within budget", i+1, result, err)
+		}
+	}
+	repo.duplicate = false
+	for i := 0; i < 2; i++ {
+		if _, err := submit(); err != nil {
+			t.Fatalf("new message %d after retries: %v", i+1, err)
+		}
+	}
+	if _, err := submit(); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("third new message = %v, want ErrRateLimited", err)
 	}
 }

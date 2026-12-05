@@ -50,8 +50,9 @@ Message-ID)` as the identity of a message and remembers what you submitted
   is queued. This is deliberate: acknowledging it would silently drop the new
   message. Fix the id generation.
 
-This memory lasts as long as the message is retained. Duplicates still count
-against your sending budget, because the budget is charged before the lookup.
+This memory lasts as long as the message is retained. A duplicate queues
+nothing and gives its sending budget back, so retrying after a timeout does not
+eat into your limit.
 
 Python:
 

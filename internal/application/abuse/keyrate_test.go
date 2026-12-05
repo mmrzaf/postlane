@@ -56,3 +56,28 @@ func TestKeyRateGateAllowNChargesAtomically(t *testing.T) {
 		t.Fatalf("budget should now be exhausted, err=%v", err)
 	}
 }
+
+func TestKeyRateGateRefundRestoresBudgetUpToCapacity(t *testing.T) {
+	t.Parallel()
+	gate, err := NewKeyRateGate(3, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 8, 16, 0, 0, 0, 0, time.UTC)
+	gate.now = func() time.Time { return now }
+	if err := gate.AllowN("account-1", 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.Allow("account-1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("exhausted budget err=%v", err)
+	}
+	gate.Refund("account-1", 2)
+	gate.Refund("account-1", 100) // never beyond capacity
+	if err := gate.AllowN("account-1", 3); err != nil {
+		t.Fatalf("refunded budget: %v", err)
+	}
+	if err := gate.Allow("account-1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("refund exceeded capacity: %v", err)
+	}
+	gate.Refund("unknown", 1) // no state, no effect
+}
