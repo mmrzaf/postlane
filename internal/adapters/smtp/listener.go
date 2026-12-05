@@ -7,8 +7,25 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"syscall"
 	"time"
 )
+
+// transientAcceptError reports failures that clear by themselves: running out
+// of file descriptors or buffers, an aborted connection, or a timeout. Anything
+// else means the listener is broken and the server should stop.
+func transientAcceptError(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	for _, errno := range []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED} {
+		if errors.Is(err, errno) {
+			return true
+		}
+	}
+	return false
+}
 
 type connectionHandler func(context.Context, net.Conn)
 
@@ -46,8 +63,7 @@ func serveConnections(ctx context.Context, listener net.Listener, maxConnections
 				wg.Wait()
 				return nil
 			}
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Temporary() {
+			if transientAcceptError(err) {
 				if tempDelay == 0 {
 					tempDelay = 5 * time.Millisecond
 				} else {
