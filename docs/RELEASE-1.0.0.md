@@ -1,6 +1,6 @@
 # Postlane 1.0.0 release working document
 
-Status: **NO-GO until the owner-side items at the bottom are done.** Engineering scope is complete and verified as listed; what remains cannot be proven from a development machine.
+Status: **Released as 1.0.0 on the owner's decision.** Engineering scope is complete and verified as listed. The owner-side items at the bottom could not be proven from a development machine and are validation on the first host, not completed work: real mail exchange with outside providers and a multi-day soak are still open, and the first deployment is where they start.
 Decision (owner): Postlane has never been installed anywhere. The schema lives in a single
 `001_initial_schema.sql` that is edited in place; there are no compatibility shims or forward
 migrations before 1.0.0.
@@ -78,7 +78,7 @@ migrations before 1.0.0.
 - **Application accounts keep no mailbox state** (see above).
 - **DANE:** not implemented. Outbound MTA-STS is enforced; DANE needs DNSSEC-validating resolution, which the direct-MX design does not have. Not a 1.0.0 blocker.
 
-## Remaining before GO (owner-side, cannot be done from a dev machine)
+## Remaining after release (owner-side, cannot be done from a dev machine)
 
 1. **Real-world interoperability (the first deployment to a real host is this step, not a substitute for it):** deliver to and receive from Gmail, Outlook and one independent MTA from a host with correct PTR, SPF, DKIM, DMARC and MTA-STS. Nothing here has talked to an external MTA.
 2. **Long soak on production-like hardware** (days, not minutes) with the oldest-overdue gauge watched; the load figures above are from one laptop.
