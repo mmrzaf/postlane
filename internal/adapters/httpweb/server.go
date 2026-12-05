@@ -46,6 +46,7 @@ type Config struct {
 	CatchAllEnabled   bool
 	CatchAllAccount   string
 	MailboxQuotaBytes int64
+	Brand             Brand
 }
 
 type Counter interface{ Inc(string) }
@@ -81,6 +82,7 @@ type Server struct {
 	logger      *slog.Logger
 	templates   *template.Template
 	static      http.Handler
+	brand       brandAssets
 }
 
 func NewServer(cfg Config, deps Dependencies) (*Server, error) {
@@ -111,10 +113,30 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, errors.New("http max header bytes must be between 8 KiB and 1 MiB")
 	}
 
+	if strings.TrimSpace(cfg.Brand.Name) == "" || cfg.Brand.Accent == "" || cfg.Brand.AccentForeground == "" {
+		return nil, errors.New("http brand name and accent are required")
+	}
+	appCSS, err := webFiles.ReadFile("web/static/app.css")
+	if err != nil {
+		return nil, fmt.Errorf("read app stylesheet: %w", err)
+	}
+	defaultFavicon, err := webFiles.ReadFile("web/static/favicon.svg")
+	if err != nil {
+		return nil, fmt.Errorf("read default favicon: %w", err)
+	}
+	brand := newBrandAssets(cfg.Brand, appCSS, defaultFavicon)
+
 	templates, err := template.New("webmail").Funcs(template.FuncMap{
-		"formatTime":  func(v time.Time) string { return v.Local().Format("02 Jan 2006 15:04") },
-		"formatBytes": formatBytes,
-		"seconds":     func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) },
+		"brand":         func() brandView { return brand.view },
+		"senderName":    senderName,
+		"senderAddress": senderAddress,
+		"avatarInitial": avatarInitial,
+		"avatarTone":    avatarTone,
+		"clientName":    clientName,
+		"shortTime":     func(v time.Time) string { return shortTimeAt(time.Now(), v) },
+		"formatTime":    func(v time.Time) string { return v.Local().Format("02 Jan 2006 15:04") },
+		"formatBytes":   formatBytes,
+		"seconds":       func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) },
 		"initial": func(value string) string {
 			value = strings.TrimSpace(value)
 			if value == "" {
@@ -187,7 +209,7 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		cfg: cfg, auth: deps.Auth, mailbox: deps.Mailbox, submission: deps.Submission,
 		identity: deps.Identity, mfa: deps.MFA, operations: deps.Operations, diagnostics: deps.Diagnostics,
 		credentials: deps.Credentials, statuses: deps.Statuses, metrics: deps.Metrics, logger: deps.Logger,
-		templates: templates, static: http.FileServer(http.FS(staticFS)),
+		templates: templates, static: http.FileServer(http.FS(staticFS)), brand: brand,
 	}, nil
 }
 
@@ -232,6 +254,12 @@ func (s *Server) Run(ctx context.Context) error {
 func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /assets/app.css", http.StripPrefix("/assets/", s.static))
+	mux.HandleFunc("GET /assets/"+brandCSSName, s.handleThemeCSS)
+	mux.HandleFunc("GET "+brandFaviconPath, s.brandImage(s.brand.favicon))
+	mux.HandleFunc("GET /favicon.ico", s.brandImage(s.brand.favicon))
+	if s.brand.logo != nil {
+		mux.HandleFunc("GET "+brandLogoPath, s.brandImage(s.brand.logo))
+	}
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)

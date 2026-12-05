@@ -12,4 +12,5 @@ Initial standalone Postlane release:
 - production Compose for external PostgreSQL and an external HTTPS reverse proxy;
 - application accounts with revocable credentials, transactional priority and expiry, idempotent submission, and a read-only delivery status API;
 - a global SMTP DATA memory budget, SIZE/8BITMIME negotiation, and a concurrent worker pool;
+- a redesigned, responsive webmail interface with configurable name, accent colour, logo, favicon and sign-in notice;
 - unit, race, integration, fuzz, architecture, vulnerability, browser (isolation and accessibility), and container release gates.

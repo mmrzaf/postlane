@@ -312,7 +312,14 @@ func (webDKIMInspector) Inspect(string) (appdiag.DKIMKeyInfo, error) {
 // replaces it with hostile content.
 var webMessageHTML = "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">"
 
+var testBrand = Brand{Name: "Postlane", Accent: "#18181b", AccentForeground: "#ffffff"}
+
 func newWebTestServer(t *testing.T) (*Server, http.Handler) {
+	t.Helper()
+	return newWebTestServerBranded(t, testBrand)
+}
+
+func newWebTestServerBranded(t *testing.T, brand Brand) (*Server, http.Handler) {
 	t.Helper()
 	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
 	authRepo := &webAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret-password"}, sessions: map[string]appauth.SessionRecord{}}
@@ -353,7 +360,7 @@ func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, MFA: mfaService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Statuses: statusService, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20, Brand: brand}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, MFA: mfaService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Statuses: statusService, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -644,5 +651,48 @@ func TestHTMLMessageRemainsFrameableOnlySameOrigin(t *testing.T) {
 	handler.ServeHTTP(response, req)
 	if got := response.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
 		t.Fatalf("X-Frame-Options=%q", got)
+	}
+}
+
+func TestBrandAssetsAreServedAndVersioned(t *testing.T) {
+	t.Parallel()
+	brand := testBrand
+	brand.Name = "Acme Mail"
+	brand.Accent, brand.AccentForeground = "#2563eb", "#ffffff"
+	brand.LoginNotice = "Call IT"
+	brand.Logo = &BrandAsset{Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`), ContentType: "image/svg+xml"}
+	_, server := newWebTestServerBranded(t, brand)
+
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mail.example.com"+path, nil))
+		return rec
+	}
+	login := get("/login")
+	body := login.Body.String()
+	for _, want := range []string{"Acme Mail", "Call IT", `href="/assets/brand/favicon?v=`, `src="/assets/brand/logo?v=`, `href="/assets/theme.css?v=`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("login page missing %q", want)
+		}
+	}
+	if css := get("/assets/theme.css"); css.Code != http.StatusOK || !strings.Contains(css.Body.String(), "--accent:#2563eb") || !strings.HasPrefix(css.Header().Get("Content-Type"), "text/css") {
+		t.Errorf("theme.css = %d %q %q", css.Code, css.Header().Get("Content-Type"), css.Body.String())
+	}
+	logo := get("/assets/brand/logo")
+	if logo.Code != http.StatusOK || logo.Header().Get("Content-Type") != "image/svg+xml" || !strings.Contains(logo.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Errorf("logo = %d %q csp=%q", logo.Code, logo.Header().Get("Content-Type"), logo.Header().Get("Content-Security-Policy"))
+	}
+	if ico := get("/favicon.ico"); ico.Code != http.StatusOK {
+		t.Errorf("favicon.ico = %d", ico.Code)
+	}
+}
+
+func TestBrandLogoRouteAbsentWithoutLogo(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	_, handler := newWebTestServerBranded(t, testBrand)
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mail.example.com/assets/brand/logo", nil))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("logo served without configuration: %d", rec.Code)
 	}
 }

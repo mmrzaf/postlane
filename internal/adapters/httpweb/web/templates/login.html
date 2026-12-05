@@ -1,25 +1,17 @@
 {{define "login"}}
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{{.Title}} · {{.Domain}}</title>
-  <link rel="stylesheet" href="/assets/app.css">
-</head>
+<head>{{template "head" .Title}}</head>
 <body class="auth-page">
   <a class="skip-link" href="#main">Skip to content</a>
   <main id="main" tabindex="-1" class="auth-card">
-    <div class="brand-lockup">
-      <div class="brand-mark">P</div>
-      <div>
-        <strong>Postlane</strong>
-        <span>{{.Domain}}</span>
-      </div>
+    <div class="brand">
+      {{template "brand-mark"}}
+      <span class="brand-text"><strong>{{brand.Name}}</strong><small>{{.Domain}}</small></span>
     </div>
     <div class="auth-copy">
-      <h1>Welcome back</h1>
-      <p>Sign in to your mailbox.</p>
+      <h1>Sign in</h1>
+      <p class="muted">Use your mailbox username and password.</p>
     </div>
     {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
     {{if .Error}}<div class="alert" role="alert">{{.Error}}</div>{{end}}
@@ -28,9 +20,10 @@
       <input type="hidden" name="next" value="{{.Next}}">
       <label>Username<input name="username" autocomplete="username" required autofocus></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
-      <label>Authenticator or recovery code <span class="muted small">if enabled</span><input name="second_factor" autocomplete="one-time-code" maxlength="32"></label>
-      <button class="primary" type="submit">Sign in</button>
+      <label><span>Authenticator or recovery code <span class="muted small">(only if enabled)</span></span><input name="second_factor" autocomplete="one-time-code" maxlength="32"></label>
+      <button class="btn primary" type="submit">Sign in</button>
     </form>
+    {{if brand.LoginNotice}}<p class="login-notice muted">{{brand.LoginNotice}}</p>{{end}}
   </main>
 </body>
 </html>

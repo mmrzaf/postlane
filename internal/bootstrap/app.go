@@ -107,7 +107,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	if err != nil {
 		return fail(fmt.Errorf("configure MFA secret encryption: %w", err))
 	}
-	mfaService, err := mfa.NewService(postgres.NewMFARepository(pool), mfaBox, "Postlane")
+	mfaService, err := mfa.NewService(postgres.NewMFARepository(pool), mfaBox, cfg.Brand.Name)
 	if err != nil {
 		return fail(fmt.Errorf("create MFA service: %w", err))
 	}

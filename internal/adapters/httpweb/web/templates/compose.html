@@ -1,20 +1,14 @@
 {{define "compose"}}
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{{.Title}} · {{.Domain}}</title>
-  <link rel="stylesheet" href="/assets/app.css">
-</head>
+<head>{{template "head" .Title}}</head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-  <div class="app-shell">
-    {{template "sidebar" .}}
+      {{template "topbar" .}}
     <main id="main" tabindex="-1" class="main-panel compose-panel">
-      <header class="compose-header">
-        <div><p class="eyebrow">New message</p><h1>{{.Title}}</h1></div>
-        <a class="back-link" href="/mail/inbox">Cancel</a>
+      <header class="page-header">
+        <h1>{{.Title}}</h1>
+        <a class="btn" href="/mail/inbox">Discard</a>
       </header>
 
       {{if .Error}}<div class="alert" role="alert">{{.Error}}</div>{{end}}
@@ -28,22 +22,24 @@
         <div class="compose-row">
           <label for="from">From</label>
           <select id="from" name="from" required>
-            {{range .Senders}}<option value="{{.Address}}" {{if eq $.From .Address}}selected{{end}}>{{.Address}}{{if .Default}} · default{{end}}</option>{{end}}
+            {{range .Senders}}<option value="{{.Address}}" {{if eq $.From .Address}}selected{{end}}>{{.Address}}{{if .Default}} (default){{end}}</option>{{end}}
           </select>
         </div>
         <div class="compose-row"><label for="to">To</label><input id="to" name="to" value="{{.To}}" autocomplete="off" {{if not .To}}autofocus{{end}} required placeholder="person@example.com"></div>
-        <div class="compose-row"><label for="cc">Cc</label><input id="cc" name="cc" value="{{.CC}}" autocomplete="off" placeholder="Optional"></div>
-        <div class="compose-row"><label for="bcc">Bcc</label><input id="bcc" name="bcc" value="{{.BCC}}" autocomplete="off" placeholder="Optional"></div>
+        <details class="cc-toggle" {{if or .CC .BCC}}open{{end}}>
+          <summary>Cc and Bcc</summary>
+          <div class="compose-row"><label for="cc">Cc</label><input id="cc" name="cc" value="{{.CC}}" autocomplete="off"></div>
+          <div class="compose-row"><label for="bcc">Bcc</label><input id="bcc" name="bcc" value="{{.BCC}}" autocomplete="off"></div>
+        </details>
         <div class="compose-row"><label for="subject">Subject</label><input id="subject" name="subject" value="{{.Subject}}" maxlength="998"></div>
-        <div class="compose-body"><textarea name="body" aria-label="Message body" {{if .To}}autofocus{{end}}>{{.Body}}</textarea></div>
+        <div class="compose-body"><textarea name="body" aria-label="Message body" placeholder="Write your message" {{if .To}}autofocus{{end}}>{{.Body}}</textarea></div>
         {{if .ForwardAttachments}}<div class="forwarded-attachments"><strong>Forwarding attachments:</strong> {{range .ForwardAttachments}}<span>{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span>{{end}}</div>{{end}}
         <div class="compose-footer">
-          <label class="attachment-picker">Attach files<input type="file" name="attachments" multiple></label>
-          <button class="primary send-button" type="submit">Send</button>
+          <label class="attachment-picker"><span>Attachments</span><input type="file" name="attachments" multiple></label>
+          <button class="btn primary send-button" type="submit">{{template "icon" "sent"}}<span>Send</span></button>
         </div>
       </form>
     </main>
-  </div>
 </body>
 </html>
 {{end}}

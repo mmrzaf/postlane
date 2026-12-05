@@ -1,24 +1,19 @@
 {{define "mailbox"}}
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{{.Title}} · {{.Domain}}</title>
-  <link rel="stylesheet" href="/assets/app.css">
-</head>
+<head>{{template "head" .Title}}</head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-  <div class="app-shell">
-    {{template "sidebar" .}}
+      {{template "topbar" .}}
     <main id="main" tabindex="-1" class="main-panel">
-      <header class="mail-header">
-        <div><p class="eyebrow">Mailbox</p><h1>{{folderTitle .Folder}}</h1></div>
-        <div class="mail-header-actions">
-        {{if and (eq .Folder "trash") (gt (count .Counts "trash") 0)}}<a class="danger" href="/mail/trash/empty">Empty trash</a>{{end}}
-        <form class="search" method="get" action="/mail/{{.Folder}}">
-          <input type="search" name="q" value="{{.Query}}" placeholder="Search mail" aria-label="Search mail">
-        </form>
+      <header class="page-header">
+        <h1>{{folderTitle .Folder}}</h1>
+        <div class="page-actions">
+          {{if and (eq .Folder "trash") (gt (count .Counts "trash") 0)}}<a class="btn danger" href="/mail/trash/empty">Empty trash</a>{{end}}
+          <form class="search" method="get" action="/mail/{{.Folder}}" role="search">
+            {{template "icon" "search"}}
+            <input type="search" name="q" value="{{.Query}}" placeholder="Search {{folderTitle .Folder}}" aria-label="Search mail">
+          </form>
         </div>
       </header>
 
@@ -29,26 +24,35 @@
           {{range .Page.Messages}}
           <article class="mail-row {{if not .IsRead}}unread{{end}}">
             <a class="mail-row-link" href="/messages/{{.MailboxID}}">
-              <div class="sender-line"><strong>{{if .Correspondent}}{{.Correspondent}}{{else}}Unknown correspondent{{end}}</strong><time>{{formatTime .ReceivedAt}}</time></div>
-              <div class="subject-line"><span>{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>{{if .HasAttachment}}<small>Attachment</small>{{end}}</div>
-              <p>{{if .Preview}}{{.Preview}}{{else}}No text preview{{end}}</p>
+              <span class="avatar tone-{{avatarTone .Correspondent}}" aria-hidden="true">{{avatarInitial (senderName .Correspondent)}}</span>
+              <span class="mail-row-main">
+                <span class="mail-row-top">
+                  <span class="sender">{{if .Correspondent}}{{senderName .Correspondent}}{{else}}Unknown correspondent{{end}}</span>
+                  <time datetime="{{.ReceivedAt.Format "2006-01-02T15:04:05Z07:00"}}" title="{{formatTime .ReceivedAt}}">{{shortTime .ReceivedAt}}</time>
+                </span>
+                <span class="mail-row-bottom">
+                  <span class="subject">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>
+                  {{if .Preview}}<span class="preview">{{.Preview}}</span>{{end}}
+                  {{if .HasAttachment}}<span class="attachment-flag">{{template "icon" "clip"}}<span class="visually-hidden">Has attachment</span></span>{{end}}
+                </span>
+              </span>
+              {{if not .IsRead}}<span class="visually-hidden">Unread</span>{{end}}
             </a>
           </article>
           {{end}}
         {{else}}
-          <div class="empty-state"><h2>No messages here</h2><p>{{if .Query}}Nothing matched “{{.Query}}”.{{else}}This folder is empty.{{end}}</p></div>
+          <div class="empty-state"><h2>{{if .Query}}No matches{{else}}Nothing here{{end}}</h2><p>{{if .Query}}Nothing matched “{{.Query}}”.{{else}}{{folderTitle .Folder}} is empty.{{end}}</p></div>
         {{end}}
       </section>
 
       {{if or .PrevURL .NextURL}}
       <nav class="pagination" aria-label="Pagination">
-        {{if .PrevURL}}<a href="{{.PrevURL}}">← Newer</a>{{else}}<span></span>{{end}}
-        <span>Page {{.PageNumber}}</span>
-        {{if .NextURL}}<a href="{{.NextURL}}">Older →</a>{{end}}
+        {{if .PrevURL}}<a class="btn" href="{{.PrevURL}}">Newer</a>{{else}}<span></span>{{end}}
+        <span class="muted">Page {{.PageNumber}}</span>
+        {{if .NextURL}}<a class="btn" href="{{.NextURL}}">Older</a>{{else}}<span></span>{{end}}
       </nav>
       {{end}}
     </main>
-  </div>
 </body>
 </html>
 {{end}}

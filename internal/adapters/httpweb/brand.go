@@ -1,0 +1,99 @@
+package httpweb
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Brand is how an installation presents itself. The zero value is not usable;
+// the composition root fills Name, Accent and AccentForeground.
+type Brand struct {
+	Name             string
+	LoginNotice      string
+	Accent           string
+	AccentForeground string
+	Logo             *BrandAsset
+	Favicon          *BrandAsset
+}
+
+type BrandAsset struct {
+	Data        []byte
+	ContentType string
+}
+
+// brandView is what templates see. Asset URLs carry a content hash so a changed
+// stylesheet or logo is fetched again despite the assets' one-hour cache.
+type brandView struct {
+	Name        string
+	Initial     string
+	LoginNotice string
+	LogoURL     string
+	FaviconURL  string
+	AppCSSURL   string
+	ThemeCSSURL string
+}
+
+const (
+	brandCSSName     = "theme.css"
+	brandLogoPath    = "/assets/brand/logo"
+	brandFaviconPath = "/assets/brand/favicon"
+)
+
+// brandAssets bundles the view with the bytes the brand routes serve.
+type brandAssets struct {
+	view     brandView
+	themeCSS []byte
+	logo     *BrandAsset
+	favicon  *BrandAsset
+}
+
+func newBrandAssets(brand Brand, appCSS, defaultFavicon []byte) brandAssets {
+	initial := "P"
+	if r, _ := utf8.DecodeRuneInString(brand.Name); r != utf8.RuneError && unicode.IsLetter(r) {
+		initial = strings.ToUpper(string(r))
+	}
+	assets := brandAssets{
+		themeCSS: []byte(":root{--accent:" + brand.Accent + ";--accent-fg:" + brand.AccentForeground + "}\n"),
+		logo:     brand.Logo,
+		favicon:  brand.Favicon,
+	}
+	if assets.favicon == nil {
+		assets.favicon = &BrandAsset{Data: defaultFavicon, ContentType: "image/svg+xml"}
+	}
+	assets.view = brandView{
+		Name: brand.Name, Initial: initial, LoginNotice: brand.LoginNotice,
+		AppCSSURL:   "/assets/app.css?v=" + contentVersion(appCSS),
+		ThemeCSSURL: "/assets/" + brandCSSName + "?v=" + contentVersion(assets.themeCSS),
+		FaviconURL:  brandFaviconPath + "?v=" + contentVersion(assets.favicon.Data),
+	}
+	if brand.Logo != nil {
+		assets.view.LogoURL = brandLogoPath + "?v=" + contentVersion(brand.Logo.Data)
+	}
+	return assets
+}
+
+func contentVersion(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:6])
+}
+
+func (s *Server) handleThemeCSS(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	_, _ = w.Write(s.brand.themeCSS)
+}
+
+// brandImage serves an operator-supplied image. The file is read at startup and
+// sniffed from its bytes. The CSP makes even a hostile SVG inert if someone
+// navigates to it directly: no script, no network, no same-origin access.
+func (s *Server) brandImage(asset *BrandAsset) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", asset.ContentType)
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+		_, _ = w.Write(asset.Data)
+	}
+}

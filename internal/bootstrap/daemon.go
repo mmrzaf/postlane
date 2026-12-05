@@ -7,6 +7,7 @@ import (
 
 	"postlane/internal/adapters/httpweb"
 	"postlane/internal/adapters/smtp"
+	"postlane/internal/platform/config"
 )
 
 type Daemon struct {
@@ -77,7 +78,7 @@ func NewDaemon(app *App) (*Daemon, error) {
 		WriteTimeout: cfg.HTTP.WriteTimeout, IdleTimeout: cfg.HTTP.IdleTimeout, MaxMessageBytes: cfg.Mail.MaxMessageBytes, MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
 		MetricsToken: cfg.Operations.MetricsToken, Hostname: cfg.Server.Hostname,
 		DKIMSelector: cfg.DKIM.Selector, CatchAllEnabled: cfg.Mail.CatchAll.Enabled,
-		CatchAllAccount: cfg.Mail.CatchAll.AccountUsername, MailboxQuotaBytes: cfg.Storage.MailboxQuotaBytes,
+		CatchAllAccount: cfg.Mail.CatchAll.AccountUsername, MailboxQuotaBytes: cfg.Storage.MailboxQuotaBytes, Brand: webBrand(cfg.Brand),
 	}, httpweb.Dependencies{
 		Auth: app.Auth, Mailbox: app.Mailbox, Submission: app.Submission, Identity: app.Identity, MFA: app.MFA,
 		Operations: app.Operations, Diagnostics: app.Diagnostics, Credentials: app.CredentialAbuse, Statuses: app.Statuses, Metrics: app.Metrics, Logger: app.Logger,
@@ -128,4 +129,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return first
 	}
 	return nil
+}
+
+func webBrand(brand config.BrandConfig) httpweb.Brand {
+	asset := func(a *config.BrandAsset) *httpweb.BrandAsset {
+		if a == nil {
+			return nil
+		}
+		return &httpweb.BrandAsset{Data: a.Data, ContentType: a.ContentType}
+	}
+	return httpweb.Brand{
+		Name: brand.Name, LoginNotice: brand.LoginNotice, Accent: brand.Accent, AccentForeground: brand.AccentForeground,
+		Logo: asset(brand.Logo), Favicon: asset(brand.Favicon),
+	}
 }
