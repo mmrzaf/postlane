@@ -1,6 +1,6 @@
 module postlane
 
-go 1.25.0
+go 1.27.0
 
 require (
 	blitiri.com.ar/go/spf v1.5.1

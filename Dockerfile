@@ -1,28 +1,19 @@
-ARG GO_IMAGE=golang:1.26-bookworm
-ARG RUNTIME_IMAGE=debian:bookworm-slim
+ARG GO_IMAGE=golang:1.27-alpine
+ARG RUNTIME_IMAGE=alpine:3.24
 
 
 FROM ${GO_IMAGE} AS builder
 
-ARG DEBIAN_MIRROR=http://linux-mirror.liara.ir/repository/debian
-ARG DEBIAN_SECURITY_MIRROR=http://linux-mirror.liara.ir/repository/debian-security
+ARG APK_MIRROR=https://linux-mirror.liara.ir/repository/alpine
 ARG GOPROXY=https://mirror.abrha.net/repository/go/,direct
 
 ENV GOPROXY=${GOPROXY} \
     GOTOOLCHAIN=local
 
 RUN set -eu; \
-    rm -f /etc/apt/sources.list.d/debian.sources; \
-    printf 'deb %s bookworm main\ndeb %s bookworm-updates main\ndeb %s bookworm-security main\n' \
-        "$DEBIAN_MIRROR" \
-        "$DEBIAN_MIRROR" \
-        "$DEBIAN_SECURITY_MIRROR" \
-        > /etc/apt/sources.list; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        git \
-        ca-certificates; \
-    rm -rf /var/lib/apt/lists/*
+    release="v$(cut -d. -f1,2 /etc/alpine-release)"; \
+    printf '%s/%s/main\n%s/%s/community\n' "$APK_MIRROR" "$release" "$APK_MIRROR" "$release" > /etc/apk/repositories; \
+    apk add --no-cache git ca-certificates
 
 WORKDIR /src
 
@@ -49,31 +40,15 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 
 FROM ${RUNTIME_IMAGE}
 
-ARG DEBIAN_MIRROR=http://linux-mirror.liara.ir/repository/debian
-ARG DEBIAN_SECURITY_MIRROR=http://linux-mirror.liara.ir/repository/debian-security
+ARG APK_MIRROR=https://linux-mirror.liara.ir/repository/alpine
 
+# The client matches the PostgreSQL 18 server, so pg_dump can read it.
 RUN set -eu; \
-    rm -f /etc/apt/sources.list.d/debian.sources; \
-    printf 'deb %s bookworm main\ndeb %s bookworm-updates main\ndeb %s bookworm-security main\n' \
-        "$DEBIAN_MIRROR" \
-        "$DEBIAN_MIRROR" \
-        "$DEBIAN_SECURITY_MIRROR" \
-        > /etc/apt/sources.list; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates \
-        tzdata \
-        curl \
-        postgresql-client; \
-    rm -rf /var/lib/apt/lists/*; \
-    groupadd --gid 10001 postlane; \
-    useradd \
-        --uid 10001 \
-        --gid postlane \
-        --no-create-home \
-        --home-dir /var/lib/postlane \
-        --shell /usr/sbin/nologin \
-        postlane; \
+    release="v$(cut -d. -f1,2 /etc/alpine-release)"; \
+    printf '%s/%s/main\n%s/%s/community\n' "$APK_MIRROR" "$release" "$APK_MIRROR" "$release" > /etc/apk/repositories; \
+    apk add --no-cache ca-certificates tzdata curl postgresql18-client; \
+    addgroup -g 10001 postlane; \
+    adduser -D -H -u 10001 -G postlane -h /var/lib/postlane -s /sbin/nologin postlane; \
     mkdir -p /var/lib/postlane/backups; \
     chown -R postlane:postlane /var/lib/postlane; \
     command -v pg_dump >/dev/null; \
