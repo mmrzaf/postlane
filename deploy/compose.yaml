@@ -24,6 +24,7 @@ services:
       - ${POSTLANE_TLS_DIR:?set POSTLANE_TLS_DIR}:/run/tls:ro
       - ${POSTLANE_SECRETS_DIR:?set POSTLANE_SECRETS_DIR}:/run/secrets:ro
       - ${POSTLANE_BACKUP_DIR:?set POSTLANE_BACKUP_DIR}:/var/lib/postlane/backups
+      - ${POSTLANE_BRAND_DIR:-./brand}:/run/brand:ro
     group_add:
       - "${POSTLANE_SECRETS_GID:?set POSTLANE_SECRETS_GID}"
     networks:

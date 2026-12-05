@@ -23,6 +23,7 @@ type Config struct {
 	Outbound    OutboundConfig
 	DKIM        DKIMConfig
 	HTTP        HTTPConfig
+	Brand       BrandConfig
 	Database    DatabaseConfig
 	Password    PasswordConfig
 	Security    SecurityConfig
@@ -608,6 +609,10 @@ func Load() (Config, error) {
 		return Config{}, errors.New("POSTLANE_PUBLIC_ORIGIN must use https://")
 	}
 	cfg.HTTP.TrustedProxyCIDRs, err = envPrefixes("POSTLANE_HTTP_TRUSTED_PROXY_CIDRS")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Brand, err = loadBrand()
 	if err != nil {
 		return Config{}, err
 	}

@@ -1,19 +1,13 @@
 {{define "security"}}
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>{{.Title}} · {{.Domain}}</title>
-  <link rel="stylesheet" href="/assets/app.css">
-</head>
+<head>{{template "head" .Title}}</head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-  <div class="app-shell">
-    {{template "sidebar" .}}
+      {{template "topbar" .}}
     <main id="main" tabindex="-1" class="main-panel security-panel">
-      <header class="mail-header"><div><p class="eyebrow">Account</p><h1>Security</h1></div></header>
-      {{if .Notice}}<div class="flash success">{{.Notice}}</div>{{end}}
+      <header class="page-header"><h1>Security</h1></header>
+      {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
       {{if .Error}}<div class="flash error" role="alert">{{.Error}}</div>{{end}}
 
       <section class="admin-card security-card">
@@ -30,7 +24,7 @@
             <label class="wide">Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
             <label>New password<input type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
             <label>Confirm new password<input type="password" name="confirm_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
-            <div class="form-action"><button class="primary" type="submit">Change password</button></div>
+            <div class="form-action"><button class="btn primary" type="submit">Change password</button></div>
           </div>
         </form>
       </section>
@@ -38,7 +32,7 @@
       <section class="admin-card security-card">
         <div class="card-head"><div><h2>Two-factor authentication</h2><small class="muted">Protect webmail and administration with an authenticator app.</small></div></div>
         {{if .MFAEnabled}}
-          <p><strong>Enabled</strong> · {{.MFARecoveryLeft}} recovery codes remaining.</p>
+          <p><span class="status good">Enabled</span> {{.MFARecoveryLeft}} recovery codes remaining.</p>
           {{if .MFARecoveryCodes}}
           <div class="flash success">
             <strong>Save these recovery codes now.</strong>
@@ -51,7 +45,7 @@
             <div class="form-grid">
               <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
               <label>Authenticator or recovery code<input type="text" name="code" autocomplete="one-time-code" maxlength="32" required></label>
-              <div class="form-action"><button type="submit">Replace recovery codes</button></div>
+              <div class="form-action"><button class="btn" type="submit">Replace recovery codes</button></div>
             </div>
           </form>
           <form class="admin-form" method="post" action="/settings/mfa/disable">
@@ -59,23 +53,25 @@
             <div class="form-grid">
               <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
               <label>Authenticator or recovery code<input type="text" name="code" autocomplete="one-time-code" maxlength="32" required></label>
-              <div class="form-action"><button class="danger" type="submit">Disable two-factor authentication</button></div>
+              <div class="form-action"><button class="btn danger" type="submit">Disable two-factor authentication</button></div>
             </div>
           </form>
         {{else}}
           {{if .MFASetup}}
-          <div class="setup-secret">
-            <p><strong>1. Add this account to your authenticator.</strong></p>
-            <p class="muted small">Manual secret</p>
-            <code class="copy-value">{{.MFASetup.Secret}}</code>
-            <p class="muted small">Authenticator URI</p><code class="copy-value">{{.MFASetup.URI}}</code>
-            <p><strong>2. Enter the six-digit code to finish.</strong></p>
-          </div>
+          <ol class="setup-steps">
+            <li>
+              <strong>Add this account to your authenticator app.</strong>
+              <p class="muted small">Enter this secret manually, or open the link on a device that has an authenticator installed.</p>
+              <code class="copy-value" aria-label="Manual secret">{{.MFASetup.Secret}}</code>
+              <details class="uri-details"><summary>Authenticator link</summary><code class="copy-value">{{.MFASetup.URI}}</code></details>
+            </li>
+            <li><strong>Enter the six-digit code it shows.</strong></li>
+          </ol>
           <form class="admin-form" method="post" action="/settings/mfa/confirm">
             <input type="hidden" name="csrf_token" value="{{.CSRF}}">
             <div class="form-grid">
               <label>Authenticator code<input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
-              <div class="form-action"><button class="primary" type="submit">Enable two-factor authentication</button></div>
+              <div class="form-action"><button class="btn primary" type="submit">Enable two-factor authentication</button></div>
             </div>
           </form>
           {{else if .MFAPending}}
@@ -84,13 +80,13 @@
             <input type="hidden" name="csrf_token" value="{{.CSRF}}">
             <div class="form-grid">
               <label>Authenticator code<input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
-              <div class="form-action"><button class="primary" type="submit">Enable two-factor authentication</button></div>
+              <div class="form-action"><button class="btn primary" type="submit">Enable two-factor authentication</button></div>
             </div>
           </form>
           <details><summary>Restart setup</summary>
             <form class="admin-form" method="post" action="/settings/mfa/setup">
               <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-              <div class="form-grid"><label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label><div class="form-action"><button class="secondary" type="submit">Generate a new secret</button></div></div>
+              <div class="form-grid"><label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label><div class="form-action"><button class="btn" type="submit">Generate a new secret</button></div></div>
             </form>
           </details>
           {{else}}
@@ -99,7 +95,7 @@
             <input type="hidden" name="csrf_token" value="{{.CSRF}}">
             <div class="form-grid">
               <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
-              <div class="form-action"><button class="primary" type="submit">Set up authenticator</button></div>
+              <div class="form-action"><button class="btn primary" type="submit">Set up authenticator</button></div>
             </div>
           </form>
           {{end}}
@@ -108,19 +104,18 @@
 
       <section class="admin-card security-card">
         <div class="card-head"><div><h2>Active sessions</h2><small class="muted">Revoke anything you do not recognize.</small></div>
-          <form method="post" action="/settings/sessions/revoke-all"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="danger" type="submit">Sign out everywhere</button></form>
+          <form method="post" action="/settings/sessions/revoke-all"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="btn danger" type="submit">Sign out everywhere</button></form>
         </div>
         <div class="session-list">
           {{range .Sessions}}
           <div class="session-row">
-            <div><strong>{{if eq .ID $.CurrentSessionID}}Current session{{else}}Session{{end}}</strong><span>{{if .RemoteIP}}{{.RemoteIP}}{{else}}Unknown IP{{end}} · last seen {{formatTime .LastSeenAt}}</span><small>{{if .UserAgent}}{{.UserAgent}}{{else}}Unknown client{{end}}</small></div>
-            <form method="post" action="/settings/sessions/{{.ID}}/revoke"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="secondary" type="submit">{{if eq .ID $.CurrentSessionID}}Sign out{{else}}Revoke{{end}}</button></form>
+            <div><strong>{{clientName .UserAgent}}{{if eq .ID $.CurrentSessionID}} <span class="status good">This device</span>{{end}}</strong><span>{{if .RemoteIP}}{{.RemoteIP}}{{else}}Unknown IP{{end}} · last seen {{formatTime .LastSeenAt}}</span></div>
+            <form method="post" action="/settings/sessions/{{.ID}}/revoke"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn" type="submit">{{if eq .ID $.CurrentSessionID}}Sign out{{else}}Revoke{{end}}</button></form>
           </div>
           {{else}}<div class="empty-state"><p>No active sessions.</p></div>{{end}}
         </div>
       </section>
     </main>
-  </div>
 </body>
 </html>
 {{end}}

@@ -98,6 +98,20 @@ Put the result in `POSTLANE_MFA_MASTER_KEY` and store a protected copy outside t
 
 `POSTLANE_AUTO_MIGRATE=false` is the supported production setting.
 
+### Branding
+
+Webmail and administration can carry your own identity. All settings are optional:
+
+| Variable | Effect |
+| --- | --- |
+| `POSTLANE_BRAND_NAME` | Product name in the sidebar, page titles, login page and the authenticator app issuer (default `Postlane`). |
+| `POSTLANE_BRAND_ACCENT` | Accent colour as `#rrggbb`. It must reach 3:1 contrast against white; the button text colour is chosen automatically. |
+| `POSTLANE_BRAND_LOGO` | Path to a logo image (up to 256 KB) shown instead of the initial. |
+| `POSTLANE_BRAND_FAVICON` | Path to a favicon (up to 128 KB). |
+| `POSTLANE_BRAND_LOGIN_NOTICE` | Short plain-text note under the sign-in form, such as a help contact. |
+
+Images are png, jpeg, gif, webp, ico or svg, detected from their content and read once at startup, so restart after changing them. SVG files containing scripts, event handlers or `foreignObject` are rejected. With the production Compose file, put the files in `deploy/brand/` (or the directory named by `POSTLANE_BRAND_DIR`) and reference them as `/run/brand/logo.svg`; the container reads them as UID `10001`, so keep them world-readable.
+
 ## 5. DKIM
 
 Build/run the image with the production environment and generate a DKIM key to a protected temporary path or use the binary directly:

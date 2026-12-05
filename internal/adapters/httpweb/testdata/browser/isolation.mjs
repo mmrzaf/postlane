@@ -16,7 +16,6 @@ const dialogs = [];
 page.on('dialog', async (d) => { dialogs.push(d.message()); await d.dismiss(); });
 
 await page.goto(`${BASE}/messages/${MESSAGE_ID}`);
-await page.locator('details.html-version summary').click();
 const frameEl = page.locator('iframe[title="HTML email"]');
 await frameEl.waitFor();
 const frame = page.frame({ url: /\/html$/ });

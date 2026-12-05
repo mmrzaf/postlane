@@ -14,6 +14,7 @@ Postlane is intentionally narrow: webmail is the mailbox client; IMAP, POP3, JMA
 - original message preservation plus trusted local `Received`, `Return-Path`, and `Authentication-Results` metadata;
 - PostgreSQL mailboxes with folders, flags, search, attachments, per-account quotas, installation-wide storage limits, Trash retention, and physical orphan cleanup;
 - private webmail with compose/reply/forward, sender identities, attachment download isolation, sandboxed HTML mail, password management, active-session management, and TOTP two-factor authentication with one-time recovery codes;
+- on-premise branding: product name, accent colour, logo, favicon and sign-in notice;
 - optional TLS-only authenticated SMTP submission with strict raw-message header validation and sender authorization;
 - one shared per-account outbound budget covering both webmail and SMTP submission;
 - durable direct-MX delivery with leases, crash recovery, fast jittered retries, DKIM signing, MTA-STS enforcement, non-public-destination blocking, and local DSNs;

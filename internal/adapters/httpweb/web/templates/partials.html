@@ -1,26 +1,43 @@
-{{define "sidebar"}}
-<aside class="sidebar">
-  <a class="brand-lockup sidebar-brand" href="/mail/inbox">
-    <div class="brand-mark">P</div>
-    <div><strong>Postlane</strong><span>{{.Domain}}</span></div>
+{{define "head"}}
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{{.}} · {{brand.Name}}</title>
+  <link rel="icon" href="{{brand.FaviconURL}}">
+  <link rel="stylesheet" href="{{brand.AppCSSURL}}">
+  <link rel="stylesheet" href="{{brand.ThemeCSSURL}}">
+{{end}}
+
+{{define "brand-mark"}}{{if brand.LogoURL}}<img class="brand-logo" src="{{brand.LogoURL}}" alt="">{{else}}<span class="brand-mark" aria-hidden="true">{{brand.Initial}}</span>{{end}}{{end}}
+
+{{define "icon"}}<svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">{{if eq . "inbox"}}<path d="M3 13l2.5-7.5A2 2 0 0 1 7.4 4h9.2a2 2 0 0 1 1.9 1.5L21 13"/><path d="M3 13v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5h-5.5a3.5 3.5 0 0 1-7 0H3z"/>{{else if eq . "archive"}}<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>{{else if eq . "spam"}}<path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17h.01"/>{{else if eq . "trash"}}<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>{{else if eq . "sent"}}<path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/>{{else if eq . "shield"}}<path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/>{{else if eq . "admin"}}<circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.7a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.7a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/>{{else if eq . "edit"}}<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>{{else if eq . "clip"}}<path d="M20 12l-7.5 7.5a5 5 0 0 1-7-7L13 5a3.3 3.3 0 0 1 4.7 4.7L10 17.4a1.7 1.7 0 0 1-2.4-2.4L14.5 8"/>{{else if eq . "back"}}<path d="M15 6l-6 6 6 6"/>{{else if eq . "search"}}<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>{{else if eq . "reply"}}<path d="M9 7L4 12l5 5"/><path d="M4 12h9a7 7 0 0 1 7 7"/>{{else if eq . "forward"}}<path d="M15 7l5 5-5 5"/><path d="M20 12h-9a7 7 0 0 0-7 7"/>{{else if eq . "star"}}<path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.8 6.8 19.6l1-5.8L3.5 9.7l5.9-.8z"/>{{end}}</svg>{{end}}
+
+{{define "topbar"}}
+<header class="topbar">
+  <a class="brand" href="/mail/inbox">
+    {{template "brand-mark"}}
+    <span class="brand-text"><strong>{{brand.Name}}</strong><small>{{.Domain}}</small></span>
   </a>
-  <a class="compose-button" href="/compose">Compose</a>
-  <nav class="folders" aria-label="Mail folders">
-    <a class="{{if eq .Folder "inbox"}}active{{end}}" {{if eq .Folder "inbox"}}aria-current="page"{{end}} href="/mail/inbox"><span>Inbox</span><b>{{count .Counts "inbox"}}</b></a>
-    <a class="{{if eq .Folder "archive"}}active{{end}}" {{if eq .Folder "archive"}}aria-current="page"{{end}} href="/mail/archive"><span>Archive</span><b>{{count .Counts "archive"}}</b></a>
-    <a class="{{if eq .Folder "spam"}}active{{end}}" {{if eq .Folder "spam"}}aria-current="page"{{end}} href="/mail/spam"><span>Spam</span><b>{{count .Counts "spam"}}</b></a>
-    <a class="{{if eq .Folder "trash"}}active{{end}}" {{if eq .Folder "trash"}}aria-current="page"{{end}} href="/mail/trash"><span>Trash</span><b>{{count .Counts "trash"}}</b></a>
-    <a class="{{if eq .Folder "sent"}}active{{end}}" {{if eq .Folder "sent"}}aria-current="page"{{end}} href="/mail/sent"><span>Sent</span><b>{{count .Counts "sent"}}</b></a>
-    <a href="/settings/security"><span>Security</span></a>
-    {{if .IsAdmin}}<a href="/admin"><span>Admin</span></a>{{end}}
+  <nav class="pills" aria-label="Mail folders">
+      <a {{if eq .Folder "inbox"}}class="active" aria-current="page"{{end}} href="/mail/inbox"><span>Inbox</span><b>{{count .Counts "inbox"}}</b></a>
+      <a {{if eq .Folder "sent"}}class="active" aria-current="page"{{end}} href="/mail/sent"><span>Sent</span><b>{{count .Counts "sent"}}</b></a>
+      <a {{if eq .Folder "archive"}}class="active" aria-current="page"{{end}} href="/mail/archive"><span>Archive</span><b>{{count .Counts "archive"}}</b></a>
+      <a {{if eq .Folder "spam"}}class="active" aria-current="page"{{end}} href="/mail/spam"><span>Spam</span><b>{{count .Counts "spam"}}</b></a>
+      <a {{if eq .Folder "trash"}}class="active" aria-current="page"{{end}} href="/mail/trash"><span>Trash</span><b>{{count .Counts "trash"}}</b></a>
   </nav>
-  <div class="account-card">
-    <div class="avatar">{{initial .DisplayName}}</div>
-    <div class="account-copy"><strong>{{.DisplayName}}</strong><span>{{.Username}}</span></div>
-    <form method="post" action="/logout">
-      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-      <button class="text-button" type="submit">Sign out</button>
-    </form>
+  <div class="topbar-end">
+    <a class="btn primary" href="/compose">{{template "icon" "edit"}}<span>Compose</span></a>
+    <details class="account-menu">
+      <summary aria-label="Account menu for {{.DisplayName}}"><span class="avatar tone-0" aria-hidden="true">{{initial .DisplayName}}</span></summary>
+      <div class="menu">
+        <p><strong>{{.DisplayName}}</strong><span>{{.Username}}</span></p>
+        <a href="/settings/security">{{template "icon" "shield"}}<span>Security</span></a>
+        {{if .IsAdmin}}<a href="/admin">{{template "icon" "admin"}}<span>Administration</span></a>{{end}}
+        <form method="post" action="/logout">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <button type="submit">Sign out</button>
+        </form>
+      </div>
+    </details>
   </div>
-</aside>
+</header>
 {{end}}
