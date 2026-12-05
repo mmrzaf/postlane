@@ -337,18 +337,13 @@ func validateOutboundStateTx(ctx context.Context, tx pgx.Tx, stored submission.S
 			}
 			return routing.ErrRecipientUnavailable
 		}
-		if accountID == stored.SubmitterAccountID && stored.SubmitterAppCredentialID != "" {
-			var active bool
-			if err := tx.QueryRow(ctx, `
-				SELECT revoked_at IS NULL FROM app_credentials
-				WHERE id = $1::uuid AND account_id = $2::uuid
-				FOR SHARE
-			`, stored.SubmitterAppCredentialID, accountID).Scan(&active); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return fmt.Errorf("check application credential: %w", err)
-			} else if err != nil || !active {
-				return submission.ErrCredentialRevoked
+		switch {
+		case accountID != stored.SubmitterAccountID:
+		case stored.SubmitterAppCredentialID != "":
+			if err := requireActiveAppCredentialTx(ctx, tx, accountID, stored.SubmitterAppCredentialID); err != nil {
+				return err
 			}
-		} else if accountID == stored.SubmitterAccountID && stored.SubmitterCredentialVersion != nil {
+		case stored.SubmitterCredentialVersion != nil:
 			if err := requireCurrentProtocolCredentialTx(ctx, tx, accountID, credentialVersion, *stored.SubmitterCredentialVersion); err != nil {
 				return err
 			}
@@ -412,6 +407,25 @@ func validateOutboundStateTx(ctx context.Context, tx pgx.Tx, stored submission.S
 		if requirement.canReceive && !canReceive {
 			return routing.ErrRecipientUnavailable
 		}
+	}
+	return nil
+}
+
+// requireActiveAppCredentialTx ends the authority of an SMTP session whose
+// application credential was revoked after AUTH. The share lock orders the
+// check against a concurrent revocation.
+func requireActiveAppCredentialTx(ctx context.Context, tx pgx.Tx, accountID, credentialID string) error {
+	var active bool
+	err := tx.QueryRow(ctx, `
+		SELECT revoked_at IS NULL FROM app_credentials
+		WHERE id = $1::uuid AND account_id = $2::uuid
+		FOR SHARE
+	`, credentialID, accountID).Scan(&active)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !active {
+		return submission.ErrCredentialRevoked
+	}
+	if err != nil {
+		return fmt.Errorf("check application credential: %w", err)
 	}
 	return nil
 }
