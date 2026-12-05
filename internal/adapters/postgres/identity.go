@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -61,6 +62,8 @@ func (r *IdentityRepository) BootstrapAccountWithAddress(
 		displayName,
 		passwordHash,
 		domainidentity.RoleAdmin,
+		domainidentity.KindUser,
+		0,
 		localPart,
 	)
 	if err != nil {
@@ -79,6 +82,8 @@ func (r *IdentityRepository) CreateAccountWithAddress(
 	displayName string,
 	passwordHash string,
 	role domainidentity.Role,
+	kind domainidentity.Kind,
+	messageTTL time.Duration,
 	localPart string,
 ) (domainidentity.Account, domainidentity.Address, error) {
 	tx, err := r.pool.Begin(ctx)
@@ -109,6 +114,8 @@ func (r *IdentityRepository) CreateAccountWithAddress(
 		displayName,
 		passwordHash,
 		role,
+		kind,
+		messageTTL,
 		localPart,
 	)
 	if err != nil {
@@ -129,20 +136,25 @@ func createAccountWithAddressTx(
 	displayName string,
 	passwordHash string,
 	role domainidentity.Role,
+	kind domainidentity.Kind,
+	messageTTL time.Duration,
 	localPart string,
 ) (domainidentity.Account, domainidentity.Address, error) {
 	var account domainidentity.Account
-	var roleText, statusText string
+	var roleText, kindText, statusText string
+	var ttlSeconds int64
 	err := tx.QueryRow(ctx, `
-		INSERT INTO accounts (username, display_name, password_hash, role)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id::text, username, display_name, role, status, created_at, updated_at
-	`, username, displayName, passwordHash, string(role)).Scan(
+		INSERT INTO accounts (username, display_name, password_hash, role, kind, message_ttl_seconds)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6::int, 0))
+		RETURNING id::text, username, display_name, role, kind, status, COALESCE(message_ttl_seconds, 0), created_at, updated_at
+	`, username, displayName, passwordHash, string(role), string(kind), int(messageTTL/time.Second)).Scan(
 		&account.ID,
 		&account.Username,
 		&account.DisplayName,
 		&roleText,
+		&kindText,
 		&statusText,
+		&ttlSeconds,
 		&account.CreatedAt,
 		&account.UpdatedAt,
 	)
@@ -150,6 +162,8 @@ func createAccountWithAddressTx(
 		return domainidentity.Account{}, domainidentity.Address{}, mapPostgresError(err)
 	}
 	account.Role = domainidentity.Role(roleText)
+	account.Kind = domainidentity.Kind(kindText)
+	account.MessageTTL = time.Duration(ttlSeconds) * time.Second
 	account.Status = domainidentity.Status(statusText)
 
 	var address domainidentity.Address
@@ -186,7 +200,7 @@ func createAccountWithAddressTx(
 
 func (r *IdentityRepository) ListAccounts(ctx context.Context) ([]domainidentity.Account, error) {
 	rows, err := r.pool.Query(ctx, `
-		SELECT id::text, username, display_name, role, status, created_at, updated_at
+		SELECT id::text, username, display_name, role, kind, status, COALESCE(message_ttl_seconds, 0), created_at, updated_at
 		FROM accounts
 		ORDER BY username
 	`)
@@ -198,19 +212,24 @@ func (r *IdentityRepository) ListAccounts(ctx context.Context) ([]domainidentity
 	var accounts []domainidentity.Account
 	for rows.Next() {
 		var account domainidentity.Account
-		var roleText, statusText string
+		var roleText, kindText, statusText string
+		var ttlSeconds int64
 		if err := rows.Scan(
 			&account.ID,
 			&account.Username,
 			&account.DisplayName,
 			&roleText,
+			&kindText,
 			&statusText,
+			&ttlSeconds,
 			&account.CreatedAt,
 			&account.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan account: %w", err)
 		}
 		account.Role = domainidentity.Role(roleText)
+		account.Kind = domainidentity.Kind(kindText)
+		account.MessageTTL = time.Duration(ttlSeconds) * time.Second
 		account.Status = domainidentity.Status(statusText)
 		accounts = append(accounts, account)
 	}
@@ -223,9 +242,10 @@ func (r *IdentityRepository) ListAccounts(ctx context.Context) ([]domainidentity
 
 func (r *IdentityRepository) FindAccountByUsername(ctx context.Context, username string) (domainidentity.Account, error) {
 	var account domainidentity.Account
-	var roleText, statusText string
+	var roleText, kindText, statusText string
+	var ttlSeconds int64
 	err := r.pool.QueryRow(ctx, `
-		SELECT id::text, username, display_name, role, status, created_at, updated_at
+		SELECT id::text, username, display_name, role, kind, status, COALESCE(message_ttl_seconds, 0), created_at, updated_at
 		FROM accounts
 		WHERE username = $1
 	`, username).Scan(
@@ -233,7 +253,9 @@ func (r *IdentityRepository) FindAccountByUsername(ctx context.Context, username
 		&account.Username,
 		&account.DisplayName,
 		&roleText,
+		&kindText,
 		&statusText,
+		&ttlSeconds,
 		&account.CreatedAt,
 		&account.UpdatedAt,
 	)
@@ -244,23 +266,29 @@ func (r *IdentityRepository) FindAccountByUsername(ctx context.Context, username
 		return domainidentity.Account{}, fmt.Errorf("find account: %w", err)
 	}
 	account.Role = domainidentity.Role(roleText)
+	account.Kind = domainidentity.Kind(kindText)
+	account.MessageTTL = time.Duration(ttlSeconds) * time.Second
 	account.Status = domainidentity.Status(statusText)
 	return account, nil
 }
 
 func (r *IdentityRepository) FindCredentialsByUsername(ctx context.Context, username string) (domainidentity.Credentials, error) {
 	var result domainidentity.Credentials
-	var roleText, statusText string
+	var roleText, kindText, statusText string
+	var ttlSeconds int64
 	err := r.pool.QueryRow(ctx, `
 		SELECT
 			id::text,
 			username,
 			display_name,
 			role,
+			kind,
 			status,
+			COALESCE(message_ttl_seconds, 0),
 			created_at,
 			updated_at,
-			password_hash
+			password_hash,
+			credential_version
 		FROM accounts
 		WHERE username = $1
 	`, username).Scan(
@@ -268,10 +296,13 @@ func (r *IdentityRepository) FindCredentialsByUsername(ctx context.Context, user
 		&result.Account.Username,
 		&result.Account.DisplayName,
 		&roleText,
+		&kindText,
 		&statusText,
+		&ttlSeconds,
 		&result.Account.CreatedAt,
 		&result.Account.UpdatedAt,
 		&result.PasswordHash,
+		&result.CredentialVersion,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domainidentity.Credentials{}, domainidentity.ErrAccountNotFound
@@ -280,6 +311,8 @@ func (r *IdentityRepository) FindCredentialsByUsername(ctx context.Context, user
 		return domainidentity.Credentials{}, fmt.Errorf("find credentials: %w", err)
 	}
 	result.Account.Role = domainidentity.Role(roleText)
+	result.Account.Kind = domainidentity.Kind(kindText)
+	result.Account.MessageTTL = time.Duration(ttlSeconds) * time.Second
 	result.Account.Status = domainidentity.Status(statusText)
 	return result, nil
 }
@@ -322,7 +355,7 @@ func (r *IdentityRepository) SetAccountStatus(ctx context.Context, username stri
 func (r *IdentityRepository) UpdatePasswordHash(ctx context.Context, username, passwordHash string) error {
 	tag, err := r.pool.Exec(ctx, `
 		UPDATE accounts
-		SET password_hash = $2, updated_at = now()
+		SET password_hash = $2, credential_version = credential_version + 1, updated_at = now()
 		WHERE username = $1
 	`, username, passwordHash)
 	if err != nil {
@@ -361,7 +394,7 @@ func (r *IdentityRepository) UpdatePasswordHashAndRevokeSessions(ctx context.Con
 	var accountID string
 	err = tx.QueryRow(ctx, `
 		UPDATE accounts
-		SET password_hash = $2, updated_at = now()
+		SET password_hash = $2, credential_version = credential_version + 1, updated_at = now()
 		WHERE username = $1
 		RETURNING id::text
 	`, username, passwordHash).Scan(&accountID)

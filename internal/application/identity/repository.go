@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"time"
 
 	domainidentity "postlane/internal/domain/identity"
 )
@@ -21,6 +22,8 @@ type Repository interface {
 		displayName string,
 		passwordHash string,
 		role domainidentity.Role,
+		kind domainidentity.Kind,
+		messageTTL time.Duration,
 		localPart string,
 	) (domainidentity.Account, domainidentity.Address, error)
 

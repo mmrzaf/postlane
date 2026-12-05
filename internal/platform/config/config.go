@@ -100,8 +100,11 @@ type CatchAllConfig struct {
 }
 
 type SMTPConfig struct {
-	Inbound    SMTPInboundConfig
-	Submission SMTPSubmissionConfig
+	// DataMemoryBytes bounds the memory pinned by all in-flight SMTP messages
+	// across both listeners.
+	DataMemoryBytes int64
+	Inbound         SMTPInboundConfig
+	Submission      SMTPSubmissionConfig
 }
 
 type SMTPInboundConfig struct {
@@ -151,6 +154,9 @@ type OutboundConfig struct {
 	AccountMessageWindow   time.Duration
 	AccountRecipientRate   int
 	AccountRecipientWindow time.Duration
+	// Budgets for application accounts, over the same windows.
+	ApplicationMessageRate   int
+	ApplicationRecipientRate int
 }
 
 type DKIMConfig struct {
@@ -267,6 +273,16 @@ func Load() (Config, error) {
 	)
 	if err != nil {
 		return Config{}, err
+	}
+
+	cfg.SMTP.DataMemoryBytes, err = envInt64("POSTLANE_SMTP_DATA_MEMORY_BYTES", 256*1024*1024, 1024*1024, 1<<40)
+	if err != nil {
+		return Config{}, err
+	}
+	// Each message pins roughly three times its size while processed, so a
+	// budget below that could never accept a maximum-size message.
+	if minimum := 3 * cfg.Mail.MaxMessageBytes; cfg.SMTP.DataMemoryBytes < minimum {
+		return Config{}, fmt.Errorf("POSTLANE_SMTP_DATA_MEMORY_BYTES must be at least 3 x POSTLANE_MAX_MESSAGE_BYTES (%d)", minimum)
 	}
 
 	cfg.Storage.MailboxQuotaBytes, err = envInt64("POSTLANE_MAILBOX_QUOTA_BYTES", 5*1024*1024*1024, 128*1024*1024, 1<<60)
@@ -556,6 +572,14 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.Outbound.AccountMessageWindow, err = envDuration("POSTLANE_OUTBOUND_ACCOUNT_MESSAGE_WINDOW", time.Hour)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Outbound.ApplicationMessageRate, err = envInt("POSTLANE_OUTBOUND_APP_MESSAGE_RATE", 6000, 1, 10_000_000)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Outbound.ApplicationRecipientRate, err = envInt("POSTLANE_OUTBOUND_APP_RECIPIENT_RATE", 12000, 1, 50_000_000)
 	if err != nil {
 		return Config{}, err
 	}

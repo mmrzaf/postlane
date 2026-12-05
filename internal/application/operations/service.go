@@ -88,7 +88,7 @@ func (s *Service) ListQueue(ctx context.Context, filter QueueFilter) ([]QueueJob
 	filter.Status = strings.ToLower(strings.TrimSpace(filter.Status))
 	if filter.Status != "" {
 		switch filter.Status {
-		case "pending", "processing", "deferred", "delivered", "failed":
+		case "pending", "processing", "deferred", "delivered", "failed", "expired":
 		default:
 			return nil, fmt.Errorf("invalid delivery status %q", filter.Status)
 		}

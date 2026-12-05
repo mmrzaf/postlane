@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	domainidentity "postlane/internal/domain/identity"
 )
@@ -42,6 +43,8 @@ func (r *fakeRepo) CreateAccountWithAddress(
 	_ context.Context,
 	username, displayName, passwordHash string,
 	role domainidentity.Role,
+	_ domainidentity.Kind,
+	_ time.Duration,
 	localPart string,
 ) (domainidentity.Account, domainidentity.Address, error) {
 	r.createInput.username = username

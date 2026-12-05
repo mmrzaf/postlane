@@ -235,3 +235,15 @@ func TestLoadRejectsUnlimitedStorage(t *testing.T) {
 		t.Fatalf("Load() unlimited storage err=%v", err)
 	}
 }
+
+func TestLoadRejectsDataMemoryBudgetBelowThreeMaxMessages(t *testing.T) {
+	cleanConfigEnv(t)
+	t.Setenv("POSTLANE_DOMAIN", "example.com")
+	t.Setenv("POSTLANE_HOSTNAME", "mail.example.com")
+	t.Setenv("DATABASE_URL", "postgres://example/postlane?sslmode=verify-full")
+	t.Setenv("POSTLANE_MAX_MESSAGE_BYTES", "26214400")
+	t.Setenv("POSTLANE_SMTP_DATA_MEMORY_BYTES", "52428800") // 2x: a maximum-size message could never be admitted
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "POSTLANE_SMTP_DATA_MEMORY_BYTES") {
+		t.Fatalf("Load() error = %v, want data memory validation error", err)
+	}
+}

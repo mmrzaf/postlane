@@ -1,6 +1,7 @@
 package submission
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -303,5 +304,97 @@ func TestSharedAccountRecipientRateLimitCoversComposeAndRaw(t *testing.T) {
 		RawMessage: []byte("From: support@example.com\r\nTo: three@example.net\r\n\r\nbody\r\n"),
 	}); err != nil {
 		t.Fatalf("single remaining recipient should be allowed: %v", err)
+	}
+}
+
+func TestApplicationAccountsHaveTheirOwnLargerBudget(t *testing.T) {
+	repo := &testSubmissionRepo{}
+	parser := fixedParser{parsed: domainmail.Parsed{InternetMessageID: "<generated@example.com>", FromHeader: "support@example.com", TextBody: "body", Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "bob@example.net"}}}}
+	service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, parser, nil, Options{
+		Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20,
+		AccountMessageRate: 1, AccountMessageWindow: time.Hour, ApplicationMessageRate: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := func(application bool, id string) error {
+		_, err := service.SubmitRaw(context.Background(), RawInput{
+			AccountID: id, Application: application, EnvelopeSender: "support@example.com",
+			Recipients: []string{"bob@example.net"}, RawMessage: []byte("From: support@example.com\r\nTo: bob@example.net\r\nSubject: x\r\n\r\nbody\r\n"),
+		})
+		return err
+	}
+	if err := raw(false, "acct-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw(false, "acct-1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("second human submission = %v, want ErrRateLimited", err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := raw(true, "acct-1"); err != nil {
+			t.Fatalf("application submission %d: %v", i+1, err)
+		}
+	}
+	if err := raw(true, "acct-1"); !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("application budget is unbounded: %v", err)
+	}
+	// The pre-DATA check must not itself consume budget.
+	for range 2 {
+		if !service.MessageBudgetAvailable(true, "fresh") {
+			t.Fatal("availability check consumed the budget")
+		}
+	}
+	if service.MessageBudgetAvailable(true, "acct-1") {
+		t.Fatal("exhausted application account reported as having budget")
+	}
+}
+
+func TestComposeSubmissionKeyMakesTheMessageIDStableAndTheFingerprintContentBound(t *testing.T) {
+	newService := func() (*Service, *testSubmissionRepo, *recordingBuilder) {
+		repo := &testSubmissionRepo{}
+		builder := &recordingBuilder{}
+		parser := fixedParser{parsed: domainmail.Parsed{InternetMessageID: "<generated@example.com>", FromHeader: "support@example.com", TextBody: "body", Recipients: []domainmail.Recipient{{Type: domainmail.RecipientTo, Address: "bob@example.net"}}}}
+		service, err := NewService(testSenders{}, repo, externalOnlyRouter(), builder, parser, nil, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 20})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return service, repo, builder
+	}
+	input := ComposeInput{AccountID: "acct-1", From: "support@example.com", To: []string{"bob@example.net"}, Subject: "hi", TextBody: "body", SubmissionKey: "0123456789abcdef0123456789abcdef"}
+
+	service, repo, builder := newService()
+	if _, err := service.SubmitCompose(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+	firstID, firstPrint := builder.input.MessageID, append([]byte(nil), repo.stored.Fingerprint...)
+	if _, err := service.SubmitCompose(context.Background(), input); err != nil {
+		t.Fatal(err)
+	}
+	if builder.input.MessageID != firstID || !bytes.Equal(repo.stored.Fingerprint, firstPrint) || len(firstPrint) != 32 {
+		t.Fatalf("same form produced different identity: %q vs %q", firstID, builder.input.MessageID)
+	}
+
+	changed := input
+	changed.TextBody = "different"
+	if _, err := service.SubmitCompose(context.Background(), changed); err != nil {
+		t.Fatal(err)
+	}
+	if builder.input.MessageID != firstID || bytes.Equal(repo.stored.Fingerprint, firstPrint) {
+		t.Fatal("edited content must keep the Message-ID but change the fingerprint so storage can refuse it")
+	}
+
+	other := input
+	other.AccountID = "acct-2"
+	if id := idempotentMessageID("example.com", other.AccountID, other.SubmissionKey); id == firstID {
+		t.Fatal("two accounts with the same key share a Message-ID")
+	}
+
+	unkeyed := input
+	unkeyed.SubmissionKey = ""
+	if _, err := service.SubmitCompose(context.Background(), unkeyed); err != nil {
+		t.Fatal(err)
+	}
+	if builder.input.MessageID == firstID || len(repo.stored.Fingerprint) != 0 {
+		t.Fatal("a compose without a key must get a fresh Message-ID and no fingerprint")
 	}
 }

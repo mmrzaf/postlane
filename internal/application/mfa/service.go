@@ -20,6 +20,7 @@ var (
 	ErrNotEnabled     = errors.New("multi-factor authentication is not enabled")
 	ErrInvalidCode    = errors.New("invalid authenticator or recovery code")
 	ErrAlreadyEnabled = errors.New("multi-factor authentication is already enabled")
+	ErrSetupChanged   = errors.New("multi-factor setup changed while confirming; start again")
 )
 
 type Protector interface {
@@ -30,9 +31,18 @@ type Protector interface {
 type Repository interface {
 	Find(ctx context.Context, accountID string) (Record, error)
 	SavePending(ctx context.Context, accountID string, encryptedSecret []byte, now time.Time) error
-	Enable(ctx context.Context, accountID, keepSessionID string, recoveryHashes [][]byte, now time.Time) error
-	Disable(ctx context.Context, accountID string) error
+	// Enable activates the pending setup only while it still holds
+	// verifiedSecret, so a concurrent restart of setup cannot activate a secret
+	// the user never confirmed.
+	Enable(ctx context.Context, accountID, keepSessionID string, verifiedSecret []byte, verifiedStep int64, recoveryHashes [][]byte, now time.Time) error
+	// Disable removes MFA and revokes every web session in one transaction.
+	Disable(ctx context.Context, accountID string, now time.Time) error
+	// ReplaceRecoveryCodes swaps the whole set while MFA stays enabled.
+	ReplaceRecoveryCodes(ctx context.Context, accountID string, recoveryHashes [][]byte, now time.Time) error
 	ConsumeRecoveryCode(ctx context.Context, accountID string, hash []byte, now time.Time) (bool, error)
+	// AcceptTOTPStep atomically records step as used and reports false when that
+	// step or a later one was already accepted (RFC 6238 section 5.2).
+	AcceptTOTPStep(ctx context.Context, accountID string, step int64) (bool, error)
 }
 
 type Record struct {
@@ -123,28 +133,56 @@ func (s *Service) ConfirmSetup(ctx context.Context, accountID, keepSessionID, co
 	if err != nil {
 		return nil, err
 	}
+	if record.Enabled {
+		return nil, ErrAlreadyEnabled
+	}
 	secret, err := s.protector.Open(record.EncryptedSecret)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt TOTP secret: %w", err)
 	}
-	if !verifyTOTP(secret, code, s.now()) {
+	step, ok := matchTOTP(secret, code, s.now())
+	if !ok {
 		return nil, ErrInvalidCode
 	}
+	codes, hashes, err := newRecoveryCodeSet()
+	if err != nil {
+		return nil, err
+	}
+	// The code that proved the setup is recorded as used in the same
+	// transaction, so it cannot also work as a first login code.
+	if err := s.repo.Enable(ctx, accountID, keepSessionID, record.EncryptedSecret, step, hashes, s.now()); err != nil {
+		return nil, fmt.Errorf("enable MFA: %w", err)
+	}
+	return codes, nil
+}
+
+// RegenerateRecoveryCodes replaces every recovery code. The caller must have
+// verified the password and a current code first; the old set stops working
+// immediately, so a lost or leaked set can be retired.
+func (s *Service) RegenerateRecoveryCodes(ctx context.Context, accountID string) ([]string, error) {
+	codes, hashes, err := newRecoveryCodeSet()
+	if err != nil {
+		return nil, err
+	}
+	if err := s.repo.ReplaceRecoveryCodes(ctx, accountID, hashes, s.now()); err != nil {
+		return nil, fmt.Errorf("replace recovery codes: %w", err)
+	}
+	return codes, nil
+}
+
+func newRecoveryCodeSet() ([]string, [][]byte, error) {
 	codes := make([]string, 10)
 	hashes := make([][]byte, 10)
 	for i := range codes {
 		code, err := newRecoveryCode()
 		if err != nil {
-			return nil, fmt.Errorf("generate recovery code: %w", err)
+			return nil, nil, fmt.Errorf("generate recovery code: %w", err)
 		}
 		codes[i] = code
 		hash := recoveryHash(code)
 		hashes[i] = hash[:]
 	}
-	if err := s.repo.Enable(ctx, accountID, keepSessionID, hashes, s.now()); err != nil {
-		return nil, fmt.Errorf("enable MFA: %w", err)
-	}
-	return codes, nil
+	return codes, hashes, nil
 }
 
 func (s *Service) Verify(ctx context.Context, accountID, code string) (bool, error) {
@@ -159,8 +197,12 @@ func (s *Service) Verify(ctx context.Context, accountID, code string) (bool, err
 		return false, nil
 	}
 	secret, decryptErr := s.protector.Open(record.EncryptedSecret)
-	if decryptErr == nil && verifyTOTP(secret, code, s.now()) {
-		return true, nil
+	if decryptErr == nil {
+		if step, ok := matchTOTP(secret, code, s.now()); ok {
+			// A code is single-use. A replayed one fails closed and does not
+			// fall through to the recovery-code path.
+			return s.repo.AcceptTOTPStep(ctx, accountID, step)
+		}
 	}
 	// Recovery codes are independent of the encrypted TOTP secret, so a user
 	// can still recover if that secret row is damaged. The master key itself
@@ -180,20 +222,22 @@ func (s *Service) Verify(ctx context.Context, accountID, code string) (bool, err
 }
 
 func (s *Service) Disable(ctx context.Context, accountID string) error {
-	if err := s.repo.Disable(ctx, accountID); err != nil {
+	if err := s.repo.Disable(ctx, accountID, s.now()); err != nil {
 		return fmt.Errorf("disable MFA: %w", err)
 	}
 	return nil
 }
 
-func verifyTOTP(secret []byte, value string, now time.Time) bool {
+// matchTOTP returns the time step whose code matches, allowing one step of
+// clock drift either way.
+func matchTOTP(secret []byte, value string, now time.Time) (int64, bool) {
 	value = strings.TrimSpace(value)
 	if len(value) != 6 {
-		return false
+		return 0, false
 	}
 	for _, r := range value {
 		if r < '0' || r > '9' {
-			return false
+			return 0, false
 		}
 	}
 	counter := now.Unix() / 30
@@ -203,10 +247,10 @@ func verifyTOTP(secret []byte, value string, now time.Time) bool {
 			continue
 		}
 		if hmac.Equal([]byte(totpCode(secret, uint64(candidate))), []byte(value)) {
-			return true
+			return candidate, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 func totpCode(secret []byte, counter uint64) string {

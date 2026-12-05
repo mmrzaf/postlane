@@ -100,7 +100,7 @@ func (r *HousekeepingRepository) PurgeTerminalDeliveryJobsBefore(ctx context.Con
 	rows, err := tx.Query(ctx, `
 		SELECT id::text, message_id::text
 		FROM delivery_jobs
-		WHERE status IN ('delivered', 'failed')
+		WHERE status IN ('delivered', 'failed', 'expired')
 		  AND COALESCE(delivered_at, failed_at, updated_at) < $1
 		ORDER BY COALESCE(delivered_at, failed_at, updated_at), id
 		FOR UPDATE SKIP LOCKED

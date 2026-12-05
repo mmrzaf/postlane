@@ -1,21 +1,31 @@
--- Postlane production schema baseline.
---
--- This migration intentionally represents the final production schema directly.
--- It is for fresh installations only; do not use it to replace an already-applied
--- historical migration chain in an existing database.
+-- Postlane schema. Postlane has not been released, so this single file is the
+-- schema and is edited in place until the first release.
 
 CREATE TABLE accounts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     username TEXT NOT NULL UNIQUE,
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
+    -- Bumped when a password is set or reset and when MFA is enabled. Long-lived
+    -- protocol sessions (SMTP) present the version they authenticated with, so
+    -- these events end their authority. Hash upgrades do not bump it.
+    credential_version BIGINT NOT NULL DEFAULT 0,
     role TEXT NOT NULL DEFAULT 'user'
         CHECK (role IN ('admin', 'user')),
+    -- 'application' accounts are non-human senders for a business backend. They
+    -- never log in to webmail, authenticate over SMTP with revocable credentials
+    -- from app_credentials, and send at transactional priority.
+    kind TEXT NOT NULL DEFAULT 'user'
+        CHECK (kind IN ('user', 'application')),
+    -- How long a message from an application account stays worth delivering.
+    message_ttl_seconds INTEGER
+        CHECK (message_ttl_seconds IS NULL OR message_ttl_seconds BETWEEN 30 AND 604800),
     status TEXT NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'disabled')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 
+    CHECK (kind = 'application' OR message_ttl_seconds IS NULL),
     CHECK (username = lower(username)),
     CHECK (char_length(username) BETWEEN 1 AND 64),
     CHECK (char_length(display_name) BETWEEN 1 AND 200),
@@ -24,6 +34,26 @@ CREATE TABLE accounts (
 
 CREATE INDEX accounts_status_idx
     ON accounts (status);
+
+CREATE TABLE app_credentials (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    account_id UUID NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    -- Public lookup half of the credential token; the secret half is only stored
+    -- as a SHA-256 digest (the secret is 192 random bits, so no slow hash is needed).
+    key_id TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    secret_hash BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ,
+    revoked_at TIMESTAMPTZ,
+
+    CHECK (char_length(key_id) = 16),
+    CHECK (char_length(label) BETWEEN 1 AND 100),
+    CHECK (octet_length(secret_hash) = 32)
+);
+
+CREATE INDEX app_credentials_account_idx
+    ON app_credentials (account_id, created_at);
 
 CREATE TABLE addresses (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -66,6 +96,8 @@ CREATE TABLE account_mfa (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     enabled_at TIMESTAMPTZ,
+    -- Highest TOTP time step already accepted; a code is single-use (RFC 6238 5.2).
+    last_used_step BIGINT NOT NULL DEFAULT 0,
 
     CHECK (octet_length(totp_secret_ciphertext) BETWEEN 32 AND 512)
 );
@@ -110,6 +142,9 @@ CREATE TABLE messages (
     sent_at TIMESTAMPTZ,
     submitted_by_account_id UUID REFERENCES accounts(id) ON DELETE SET NULL,
     sender_address_id UUID REFERENCES addresses(id) ON DELETE SET NULL,
+    -- SHA-256 of what the client submitted (envelope + bytes, before signing). Lets a
+    -- resubmission be told apart from a different message that reuses a Message-ID.
+    submission_fingerprint BYTEA CHECK (submission_fingerprint IS NULL OR octet_length(submission_fingerprint) = 32),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     search_vector TSVECTOR
         GENERATED ALWAYS AS (
@@ -127,6 +162,14 @@ CREATE TABLE messages (
 
 CREATE INDEX messages_received_at_idx
     ON messages (received_at DESC);
+
+-- A submitting account's Message-ID names one outbound message. A backend that
+-- retries a submission after a timeout therefore cannot enqueue a duplicate.
+-- The unique index below is only safe with a fingerprint: a backend that reuses
+-- one Message-ID for different messages must get an error, not a silent "queued".
+CREATE UNIQUE INDEX messages_outbound_message_id_key
+    ON messages (submitted_by_account_id, internet_message_id)
+    WHERE direction = 'outbound' AND internet_message_id IS NOT NULL;
 
 CREATE INDEX messages_internet_message_id_idx
     ON messages (internet_message_id)
@@ -260,7 +303,11 @@ CREATE TABLE delivery_jobs (
     message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     recipient TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending'
-        CHECK (status IN ('pending', 'processing', 'deferred', 'delivered', 'failed')),
+        CHECK (status IN ('pending', 'processing', 'deferred', 'delivered', 'failed', 'expired')),
+    -- 0 = transactional (application accounts), 1 = ordinary mail. Claimed first.
+    priority SMALLINT NOT NULL DEFAULT 1 CHECK (priority IN (0, 1)),
+    -- After this instant delivery is pointless; the job ends as 'expired' without a bounce.
+    expires_at TIMESTAMPTZ,
     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
     retry_generation INTEGER NOT NULL DEFAULT 0 CHECK (retry_generation >= 0),
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -280,8 +327,12 @@ CREATE TABLE delivery_jobs (
 );
 
 CREATE INDEX delivery_jobs_due_idx
-    ON delivery_jobs (next_attempt_at, created_at)
+    ON delivery_jobs (priority, next_attempt_at, created_at)
     WHERE status IN ('pending', 'deferred');
+
+CREATE INDEX delivery_jobs_expiry_idx
+    ON delivery_jobs (expires_at)
+    WHERE expires_at IS NOT NULL AND status IN ('pending', 'deferred');
 
 CREATE INDEX delivery_jobs_expired_lease_idx
     ON delivery_jobs (lease_expires_at)
@@ -295,7 +346,7 @@ CREATE INDEX delivery_jobs_status_updated_idx
 
 CREATE INDEX delivery_jobs_terminal_retention_idx
     ON delivery_jobs (COALESCE(delivered_at, failed_at, updated_at), id)
-    WHERE status IN ('delivered', 'failed');
+    WHERE status IN ('delivered', 'failed', 'expired');
 
 CREATE TABLE delivery_attempts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

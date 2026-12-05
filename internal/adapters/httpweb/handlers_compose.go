@@ -1,11 +1,14 @@
 package httpweb
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/mail"
+	"regexp"
 	"strings"
 
 	"postlane/internal/application/mailbox"
@@ -34,6 +37,7 @@ type composePageData struct {
 	References         string
 	ForwardMessageID   string
 	ForwardAttachments []mailbox.AttachmentMeta
+	SubmissionKey      string
 	Error              string
 }
 
@@ -96,6 +100,9 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	data.InReplyTo = strings.TrimSpace(r.Form.Get("in_reply_to"))
 	data.References = strings.TrimSpace(r.Form.Get("references"))
 	data.ForwardMessageID = strings.TrimSpace(r.Form.Get("forward_message_id"))
+	if key := strings.TrimSpace(r.Form.Get("submission_key")); submissionKeyPattern.MatchString(key) {
+		data.SubmissionKey = key
+	}
 
 	attachments, err := readComposeAttachments(r, s.cfg.MaxMessageBytes)
 	if err != nil {
@@ -119,16 +126,17 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, err = s.submission.SubmitCompose(r.Context(), submission.ComposeInput{
-		AccountID:   session.Account.ID,
-		From:        data.From,
-		To:          []string{data.To},
-		CC:          []string{data.CC},
-		BCC:         []string{data.BCC},
-		Subject:     data.Subject,
-		TextBody:    data.Body,
-		Attachments: attachments,
-		InReplyTo:   data.InReplyTo,
-		References:  data.References,
+		AccountID:     session.Account.ID,
+		From:          data.From,
+		To:            []string{data.To},
+		CC:            []string{data.CC},
+		BCC:           []string{data.BCC},
+		Subject:       data.Subject,
+		TextBody:      data.Body,
+		Attachments:   attachments,
+		InReplyTo:     data.InReplyTo,
+		References:    data.References,
+		SubmissionKey: data.SubmissionKey,
 	})
 	if err != nil {
 		status := http.StatusBadRequest
@@ -143,6 +151,9 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			data.Error = "The encoded message is larger than the server limit."
 		case errors.Is(err, submission.ErrInvalidMessage):
 			data.Error = "The message contains invalid header data."
+		case errors.Is(err, submission.ErrMessageIDReused):
+			status = http.StatusConflict
+			data.Error = "This form was already sent. Open Compose again to write a new message."
 		case errors.Is(err, submission.ErrRateLimited):
 			status = http.StatusTooManyRequests
 			w.Header().Set("Retry-After", "300")
@@ -179,6 +190,11 @@ func (s *Server) newComposePageData(r *http.Request, accountID, username, displa
 		Title: "Compose", Domain: s.cfg.Domain, Username: username, DisplayName: displayName,
 		Counts: counts, Senders: senders,
 	}
+	key, err := newSubmissionKey()
+	if err != nil {
+		return composePageData{}, err
+	}
+	data.SubmissionKey = key
 	for _, sender := range senders {
 		if data.From == "" || sender.Default {
 			data.From = sender.Address
@@ -414,4 +430,14 @@ func nonemptyString(value, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+var submissionKeyPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func newSubmissionKey() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate submission key: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
 }

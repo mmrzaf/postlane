@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"postlane/internal/application/routing"
@@ -99,6 +101,11 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 	if err := validateOutboundStateTx(ctx, tx, stored); err != nil {
 		return submission.SubmitResult{}, err
 	}
+	if existing, found, err := r.findDuplicateTx(ctx, tx, stored); err != nil {
+		return submission.SubmitResult{}, err
+	} else if found {
+		return existing, nil
+	}
 
 	var messageDate any
 	if stored.Parsed.Date != nil {
@@ -117,11 +124,11 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		INSERT INTO messages (
 			trace_id, direction, internet_message_id, envelope_sender, from_header, reply_to_header,
 			subject, text_body, html_body, raw_message, size_bytes, storage_bytes, parse_error,
-			message_date, received_at, sent_at, submitted_by_account_id, sender_address_id
+			message_date, received_at, sent_at, submitted_by_account_id, sender_address_id, submission_fingerprint
 		)
 		VALUES (
 			$1, 'outbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10, $11, '',
-			$12, $13, $13, $14::uuid, $15::uuid
+			$12, $13, $13, $14::uuid, $15::uuid, $16
 		)
 		RETURNING id::text
 	`,
@@ -140,8 +147,24 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		stored.SubmittedAt,
 		stored.SubmitterAccountID,
 		stored.SenderAddressID,
+		nullableBytes(stored.Fingerprint),
 	).Scan(&messageID)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "messages_outbound_message_id_key" {
+			// A concurrent identical submission committed first.
+			_ = tx.Rollback(ctx)
+			again, beginErr := r.pool.Begin(ctx)
+			if beginErr != nil {
+				return submission.SubmitResult{}, fmt.Errorf("begin duplicate lookup: %w", beginErr)
+			}
+			defer func() { _ = again.Rollback(ctx) }()
+			if existing, found, lookupErr := r.findDuplicateTx(ctx, again, stored); lookupErr != nil {
+				return submission.SubmitResult{}, lookupErr
+			} else if found {
+				return existing, nil
+			}
+		}
 		return submission.SubmitResult{}, fmt.Errorf("insert outbound message: %w", err)
 	}
 
@@ -173,14 +196,20 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		}
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO mailbox_messages (
-			account_id, message_id, folder, delivery_address_id, envelope_recipient,
-			sender_address_id, is_read
-		)
-		VALUES ($1::uuid, $2::uuid, 'sent', NULL, NULL, $3::uuid, TRUE)
-	`, stored.SubmitterAccountID, messageID, stored.SenderAddressID); err != nil {
-		return submission.SubmitResult{}, fmt.Errorf("insert sent mailbox copy: %w", err)
+	// A person keeps a Sent copy. An application account has no mailbox anyone
+	// reads, so a copy would only consume its quota until the backend could no
+	// longer send; its record is the message row and the status API, which the
+	// retention job removes once delivery history is purged.
+	if !stored.SkipSentCopy {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO mailbox_messages (
+				account_id, message_id, folder, delivery_address_id, envelope_recipient,
+				sender_address_id, is_read
+			)
+			VALUES ($1::uuid, $2::uuid, 'sent', NULL, NULL, $3::uuid, TRUE)
+		`, stored.SubmitterAccountID, messageID, stored.SenderAddressID); err != nil {
+			return submission.SubmitResult{}, fmt.Errorf("insert sent mailbox copy: %w", err)
+		}
 	}
 
 	for _, delivery := range stored.LocalDeliveries {
@@ -200,16 +229,20 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 
 	recipients := append([]string(nil), stored.ExternalRecipients...)
 	sort.Slice(recipients, func(i, j int) bool { return strings.ToLower(recipients[i]) < strings.ToLower(recipients[j]) })
-	for _, recipient := range recipients {
+	if len(recipients) > 0 {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO delivery_jobs (message_id, recipient, status, next_attempt_at)
-			VALUES ($1::uuid, $2, 'pending', $3)
-		`, messageID, recipient, stored.SubmittedAt); err != nil {
-			return submission.SubmitResult{}, fmt.Errorf("insert delivery job: %w", err)
+			INSERT INTO delivery_jobs (message_id, recipient, status, next_attempt_at, priority, expires_at)
+			SELECT $1::uuid, recipient, 'pending', $3::timestamptz, $4, $5::timestamptz
+			FROM unnest($2::text[]) AS recipient
+		`, messageID, recipients, stored.SubmittedAt, stored.Priority, stored.ExpiresAt); err != nil {
+			return submission.SubmitResult{}, fmt.Errorf("insert delivery jobs: %w", err)
 		}
 	}
 
-	accountIDs := []string{stored.SubmitterAccountID}
+	var accountIDs []string
+	if !stored.SkipSentCopy {
+		accountIDs = append(accountIDs, stored.SubmitterAccountID)
+	}
 	for _, delivery := range stored.LocalDeliveries {
 		accountIDs = append(accountIDs, delivery.AccountID)
 	}
@@ -221,6 +254,34 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		return submission.SubmitResult{}, fmt.Errorf("commit outbound message: %w", err)
 	}
 	return submission.SubmitResult{MessageID: messageID, TraceID: stored.TraceID, RecipientCount: len(stored.EnvelopeRecipients)}, nil
+}
+
+// findDuplicateTx answers a resubmission with the original receipt. The same
+// Message-ID with a different fingerprint is refused instead: the sender is
+// reusing an identifier, and acknowledging it would drop the new message.
+func (r *SubmissionRepository) findDuplicateTx(ctx context.Context, tx pgx.Tx, stored submission.StoredMessage) (submission.SubmitResult, bool, error) {
+	if stored.Parsed.InternetMessageID == "" {
+		return submission.SubmitResult{}, false, nil
+	}
+	var result submission.SubmitResult
+	var fingerprint []byte
+	err := tx.QueryRow(ctx, `
+		SELECT m.id::text, m.trace_id, m.submission_fingerprint,
+		       (SELECT count(*) FROM message_recipients WHERE message_id = m.id AND recipient_type = 'envelope')
+		FROM messages m
+		WHERE m.direction = 'outbound' AND m.submitted_by_account_id = $1::uuid AND m.internet_message_id = $2
+	`, stored.SubmitterAccountID, stored.Parsed.InternetMessageID).Scan(&result.MessageID, &result.TraceID, &fingerprint, &result.RecipientCount)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return submission.SubmitResult{}, false, nil
+	}
+	if err != nil {
+		return submission.SubmitResult{}, false, fmt.Errorf("look up duplicate submission: %w", err)
+	}
+	if len(stored.Fingerprint) == 0 || !bytes.Equal(fingerprint, stored.Fingerprint) {
+		return submission.SubmitResult{}, false, submission.ErrMessageIDReused
+	}
+	result.Duplicate = true
+	return result, true, nil
 }
 
 type outboundAssignmentRequirement struct {
@@ -255,12 +316,13 @@ func validateOutboundStateTx(ctx context.Context, tx pgx.Tx, stored submission.S
 
 	for _, accountID := range sortedSet(accountIDs) {
 		var active bool
+		var credentialVersion int64
 		if err := tx.QueryRow(ctx, `
-			SELECT status = 'active'
+			SELECT status = 'active', credential_version
 			FROM accounts
 			WHERE id = $1::uuid
 			FOR SHARE
-		`, accountID).Scan(&active); err != nil {
+		`, accountID).Scan(&active, &credentialVersion); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				if accountID == stored.SubmitterAccountID {
 					return submission.ErrUnauthorizedSender
@@ -274,6 +336,22 @@ func validateOutboundStateTx(ctx context.Context, tx pgx.Tx, stored submission.S
 				return submission.ErrUnauthorizedSender
 			}
 			return routing.ErrRecipientUnavailable
+		}
+		if accountID == stored.SubmitterAccountID && stored.SubmitterAppCredentialID != "" {
+			var active bool
+			if err := tx.QueryRow(ctx, `
+				SELECT revoked_at IS NULL FROM app_credentials
+				WHERE id = $1::uuid AND account_id = $2::uuid
+				FOR SHARE
+			`, stored.SubmitterAppCredentialID, accountID).Scan(&active); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("check application credential: %w", err)
+			} else if err != nil || !active {
+				return submission.ErrCredentialRevoked
+			}
+		} else if accountID == stored.SubmitterAccountID && stored.SubmitterCredentialVersion != nil {
+			if err := requireCurrentProtocolCredentialTx(ctx, tx, accountID, credentialVersion, *stored.SubmitterCredentialVersion); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -338,6 +416,28 @@ func validateOutboundStateTx(ctx context.Context, tx pgx.Tx, stored submission.S
 	return nil
 }
 
+// requireCurrentProtocolCredentialTx ends the authority of an SMTP session
+// whose credential was reset, or whose account enabled MFA, after AUTH. The
+// account row is already share-locked, and MFA enablement takes the exclusive
+// row lock, so the check below cannot interleave with a concurrent change. It
+// is a separate statement on purpose: under READ COMMITTED each statement sees
+// a fresh snapshot, whereas a subquery in the locking statement would not.
+func requireCurrentProtocolCredentialTx(ctx context.Context, tx pgx.Tx, accountID string, current, authenticated int64) error {
+	if current != authenticated {
+		return submission.ErrCredentialRevoked
+	}
+	var mfaEnabled bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM account_mfa WHERE account_id = $1::uuid AND enabled_at IS NOT NULL)
+	`, accountID).Scan(&mfaEnabled); err != nil {
+		return fmt.Errorf("check submitter MFA state: %w", err)
+	}
+	if mfaEnabled {
+		return submission.ErrCredentialRevoked
+	}
+	return nil
+}
+
 func sortedSet(values map[string]struct{}) []string {
 	result := make([]string, 0, len(values))
 	for value := range values {
@@ -347,4 +447,11 @@ func sortedSet(values map[string]struct{}) []string {
 	}
 	sort.Strings(result)
 	return result
+}
+
+func nullableBytes(value []byte) any {
+	if len(value) == 0 {
+		return nil
+	}
+	return value
 }

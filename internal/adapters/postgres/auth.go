@@ -41,15 +41,8 @@ func (r *SessionRepository) CreateSession(ctx context.Context, session appauth.S
 		WHERE a.id = $1::uuid
 		  AND a.status = 'active'
 		  AND a.password_hash = $2
-		  AND (
-		        NOT EXISTS (
-		            SELECT 1 FROM account_mfa m
-		            WHERE m.account_id = a.id AND m.enabled_at IS NOT NULL
-		        )
-		        OR $3::boolean
-		      )
 		FOR UPDATE
-	`, session.Account.ID, authenticatedPasswordHash, secondFactorVerified).Scan(&lockedAccount); err != nil {
+	`, session.Account.ID, authenticatedPasswordHash).Scan(&lockedAccount); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// The account was disabled or its password changed after the caller
 			// verified credentials. Never create a post-reset session from stale
@@ -57,6 +50,22 @@ func (r *SessionRepository) CreateSession(ctx context.Context, session appauth.S
 			return appauth.ErrInvalidCredentials
 		}
 		return fmt.Errorf("lock authenticated account for web session: %w", err)
+	}
+
+	// The MFA state must be read by a statement that starts after the row lock
+	// is held. A subquery in the locking statement above would keep that
+	// statement's snapshot and miss an MFA enablement that committed while this
+	// transaction waited for the lock.
+	if !secondFactorVerified {
+		var mfaEnabled bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM account_mfa WHERE account_id = $1::uuid AND enabled_at IS NOT NULL)
+		`, session.Account.ID).Scan(&mfaEnabled); err != nil {
+			return fmt.Errorf("check account MFA state: %w", err)
+		}
+		if mfaEnabled {
+			return appauth.ErrInvalidCredentials
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `

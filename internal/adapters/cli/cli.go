@@ -80,7 +80,7 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 	case "version":
 		fmt.Fprintln(stdout, buildinfo.String())
 		return 0
-	case "migrate", "serve", "init", "admin", "account", "address", "queue", "diagnostics", "status", "dkim", "backup":
+	case "migrate", "serve", "init", "admin", "account", "app", "address", "queue", "diagnostics", "status", "dkim", "backup":
 		if err := deps.validate(args[0]); err != nil {
 			printError(stderr, err)
 			return 1
@@ -98,6 +98,8 @@ func Run(ctx context.Context, args []string, stdin *os.File, stdout, stderr io.W
 		return runAdmin(ctx, args[1:], stdin, stdout, stderr, deps)
 	case "account":
 		return runAccount(ctx, args[1:], stdin, stdout, stderr, deps)
+	case "app":
+		return runApp(ctx, args[1:], stdout, stderr, deps)
 	case "address":
 		return runAddress(ctx, args[1:], stdout, stderr, deps)
 	case "queue":
@@ -249,9 +251,9 @@ func runAccount(ctx context.Context, args []string, stdin *os.File, stdout, stde
 				return err
 			}
 			w := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(w, "USERNAME\tNAME\tROLE\tSTATUS")
+			fmt.Fprintln(w, "USERNAME\tNAME\tROLE\tKIND\tSTATUS")
 			for _, account := range accounts {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", account.Username, account.DisplayName, account.Role, account.Status)
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", account.Username, account.DisplayName, account.Role, account.Kind, account.Status)
 			}
 			return w.Flush()
 		})
@@ -305,11 +307,6 @@ func runAccount(ctx context.Context, args []string, stdin *os.File, stdout, stde
 			}
 			if err := rt.MFA.Disable(ctx, account.ID); err != nil {
 				return err
-			}
-			if rt.Auth != nil {
-				if err := rt.Auth.RevokeAccountSessions(ctx, account.ID); err != nil {
-					return err
-				}
 			}
 			fmt.Fprintf(stdout, "reset two-factor authentication and revoked web sessions for %s\n", account.Username)
 			return nil
@@ -777,6 +774,8 @@ Usage:
   postlane account disable USER
   postlane account password USER
   postlane account mfa-reset USER
+  postlane app create --username NAME --address ADDRESS [--name DISPLAY] [--ttl 10m]
+  postlane app credential create|list|revoke NAME ...
   postlane address add ADDRESS
   postlane address assign --account USER [--receive=true] [--send=true] [--default=false] ADDRESS
   postlane address unassign --account USER ADDRESS

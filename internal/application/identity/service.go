@@ -2,9 +2,12 @@ package identity
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"postlane/internal/domain/addressing"
@@ -67,7 +70,42 @@ func (s *Service) CreateAccount(ctx context.Context, input CreateAccountInput) (
 	if err != nil {
 		return domainidentity.Account{}, domainidentity.Address{}, err
 	}
-	return s.repo.CreateAccountWithAddress(ctx, validated.username, validated.displayName, validated.passwordHash, input.Role, validated.localPart)
+	return s.repo.CreateAccountWithAddress(ctx, validated.username, validated.displayName, validated.passwordHash, input.Role, domainidentity.KindUser, 0, validated.localPart)
+}
+
+type CreateApplicationInput struct {
+	Username    string
+	DisplayName string
+	// Address is the first sender address, for example noreply@example.com.
+	Address string
+	// MessageTTL is how long queued mail stays worth delivering; zero keeps the
+	// ordinary retry lifetime.
+	MessageTTL time.Duration
+}
+
+const (
+	minMessageTTL = 30 * time.Second
+	maxMessageTTL = 7 * 24 * time.Hour
+)
+
+// CreateApplicationAccount creates a non-human sender. It gets an unguessable
+// password nobody ever sees, so the only way in is an application credential.
+func (s *Service) CreateApplicationAccount(ctx context.Context, input CreateApplicationInput) (domainidentity.Account, domainidentity.Address, error) {
+	if input.MessageTTL != 0 && (input.MessageTTL < minMessageTTL || input.MessageTTL > maxMessageTTL) {
+		return domainidentity.Account{}, domainidentity.Address{}, fmt.Errorf("message TTL must be between %s and %s", minMessageTTL, maxMessageTTL)
+	}
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		return domainidentity.Account{}, domainidentity.Address{}, fmt.Errorf("generate unusable password: %w", err)
+	}
+	validated, err := s.validateCreateAccount(CreateAccountInput{
+		Username: input.Username, DisplayName: input.DisplayName, Address: input.Address,
+		Password: hex.EncodeToString(secret), Role: domainidentity.RoleUser,
+	})
+	if err != nil {
+		return domainidentity.Account{}, domainidentity.Address{}, err
+	}
+	return s.repo.CreateAccountWithAddress(ctx, validated.username, validated.displayName, validated.passwordHash, domainidentity.RoleUser, domainidentity.KindApplication, input.MessageTTL, validated.localPart)
 }
 
 func (s *Service) ListAccounts(ctx context.Context) ([]domainidentity.Account, error) {

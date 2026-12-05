@@ -38,7 +38,10 @@ func readCommand(reader *bufio.Reader, maxBytes int) (command, error) {
 	}, nil
 }
 
-func readData(reader *bufio.Reader, maxMessageBytes int64, maxLineBytes int) ([]byte, error) {
+// readData reads a dot-terminated message. grow, when set, is asked to cover
+// the buffered size before it grows and may refuse; the rest of the message is
+// then drained so the session stays in sync.
+func readData(reader *bufio.Reader, maxMessageBytes int64, maxLineBytes int, grow func(int64) bool) ([]byte, error) {
 	var output bytes.Buffer
 	if maxMessageBytes > 0 && maxMessageBytes < int64(^uint(0)>>1) {
 		capacity := int(maxMessageBytes)
@@ -50,6 +53,7 @@ func readData(reader *bufio.Reader, maxMessageBytes int64, maxLineBytes int) ([]
 
 	tooLarge := false
 	lineTooLong := false
+	noMemory := false
 
 	for {
 		line, overLimit, err := readLine(reader, maxLineBytes)
@@ -68,12 +72,17 @@ func readData(reader *bufio.Reader, maxMessageBytes int64, maxLineBytes int) ([]
 			line = line[1:]
 		}
 
-		if tooLarge || lineTooLong {
+		if tooLarge || lineTooLong || noMemory {
 			continue
 		}
 		needed := int64(len(line) + 2)
 		if int64(output.Len())+needed > maxMessageBytes {
 			tooLarge = true
+			continue
+		}
+		if grow != nil && !grow(int64(output.Len())+needed) {
+			noMemory = true
+			output = bytes.Buffer{}
 			continue
 		}
 		_, _ = output.Write(line)
@@ -85,6 +94,9 @@ func readData(reader *bufio.Reader, maxMessageBytes int64, maxLineBytes int) ([]
 	}
 	if tooLarge {
 		return nil, errDataTooLarge
+	}
+	if noMemory {
+		return nil, errDataNoMemory
 	}
 	return output.Bytes(), nil
 }

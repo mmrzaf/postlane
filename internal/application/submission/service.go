@@ -3,10 +3,12 @@ package submission
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/mail"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"postlane/internal/application/mailtrace"
 	"postlane/internal/application/routing"
 	"postlane/internal/domain/addressing"
+	domaindelivery "postlane/internal/domain/delivery"
 	domainmail "postlane/internal/domain/mail"
 )
 
@@ -25,6 +28,8 @@ type Service struct {
 	parser        MessageParser
 	signer        MessageSigner
 	messageRate   *abuse.KeyRateGate
+	appMessages   *abuse.KeyRateGate
+	appRecipients *abuse.KeyRateGate
 	recipientRate *abuse.KeyRateGate
 	domain        string
 	maxBytes      int64
@@ -40,6 +45,11 @@ type Options struct {
 	AccountMessageWindow   time.Duration
 	AccountRecipientRate   int
 	AccountRecipientWindow time.Duration
+	// Application accounts send machine-generated mail (OTP, receipts) and get
+	// their own, larger budgets over the same windows. They remain bounded so a
+	// looping backend cannot flood the queue.
+	ApplicationMessageRate   int
+	ApplicationRecipientRate int
 }
 
 func NewService(senders SenderAuthorizer, repo Repository, router RecipientRouter, builder MessageBuilder, parser MessageParser, signer MessageSigner, opts Options) (*Service, error) {
@@ -76,7 +86,22 @@ func NewService(senders SenderAuthorizer, repo Repository, router RecipientRoute
 	if err != nil {
 		return nil, fmt.Errorf("create outbound account recipient limiter: %w", err)
 	}
+	if opts.ApplicationMessageRate <= 0 {
+		opts.ApplicationMessageRate = 6000
+	}
+	if opts.ApplicationRecipientRate <= 0 {
+		opts.ApplicationRecipientRate = 12000
+	}
+	appMessages, err := abuse.NewKeyRateGate(opts.ApplicationMessageRate, opts.AccountMessageWindow)
+	if err != nil {
+		return nil, fmt.Errorf("create application message limiter: %w", err)
+	}
+	appRecipients, err := abuse.NewKeyRateGate(opts.ApplicationRecipientRate, opts.AccountRecipientWindow)
+	if err != nil {
+		return nil, fmt.Errorf("create application recipient limiter: %w", err)
+	}
 	return &Service{
+		appMessages: appMessages, appRecipients: appRecipients,
 		senders: senders, repo: repo, router: router, builder: builder, parser: parser, signer: signer, messageRate: messageRate, recipientRate: recipientRate,
 		domain: domain, maxBytes: opts.MaxBytes, maxRecipients: opts.MaxRecipients,
 		now: func() time.Time { return time.Now().UTC() },
@@ -159,8 +184,12 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	}
 
 	now := s.now()
-	messageID, err := newInternetMessageID(s.domain)
-	if err != nil {
+	var messageID string
+	var fingerprint []byte
+	if key := strings.TrimSpace(input.SubmissionKey); key != "" {
+		messageID = idempotentMessageID(s.domain, input.AccountID, key)
+		fingerprint = composeFingerprint(input, from, recipients)
+	} else if messageID, err = newInternetMessageID(s.domain); err != nil {
 		return SubmitResult{}, fmt.Errorf("generate message id: %w", err)
 	}
 	buildAttachments := make([]domainmail.BuildAttachment, 0, len(input.Attachments))
@@ -197,14 +226,48 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 		LocalDeliveries:    local,
 		HiddenRecipients:   append([]string(nil), bccEnvelope...),
 		SubmittedAt:        now,
+		Priority:           domaindelivery.PriorityStandard,
+		Fingerprint:        fingerprint,
 	})
+}
+
+// queuePolicy derives queue behaviour from the submitting account.
+func queuePolicy(input RawInput, now time.Time) (int, *time.Time) {
+	if !input.Application {
+		return domaindelivery.PriorityStandard, nil
+	}
+	if input.MessageTTL <= 0 {
+		return domaindelivery.PriorityTransactional, nil
+	}
+	expiry := now.Add(input.MessageTTL)
+	return domaindelivery.PriorityTransactional, &expiry
+}
+
+func (s *Service) messageGate(application bool) *abuse.KeyRateGate {
+	if application {
+		return s.appMessages
+	}
+	return s.messageRate
+}
+
+func (s *Service) recipientGate(application bool) *abuse.KeyRateGate {
+	if application {
+		return s.appRecipients
+	}
+	return s.recipientRate
+}
+
+// MessageBudgetAvailable lets a protocol adapter refuse an over-budget
+// submitter before receiving the message body. It does not charge the budget.
+func (s *Service) MessageBudgetAvailable(application bool, accountID string) bool {
+	return s.messageGate(application).Available(accountID)
 }
 
 func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, error) {
 	if strings.TrimSpace(input.AccountID) == "" {
 		return SubmitResult{}, ErrUnauthorizedSender
 	}
-	if err := s.messageRate.Allow(input.AccountID); err != nil {
+	if err := s.messageGate(input.Application).Allow(input.AccountID); err != nil {
 		return SubmitResult{}, ErrRateLimited
 	}
 	if int64(len(input.RawMessage)) > s.maxBytes {
@@ -225,7 +288,7 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	if len(recipients) > s.maxRecipients {
 		return SubmitResult{}, ErrTooManyRecipients
 	}
-	if err := s.recipientRate.AllowN(input.AccountID, len(recipients)); err != nil {
+	if err := s.recipientGate(input.Application).AllowN(input.AccountID, len(recipients)); err != nil {
 		return SubmitResult{}, ErrRateLimited
 	}
 
@@ -270,16 +333,23 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	if err != nil {
 		return SubmitResult{}, err
 	}
+	priority, expiry := queuePolicy(input, now)
 	return s.signAndStore(ctx, StoredMessage{
-		SubmitterAccountID: input.AccountID,
-		SenderAddressID:    senderID,
-		EnvelopeSender:     envelopeSender,
-		Parsed:             parsed,
-		RawMessage:         raw,
-		EnvelopeRecipients: recipients,
-		ExternalRecipients: external,
-		LocalDeliveries:    local,
-		SubmittedAt:        now,
+		SubmitterAccountID:         input.AccountID,
+		SubmitterCredentialVersion: input.CredentialVersion,
+		SubmitterAppCredentialID:   input.AppCredentialID,
+		SenderAddressID:            senderID,
+		EnvelopeSender:             envelopeSender,
+		Parsed:                     parsed,
+		RawMessage:                 raw,
+		EnvelopeRecipients:         recipients,
+		ExternalRecipients:         external,
+		LocalDeliveries:            local,
+		SubmittedAt:                now,
+		SkipSentCopy:               input.Application,
+		Priority:                   priority,
+		ExpiresAt:                  expiry,
+		Fingerprint:                submissionFingerprint(input.EnvelopeSender, recipients, input.RawMessage),
 	})
 }
 
@@ -387,12 +457,56 @@ func singleFromMailbox(fromHeader string) (string, error) {
 	return from, nil
 }
 
+// submissionFingerprint hashes exactly what the client sent, so a byte-identical
+// retry matches and any change to sender, recipients or content does not. It
+// uses the input before Postlane adds headers or a DKIM signature.
+func submissionFingerprint(sender string, recipients []string, raw []byte) []byte {
+	sorted := append([]string(nil), recipients...)
+	sort.Strings(sorted)
+	h := sha256.New()
+	fmt.Fprintf(h, "%d:%s\n%d\n", len(sender), sender, len(sorted))
+	for _, recipient := range sorted {
+		fmt.Fprintf(h, "%d:%s\n", len(recipient), recipient)
+	}
+	h.Write(raw)
+	return h.Sum(nil)
+}
+
 func newTraceID() (string, error) {
 	raw := make([]byte, 16)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
 	return "msg_" + hex.EncodeToString(raw), nil
+}
+
+// idempotentMessageID derives the Message-ID from the account and the form's
+// key, so a repeated submission maps to the same stored message. Including the
+// account keeps one user's key from ever colliding with another's.
+func idempotentMessageID(domain, accountID, key string) string {
+	sum := sha256.Sum256([]byte(accountID + "\x00" + key))
+	return "<" + hex.EncodeToString(sum[:16]) + "@" + domain + ">"
+}
+
+func composeFingerprint(input ComposeInput, from string, recipients []string) []byte {
+	h := sha256.New()
+	field := func(value string) { fmt.Fprintf(h, "%d:%s\n", len(value), value) }
+	field(from)
+	sorted := append([]string(nil), recipients...)
+	sort.Strings(sorted)
+	for _, recipient := range sorted {
+		field(recipient)
+	}
+	field(input.Subject)
+	field(input.TextBody)
+	field(input.InReplyTo)
+	field(input.References)
+	for _, attachment := range input.Attachments {
+		field(attachment.Filename)
+		field(attachment.ContentType)
+		h.Write(attachment.Content)
+	}
+	return h.Sum(nil)
 }
 
 func newInternetMessageID(domain string) (string, error) {

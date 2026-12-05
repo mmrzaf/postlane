@@ -68,6 +68,25 @@ func (g *KeyRateGate) AllowN(key string, count int) error {
 	return nil
 }
 
+// Available reports whether the identity currently has budget for one more
+// unit, without charging it. Protocol adapters use it to refuse work early;
+// the service that does the work remains the one that charges.
+func (g *KeyRateGate) Available(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	now := g.now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state := g.states[key]
+	if state == nil {
+		return true
+	}
+	probe := state.bucket
+	return takeTokens(&probe, now, g.rate, g.window, 1)
+}
+
 func (g *KeyRateGate) cleanupLocked(now time.Time) {
 	if len(g.states) <= 4096 {
 		return

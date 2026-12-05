@@ -7,7 +7,7 @@ COMMIT ?= $(shell git rev-parse --verify HEAD 2>/dev/null || printf unknown)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X postlane/internal/platform/buildinfo.Version=$(VERSION) -X postlane/internal/platform/buildinfo.Commit=$(COMMIT) -X postlane/internal/platform/buildinfo.BuiltAt=$(BUILD_DATE)
 
-.PHONY: all build fmt fmt-check mod-verify test test-race fuzz-smoke integration vet check clean migrate serve docker-build
+.PHONY: browser-test all build fmt fmt-check mod-verify test test-race fuzz-smoke integration vet check clean migrate serve docker-build
 
 all: check build
 
@@ -36,9 +36,16 @@ fuzz-smoke:
 	go test ./internal/adapters/smtp -run=^$$ -fuzz=FuzzParseSMTPPath -fuzztime=5s
 	go test ./internal/platform/mime -run=^$$ -fuzz=FuzzParser -fuzztime=5s
 	go test ./internal/adapters/httpweb -run=^$$ -fuzz=FuzzHTMLIsolation -fuzztime=5s
+	go test ./internal/application/auth -run=^$$ -fuzz=FuzzAppCredentialToken -fuzztime=5s
 
 integration:
 	TEST_DATABASE_URL='$(TEST_DATABASE_URL)' go test -race -tags=integration ./...
+
+# Real-browser check of message HTML isolation. POSTLANE_PLAYWRIGHT_DIR must
+# contain the playwright package (a node_modules directory); POSTLANE_CHROMIUM
+# may name a Chromium binary.
+browser-test:
+	go test -tags browser -run Browser -count=1 ./internal/adapters/httpweb
 
 vet:
 	go vet ./...

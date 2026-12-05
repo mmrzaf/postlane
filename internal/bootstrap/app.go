@@ -53,6 +53,7 @@ type App struct {
 	MFA             *mfa.Service
 	Submission      *submission.Service
 	Delivery        *appdelivery.Worker
+	Statuses        *appdelivery.StatusService
 	Housekeeping    *housekeeping.Service
 	Abuse           *abuse.Gate
 	CredentialAbuse *abuse.CredentialGate
@@ -116,6 +117,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	if err != nil {
 		return fail(fmt.Errorf("create authentication service: %w", err))
 	}
+	authService.WithAppCredentials(postgres.NewAppCredentialRepository(pool))
 
 	parser, err := mailmime.NewParser(cfg.Mail.MaxMessageBytes)
 	if err != nil {
@@ -202,6 +204,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		Domain: cfg.Mail.Domain, MaxBytes: cfg.Mail.MaxMessageBytes, MaxRecipients: cfg.SMTP.Submission.MaxRecipients,
 		AccountMessageRate: cfg.Outbound.AccountMessageRate, AccountMessageWindow: cfg.Outbound.AccountMessageWindow,
 		AccountRecipientRate: cfg.Outbound.AccountRecipientRate, AccountRecipientWindow: cfg.Outbound.AccountRecipientWindow,
+		ApplicationMessageRate: cfg.Outbound.ApplicationMessageRate, ApplicationRecipientRate: cfg.Outbound.ApplicationRecipientRate,
 	})
 	if err != nil {
 		return fail(fmt.Errorf("create submission service: %w", err))
@@ -222,6 +225,11 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		return fail(fmt.Errorf("create direct outbound transport: %w", err))
 	}
 
+	deliveryRepo := postgres.NewDeliveryRepository(pool, storageLimits)
+	statusService, err := appdelivery.NewStatusService(deliveryRepo)
+	if err != nil {
+		return fail(fmt.Errorf("create delivery status service: %w", err))
+	}
 	deliveryWorker, err := appdelivery.NewWorker(appdelivery.WorkerConfig{
 		Domain:       cfg.Mail.Domain,
 		Concurrency:  cfg.Outbound.Concurrency,
@@ -230,7 +238,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		Lease:        cfg.Outbound.Lease,
 		MaxAttempts:  cfg.Outbound.MaxAttempts,
 		MaxAge:       cfg.Outbound.MaxAge,
-	}, postgres.NewDeliveryRepository(pool, storageLimits), transport, builder, logger)
+	}, deliveryRepo, transport, builder, logger)
 	if err != nil {
 		return fail(fmt.Errorf("create delivery worker: %w", err))
 	}
@@ -276,7 +284,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	return &App{
 		Config: cfg, Logger: logger, DB: pool, Identity: identityService,
 		Auth: authService, Inbound: inboundService, Mailbox: mailboxService, MFA: mfaService,
-		Submission: submissionService, Delivery: deliveryWorker, Housekeeping: housekeepingService, Abuse: abuseGate, CredentialAbuse: credentialGate,
+		Submission: submissionService, Delivery: deliveryWorker, Statuses: statusService, Housekeeping: housekeepingService, Abuse: abuseGate, CredentialAbuse: credentialGate,
 		Operations: operationsService, Diagnostics: diagnosticsService, Metrics: metrics, Logs: logs,
 	}, nil
 }

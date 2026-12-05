@@ -151,9 +151,12 @@ func (r *MailboxRepository) GetMessage(ctx context.Context, accountID, mailboxID
         FROM message_recipients
         WHERE message_id = $1::uuid
           AND recipient_type <> 'envelope'
-          AND ($2 = 'sent' OR recipient_type <> 'bcc')
+          AND (recipient_type <> 'bcc' OR EXISTS (
+                SELECT 1 FROM messages m
+                WHERE m.id = message_recipients.message_id AND m.submitted_by_account_id = $2::uuid
+          ))
         ORDER BY created_at, id
-    `, result.MessageID, string(result.Folder))
+    `, result.MessageID, accountID)
 	if err != nil {
 		return mailbox.MessageDetail{}, fmt.Errorf("query message recipients: %w", err)
 	}
