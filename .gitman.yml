@@ -1,0 +1,58 @@
+# postlane on Gitman. Every run builds postlane:<version> on the host's
+# Docker: the tag for a v* tag, the commit for a branch.
+#
+# Ref rules: develop, main and v* tags need run and docker.
+image: docker:29-cli
+docker: true
+requires:
+  - golang:1.27-alpine
+  - alpine:3.24
+
+images:
+  postlane: {keep: 10}
+
+env:
+  DOCKER_BUILDKIT: "1"
+  GO_IMAGE: golang:1.27-alpine
+  RUNTIME_IMAGE: alpine:3.24
+  APK_MIRROR: https://linux-mirror.liara.ir/repository/alpine
+  GOPROXY: https://mirror.abrha.net/repository/go/,direct
+
+steps:
+  - name: build image
+    run: |
+      set -eu
+      image="postlane:$GITMAN_VERSION"
+      if [ "$GITMAN_REF_KIND" = tag ]; then
+        version="$GITMAN_REF"
+      else
+        version="dev+$GITMAN_VERSION"
+      fi
+      docker build \
+        --pull=false \
+        --build-arg GO_IMAGE="$GO_IMAGE" \
+        --build-arg RUNTIME_IMAGE="$RUNTIME_IMAGE" \
+        --build-arg APK_MIRROR="$APK_MIRROR" \
+        --build-arg GOPROXY="$GOPROXY" \
+        --build-arg VERSION="$version" \
+        --build-arg COMMIT="$GITMAN_COMMIT" \
+        --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --label "org.opencontainers.image.title=Postlane" \
+        --label "org.opencontainers.image.revision=$GITMAN_COMMIT" \
+        --label "org.opencontainers.image.ref.name=$GITMAN_VERSION" \
+        --label "org.opencontainers.image.version=$version" \
+        --tag "$image" \
+        .
+      echo "image=$image" >> "$GITMAN_SUMMARY"
+      echo "version=$version" >> "$GITMAN_SUMMARY"
+
+  - name: check image
+    run: |
+      set -eu
+      image="postlane:$GITMAN_VERSION"
+      docker run --rm "$image" version
+      label() {
+        docker image inspect -f "{{ index .Config.Labels \"org.opencontainers.image.$1\" }}" "$image"
+      }
+      test "$(label revision)" = "$GITMAN_COMMIT"
+      test "$(label ref.name)" = "$GITMAN_VERSION"
