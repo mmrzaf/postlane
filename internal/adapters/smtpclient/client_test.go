@@ -2,7 +2,9 @@ package smtpclient
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -250,5 +252,132 @@ func TestMTAStsPreTLSPermanentGreetingIsDeferred(t *testing.T) {
 	plain := classifyPreTLSHelloError("mx.example.net", resp, err, false)
 	if plain.Outcome != domaindelivery.OutcomePermanent {
 		t.Fatalf("ordinary SMTP pre-TLS outcome = %q, want permanent", plain.Outcome)
+	}
+}
+
+func TestSendRefusesLocallyWhenRemoteCannotAcceptMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		ext  map[string]string
+		raw  string
+		code int
+	}{
+		{"over advertised SIZE", map[string]string{"SIZE": "10"}, "Subject: this is longer than ten bytes\r\n\r\nbody", 552},
+		{"8-bit body without 8BITMIME", map[string]string{"SIZE": "0"}, "Subject: caf\xc3\xa9\r\n\r\nbody", 554},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &smtpClient{esmtp: true, ext: tc.ext}
+			resp, err := client.send("a@example.com", "b@example.net", []byte(tc.raw))
+			if err == nil || resp.code != tc.code {
+				t.Fatalf("code=%d err=%v, want local %d rejection", resp.code, err, tc.code)
+			}
+			if got := classifySMTPError("mx", resp, err).Outcome; got != domaindelivery.OutcomePermanent {
+				t.Fatalf("outcome = %v, want permanent", got)
+			}
+		})
+	}
+}
+
+func TestMailFromParametersFollowAdvertisedCapabilities(t *testing.T) {
+	run := func(ext map[string]string, raw string) string {
+		clientConn, serverConn := net.Pipe()
+		defer clientConn.Close()
+		defer serverConn.Close()
+		client := &smtpClient{
+			cfg:  clientConfig{commandTimeout: time.Second, dataTimeout: time.Second},
+			conn: clientConn, reader: bufio.NewReader(clientConn), writer: bufio.NewWriter(clientConn),
+			esmtp: ext != nil, ext: ext,
+		}
+		line := make(chan string, 1)
+		go func() {
+			l, _ := bufio.NewReader(serverConn).ReadString('\n')
+			line <- strings.TrimSpace(l)
+			_, _ = serverConn.Write([]byte("550 stop\r\n"))
+		}()
+		_, _ = client.send("a@example.com", "b@example.net", []byte(raw))
+		return <-line
+	}
+	if got := run(map[string]string{"SIZE": "1000", "8BITMIME": ""}, "x: caf\xc3\xa9\r\n\r\n"); got != "MAIL FROM:<a@example.com> SIZE=12 BODY=8BITMIME" {
+		t.Fatalf("advertised: %q", got)
+	}
+	if got := run(map[string]string{"STARTTLS": ""}, "x: y\r\n\r\n"); got != "MAIL FROM:<a@example.com>" {
+		t.Fatalf("ESMTP without SIZE must not send SIZE: %q", got)
+	}
+}
+
+func newPipeClient(ctx context.Context) (*smtpClient, net.Conn) {
+	clientConn, serverConn := net.Pipe()
+	client := &smtpClient{
+		cfg:  clientConfig{heloName: "mail.example.com", commandTimeout: time.Minute, dataTimeout: time.Minute},
+		conn: clientConn, reader: bufio.NewReader(clientConn), writer: bufio.NewWriter(clientConn), host: "mx.example.net",
+	}
+	client.watch(ctx, clientConn)
+	return client, serverConn
+}
+
+func TestCancellationInterruptsBlockedRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client, server := newPipeClient(ctx)
+	defer client.close()
+	defer server.Close()
+	go func() { _, _ = bufio.NewReader(server).ReadString('\n') }() // never replies
+
+	done := make(chan error, 1)
+	go func() { _, err := client.command(time.Minute, "NOOP"); done <- err }()
+	// The server has consumed the command, so the client is now blocked reading.
+	time.AfterFunc(50*time.Millisecond, cancel)
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("command succeeded despite cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked read was not interrupted by cancellation")
+	}
+}
+
+func TestCancellationBetweenCommandsIsNotLost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client, server := newPipeClient(ctx)
+	defer client.close()
+	defer server.Close()
+	cancel()
+	time.Sleep(20 * time.Millisecond) // let the watcher fire before the next command arms its deadline
+	if _, err := client.command(time.Minute, "NOOP"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("command after cancellation: err = %v, want context.Canceled", err)
+	}
+}
+
+func TestCancellationAfterDataTerminatorDoesNotAbandonFinalReply(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	client, server := newPipeClient(ctx)
+	defer client.close()
+	defer server.Close()
+	client.ext = map[string]string{}
+	go func() {
+		r := bufio.NewReader(server)
+		for _, reply := range []string{"250 ok", "250 ok", "354 go"} {
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+			_, _ = server.Write([]byte(reply + "\r\n"))
+		}
+		for { // consume the body through the terminator
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			if line == ".\r\n" {
+				break
+			}
+		}
+		cancel() // shutdown begins while the server is deciding
+		time.Sleep(100 * time.Millisecond)
+		_, _ = server.Write([]byte("250 2.0.0 queued\r\n"))
+	}()
+	resp, err := client.send("a@example.com", "b@example.net", []byte("Subject: x\r\n\r\nbody\r\n"))
+	if err != nil || resp.code != 250 {
+		t.Fatalf("final reply lost after DATA: code=%d err=%v", resp.code, err)
 	}
 }
