@@ -12,6 +12,8 @@ Postlane -- TCP/25 --------------------> remote MX hosts
 
 Postlane delivers external mail directly. There is no outbound smart-host mode.
 
+Deployment to a Docker host that already runs Traefik and a shared PostgreSQL, started by a version tag through Gitman, has its own runbook: [`deploy/README.md`](../deploy/README.md).
+
 ## 1. Prerequisites
 
 Before cutover, obtain:
