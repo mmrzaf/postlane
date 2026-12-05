@@ -121,7 +121,7 @@ Images are png, jpeg, gif, webp, ico or svg, detected from their content and rea
 Build/run the image with the production environment and generate a DKIM key to a protected temporary path or use the binary directly:
 
 ```bash
-postlane dkim generate --path ./dkim.pem --bits 2048
+postlane dkim generate --out ./dkim.pem --bits 2048
 ```
 
 Publish the printed TXT record at the selector name, then install the private key at `/opt/postlane/secrets/dkim.pem` as described above.

@@ -17,7 +17,7 @@ Nothing here is done by the pipeline, and several steps open the host to the int
        sudo install -d -o root -g root -m 0755 /srv/data/apps/postlane/brand
 
 3. **Certificate.** The key in `/srv/.secrets/tls/current` is `root:root 0600`, which the container user cannot read. Copy both files into `/srv/data/apps/postlane/tls` as `fullchain.pem` and `privkey.pem` (`root:postlane-secrets`, `0640`). Repeat the copy after each certificate renewal and run `docker compose restart postlane`, because the certificate is read at startup.
-4. **DKIM key.** Generate it with `postlane dkim generate --path ./dkim.pem --bits 2048` (see `docs/DEPLOYMENT.md` section 5), store it as `/srv/data/apps/postlane/secrets/dkim.pem` (`root:postlane-secrets`, `0640`) and publish the printed TXT record.
+4. **DKIM key.** Generate it with `postlane dkim generate --out ./dkim.pem --bits 2048` (see `docs/DEPLOYMENT.md` section 5), store it as `/srv/data/apps/postlane/secrets/dkim.pem` (`root:postlane-secrets`, `0640`) and publish the printed TXT record.
 5. **Database.** Create the role and database on the shared PostgreSQL with `db/init.sql` (usage is in its header). The schema needs no extensions.
 6. **`.env`.** Copy `.env.example` to `.env` (`chmod 600`) and set at least:
 
