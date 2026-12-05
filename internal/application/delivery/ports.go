@@ -14,6 +14,9 @@ type Repository interface {
 	LoadMessage(ctx context.Context, messageID string) (domaindelivery.Message, error)
 	FinishDelivered(ctx context.Context, job domaindelivery.Job, result domaindelivery.Result, finishedAt time.Time) error
 	FinishDeferred(ctx context.Context, job domaindelivery.Job, result domaindelivery.Result, nextAttempt time.Time, finishedAt time.Time) error
+	// ExpireDue ends queued jobs whose expiry has passed and reports how many.
+	ExpireDue(ctx context.Context, now time.Time) (int, error)
+	FinishExpired(ctx context.Context, job domaindelivery.Job, result domaindelivery.Result, finishedAt time.Time) error
 	FinishFailed(ctx context.Context, job domaindelivery.Job, result domaindelivery.Result, finishedAt time.Time) error
 	FinishFailedWithBounce(ctx context.Context, job domaindelivery.Job, result domaindelivery.Result, bounce LocalBounce, finishedAt time.Time) error
 }

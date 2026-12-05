@@ -17,6 +17,7 @@ import (
 
 	"postlane/internal/application/abuse"
 	appauth "postlane/internal/application/auth"
+	appdelivery "postlane/internal/application/delivery"
 	appdiagnostics "postlane/internal/application/diagnostics"
 	appidentity "postlane/internal/application/identity"
 	"postlane/internal/application/mailbox"
@@ -58,6 +59,7 @@ type Dependencies struct {
 	Operations  *operations.Service
 	Diagnostics *appdiagnostics.Service
 	Credentials *abuse.CredentialGate
+	Statuses    *appdelivery.StatusService
 	Metrics     Counter
 	Logger      *slog.Logger
 }
@@ -72,6 +74,9 @@ type Server struct {
 	operations  *operations.Service
 	diagnostics *appdiagnostics.Service
 	credentials *abuse.CredentialGate
+	statuses    *appdelivery.StatusService
+	apiFailures *abuse.CredentialGate
+	apiRate     *abuse.KeyRateGate
 	metrics     Counter
 	logger      *slog.Logger
 	templates   *template.Template
@@ -93,7 +98,7 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 	if strings.TrimSpace(cfg.Domain) == "" {
 		return nil, errors.New("mail domain is required")
 	}
-	if deps.Auth == nil || deps.Mailbox == nil || deps.Submission == nil || deps.Identity == nil || deps.MFA == nil || deps.Operations == nil || deps.Diagnostics == nil || deps.Credentials == nil || deps.Metrics == nil || deps.Logger == nil {
+	if deps.Auth == nil || deps.Mailbox == nil || deps.Submission == nil || deps.Identity == nil || deps.MFA == nil || deps.Operations == nil || deps.Diagnostics == nil || deps.Credentials == nil || deps.Statuses == nil || deps.Metrics == nil || deps.Logger == nil {
 		return nil, errors.New("http dependencies are required")
 	}
 	if cfg.MaxMessageBytes < 1024 {
@@ -109,6 +114,7 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 	templates, err := template.New("webmail").Funcs(template.FuncMap{
 		"formatTime":  func(v time.Time) string { return v.Local().Format("02 Jan 2006 15:04") },
 		"formatBytes": formatBytes,
+		"seconds":     func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) },
 		"initial": func(value string) string {
 			value = strings.TrimSpace(value)
 			if value == "" {
@@ -162,10 +168,25 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, fmt.Errorf("open static assets: %w", err)
 	}
 
+	// Status-API limiters are independent of the sign-in gate (see authenticateAPI).
+	apiFailures, err := abuse.NewCredentialGate(abuse.CredentialOptions{
+		SourceAttemptRate: 6000, SourceAttemptWindow: time.Minute,
+		AttemptRate: 6000, AttemptWindow: time.Minute,
+		FailureLimit: 20, FailureWindow: 5 * time.Minute, BlockDuration: 5 * time.Minute,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create api failure gate: %w", err)
+	}
+	apiRate, err := abuse.NewKeyRateGate(1200, time.Minute)
+	if err != nil {
+		return nil, fmt.Errorf("create api rate gate: %w", err)
+	}
+
 	return &Server{
+		apiFailures: apiFailures, apiRate: apiRate,
 		cfg: cfg, auth: deps.Auth, mailbox: deps.Mailbox, submission: deps.Submission,
 		identity: deps.Identity, mfa: deps.MFA, operations: deps.Operations, diagnostics: deps.Diagnostics,
-		credentials: deps.Credentials, metrics: deps.Metrics, logger: deps.Logger,
+		credentials: deps.Credentials, statuses: deps.Statuses, metrics: deps.Metrics, logger: deps.Logger,
 		templates: templates, static: http.FileServer(http.FS(staticFS)),
 	}, nil
 }
@@ -214,6 +235,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /readyz", s.handleReady)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	mux.HandleFunc("GET /api/v1/messages/{trace}", s.handleAPIMessageStatus)
+	mux.HandleFunc("GET /api/v1/messages", s.handleAPIMessageLookup)
 	mux.HandleFunc("GET /login", s.handleLoginPage)
 	mux.Handle("POST /login", s.csrf(http.HandlerFunc(s.handleLogin)))
 
@@ -235,6 +258,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("POST /settings/password", s.requireSession(s.csrf(http.HandlerFunc(s.handleChangePassword))))
 	mux.Handle("POST /settings/mfa/setup", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFASetup))))
 	mux.Handle("POST /settings/mfa/confirm", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFAConfirm))))
+	mux.Handle("POST /settings/mfa/recovery", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFARecoveryRegenerate))))
 	mux.Handle("POST /settings/mfa/disable", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFADisable))))
 	mux.Handle("POST /settings/sessions/revoke-all", s.requireSession(s.csrf(http.HandlerFunc(s.handleRevokeAllSessions))))
 	mux.Handle("POST /settings/sessions/{id}/revoke", s.requireSession(s.csrf(http.HandlerFunc(s.handleRevokeSession))))

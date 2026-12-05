@@ -72,6 +72,9 @@ func NewWorker(cfg WorkerConfig, repo Repository, transport Transport, bounces B
 	}, nil
 }
 
+// Run claims due jobs whenever a delivery slot is free. Slots are independent,
+// so a few connections stuck on a dead remote host never delay jobs that were
+// submitted later, which matters most for time-sensitive messages.
 func (w *Worker) Run(ctx context.Context) error {
 	lastRecovery := w.now()
 	if err := w.repo.RecoverExpired(ctx, lastRecovery); err != nil {
@@ -81,8 +84,14 @@ func (w *Worker) Run(ctx context.Context) error {
 	if recoveryEvery > time.Minute {
 		recoveryEvery = time.Minute
 	}
+	var lastExpiry time.Time
 	ticker := time.NewTicker(w.cfg.PollInterval)
 	defer ticker.Stop()
+
+	slots := make(chan struct{}, w.cfg.Concurrency)
+	released := make(chan struct{}, 1)
+	var inflight sync.WaitGroup
+	defer inflight.Wait()
 
 	for {
 		now := w.now()
@@ -93,55 +102,53 @@ func (w *Worker) Run(ctx context.Context) error {
 				lastRecovery = now
 			}
 		}
-		worked, err := w.runBatch(ctx)
-		if err != nil {
-			w.logger.Error("delivery batch failed", "error", err)
+		// Expiry needs poll-interval precision, not one UPDATE per freed slot.
+		if ctx.Err() == nil && now.Sub(lastExpiry) >= w.cfg.PollInterval {
+			lastExpiry = now
+			if expired, err := w.repo.ExpireDue(ctx, now); err != nil {
+				w.logger.Error("expire delivery jobs", "error", err)
+			} else if expired > 0 {
+				w.logger.Warn("queued messages expired before delivery", "count", expired)
+			}
+		}
+
+		claimed := 0
+		if free := cap(slots) - len(slots); free > 0 {
+			limit := min(free, w.cfg.BatchSize)
+			jobs, err := w.repo.ClaimDue(ctx, w.workerID, w.now(), limit, w.cfg.Lease)
+			if err != nil {
+				w.logger.Error("claim delivery jobs", "error", err)
+			}
+			claimed = len(jobs)
+			for _, job := range jobs {
+				slots <- struct{}{} // never blocks: at most `free` jobs were claimed
+				inflight.Add(1)
+				go func() {
+					defer inflight.Done()
+					defer func() {
+						<-slots
+						select {
+						case released <- struct{}{}:
+						default:
+						}
+					}()
+					w.processSafely(ctx, job)
+				}()
+			}
 		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		if worked {
-			continue
+		if claimed > 0 && len(slots) < cap(slots) {
+			continue // more capacity and probably more due work
 		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-released:
 		case <-ticker.C:
 		}
 	}
-}
-
-func (w *Worker) runBatch(ctx context.Context) (bool, error) {
-	claimLimit := w.cfg.BatchSize
-	if claimLimit > w.cfg.Concurrency {
-		claimLimit = w.cfg.Concurrency
-	}
-	jobs, err := w.repo.ClaimDue(ctx, w.workerID, w.now(), claimLimit, w.cfg.Lease)
-	if err != nil {
-		return false, fmt.Errorf("claim delivery jobs: %w", err)
-	}
-	if len(jobs) == 0 {
-		return false, nil
-	}
-
-	sem := make(chan struct{}, w.cfg.Concurrency)
-	var wg sync.WaitGroup
-	for _, job := range jobs {
-		job := job
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			return true, nil
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			w.processSafely(ctx, job)
-		}()
-	}
-	wg.Wait()
-	return true, nil
 }
 
 func (w *Worker) processSafely(ctx context.Context, job domaindelivery.Job) {
@@ -219,7 +226,14 @@ func (w *Worker) maintainLease(ctx context.Context, job domaindelivery.Job) erro
 	}
 }
 
+const finishTimeout = 15 * time.Second
+
 func (w *Worker) finish(ctx context.Context, job domaindelivery.Job, message domaindelivery.Message, result domaindelivery.Result) {
+	// The outcome of a remote attempt must be recorded even when the worker is
+	// shutting down. Otherwise a delivered message keeps its lease, expires, and
+	// is sent a second time after the restart.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishTimeout)
+	defer cancel()
 	now := w.now()
 	if result.Outcome == "" {
 		result.Outcome = domaindelivery.OutcomeTemporary
@@ -256,6 +270,16 @@ func (w *Worker) finish(ctx context.Context, job domaindelivery.Job, message dom
 			return
 		}
 		next := now.Add(w.retryJitter(retryBaseDelay(job.Attempt)))
+		if !job.ExpiresAt.IsZero() && !next.Before(job.ExpiresAt) {
+			// The next retry would land after the message stopped being useful.
+			result.Response = strings.TrimSpace(result.Response + "; message expired before it could be delivered")
+			if err := w.repo.FinishExpired(ctx, job, result, now); err != nil {
+				w.logger.Error("record expired delivery", "job_id", job.ID, "error", err)
+				return
+			}
+			w.logger.Warn("message expired before delivery", "job_id", job.ID, "recipient", job.Recipient, "attempt", job.Attempt)
+			return
+		}
 		if err := w.repo.FinishDeferred(ctx, job, result, next, now); err != nil {
 			w.logger.Error("defer delivery", "job_id", job.ID, "error", err)
 			return
@@ -267,9 +291,9 @@ func (w *Worker) finish(ctx context.Context, job domaindelivery.Job, message dom
 func (w *Worker) failWithBounce(ctx context.Context, job domaindelivery.Job, message domaindelivery.Message, result domaindelivery.Result, now time.Time) {
 	// A null reverse-path exists specifically so delivery-status notifications
 	// and other automatic responses cannot themselves trigger another bounce.
-	if strings.TrimSpace(message.EnvelopeSender) == "" {
+	if strings.TrimSpace(message.EnvelopeSender) == "" || message.SuppressBounce {
 		if err := w.repo.FinishFailed(ctx, job, result, now); err != nil {
-			w.logger.Error("record permanent delivery failure for null reverse-path", "job_id", job.ID, "error", err)
+			w.logger.Error("record permanent delivery failure without bounce", "job_id", job.ID, "error", err)
 			return
 		}
 		w.logger.Warn("message delivery failed permanently without bounce", "job_id", job.ID, "recipient", job.Recipient, "attempt", job.Attempt, "smtp_code", result.SMTPCode, "response", result.Response)

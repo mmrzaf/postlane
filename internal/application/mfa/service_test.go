@@ -21,6 +21,7 @@ func (mfaProtectorFake) Open(v []byte) ([]byte, error) {
 type mfaRepoFake struct {
 	record   Record
 	recovery [][]byte
+	lastStep int64
 }
 
 func (r *mfaRepoFake) Find(context.Context, string) (Record, error) {
@@ -33,17 +34,33 @@ func (r *mfaRepoFake) SavePending(_ context.Context, _ string, secret []byte, no
 	r.record = Record{EncryptedSecret: append([]byte(nil), secret...), CreatedAt: now}
 	return nil
 }
-func (r *mfaRepoFake) Enable(_ context.Context, _, _ string, hashes [][]byte, now time.Time) error {
+func (r *mfaRepoFake) Enable(_ context.Context, _, _ string, _ []byte, step int64, hashes [][]byte, now time.Time) error {
+	r.lastStep = step
 	r.record.Enabled = true
 	r.record.EnabledAt = &now
 	r.record.RecoveryLeft = len(hashes)
 	r.recovery = hashes
 	return nil
 }
-func (r *mfaRepoFake) Disable(context.Context, string) error {
+func (r *mfaRepoFake) Disable(context.Context, string, time.Time) error {
 	r.record = Record{}
 	r.recovery = nil
 	return nil
+}
+func (r *mfaRepoFake) ReplaceRecoveryCodes(_ context.Context, _ string, hashes [][]byte, _ time.Time) error {
+	if !r.record.Enabled {
+		return ErrNotEnabled
+	}
+	r.recovery = hashes
+	r.record.RecoveryLeft = len(hashes)
+	return nil
+}
+func (r *mfaRepoFake) AcceptTOTPStep(_ context.Context, _ string, step int64) (bool, error) {
+	if step <= r.lastStep {
+		return false, nil
+	}
+	r.lastStep = step
+	return true, nil
 }
 func (r *mfaRepoFake) ConsumeRecoveryCode(_ context.Context, _ string, hash []byte, _ time.Time) (bool, error) {
 	for i, v := range r.recovery {
@@ -80,9 +97,16 @@ func TestSetupVerifyAndRecovery(t *testing.T) {
 	if len(recovery) != 10 {
 		t.Fatalf("recovery=%d", len(recovery))
 	}
-	ok, err := s.Verify(context.Background(), "a1", code)
+	if ok, err := s.Verify(context.Background(), "a1", code); err != nil || ok {
+		t.Fatalf("the code that confirmed setup was accepted again at login: ok=%v err=%v", ok, err)
+	}
+	next := totpCode(secret, uint64(now.Unix()/30)+1)
+	ok, err := s.Verify(context.Background(), "a1", next)
 	if err != nil || !ok {
 		t.Fatalf("verify=%v err=%v", ok, err)
+	}
+	if ok, err := s.Verify(context.Background(), "a1", next); err != nil || ok {
+		t.Fatalf("replayed TOTP code accepted: ok=%v err=%v", ok, err)
 	}
 	ok, err = s.Verify(context.Background(), "a1", recovery[0])
 	if err != nil || !ok {
@@ -92,16 +116,37 @@ func TestSetupVerifyAndRecovery(t *testing.T) {
 	if ok {
 		t.Fatal("recovery code was reusable")
 	}
+
+	fresh, err := s.RegenerateRecoveryCodes(context.Background(), "a1")
+	if err != nil || len(fresh) != 10 {
+		t.Fatalf("regenerate = %d codes, %v", len(fresh), err)
+	}
+	if ok, _ := s.Verify(context.Background(), "a1", recovery[1]); ok {
+		t.Fatal("a code from the replaced set still works")
+	}
+	if ok, err := s.Verify(context.Background(), "a1", fresh[0]); err != nil || !ok {
+		t.Fatalf("new recovery code rejected: ok=%v err=%v", ok, err)
+	}
+}
+
+func TestRegenerateRecoveryCodesRequiresEnabledMFA(t *testing.T) {
+	s, err := NewService(&mfaRepoFake{}, mfaProtectorFake{}, "Postlane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RegenerateRecoveryCodes(context.Background(), "a1"); !errors.Is(err, ErrNotEnabled) {
+		t.Fatalf("err = %v, want ErrNotEnabled", err)
+	}
 }
 
 func TestTOTPWindow(t *testing.T) {
 	secret := []byte("12345678901234567890")
 	at := time.Unix(59, 0).UTC()
 	code := totpCode(secret, uint64(at.Unix()/30))
-	if !verifyTOTP(secret, code, at.Add(30*time.Second)) {
+	if _, ok := matchTOTP(secret, code, at.Add(30*time.Second)); !ok {
 		t.Fatal("expected adjacent-window code to verify")
 	}
-	if verifyTOTP(secret, code, at.Add(90*time.Second)) {
+	if _, ok := matchTOTP(secret, code, at.Add(90*time.Second)); ok {
 		t.Fatal("code verified outside allowed window")
 	}
 }

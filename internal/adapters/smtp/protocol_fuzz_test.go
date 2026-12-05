@@ -25,7 +25,7 @@ func FuzzReadDataBounded(f *testing.F) {
 			t.Skip()
 		}
 		wire := append(append([]byte(nil), input...), []byte("\r\n.\r\n")...)
-		out, _ := readData(bufio.NewReaderSize(bytes.NewReader(wire), 64), 4096, 1024)
+		out, _ := readData(bufio.NewReaderSize(bytes.NewReader(wire), 64), 4096, 1024, nil)
 		if len(out) > 4096 {
 			t.Fatalf("output exceeded configured limit: %d", len(out))
 		}

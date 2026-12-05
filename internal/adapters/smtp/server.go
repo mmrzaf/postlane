@@ -54,6 +54,8 @@ type Config struct {
 	TLSKeyFile       string
 	TrafficGate      TrafficGate
 	Metrics          Counter
+	// Memory is the global DATA budget shared with the submission listener.
+	Memory *MemoryBudget
 }
 
 type Server struct {
@@ -83,6 +85,9 @@ func NewServer(cfg Config, handler Handler, logger *slog.Logger) (*Server, error
 	}
 	if cfg.IdleTimeout <= 0 || cfg.CommandTimeout <= 0 || cfg.DataTimeout <= 0 {
 		return nil, fmt.Errorf("SMTP timeouts must be positive")
+	}
+	if cfg.Memory == nil {
+		return nil, fmt.Errorf("SMTP memory budget is required")
 	}
 
 	server := &Server{cfg: cfg, handler: handler, logger: logger, traffic: cfg.TrafficGate, metrics: cfg.Metrics}
@@ -329,16 +334,41 @@ func (s *Server) handleConnection(ctx context.Context, initialConn net.Conn) {
 					continue
 				}
 			}
+			// A declared SIZE is reserved in full before the client uploads
+			// anything. Growing reservations chunk by chunk lets many clients
+			// each hold part of the budget and starve one another.
+			lease := s.cfg.Memory.NewLease()
+			if state.declaredSize > 0 && !lease.Grow(state.declaredSize) {
+				state.resetTransaction()
+				if s.metrics != nil {
+					s.metrics.Inc("smtp_data_memory_rejected_total")
+				}
+				if s.reply(conn, writer, 451, "4.3.1 Insufficient system resources; try again later") != nil {
+					return
+				}
+				continue
+			}
 			if s.reply(conn, writer, 354, "End data with <CRLF>.<CRLF>") != nil {
+				lease.Release()
 				return
 			}
 			if err := conn.SetReadDeadline(time.Now().Add(s.cfg.DataTimeout)); err != nil {
+				lease.Release()
 				return
 			}
-			raw, err := readData(reader, s.cfg.MaxMessageBytes, s.cfg.MaxDataLineBytes)
+			raw, err := readData(reader, s.cfg.MaxMessageBytes, s.cfg.MaxDataLineBytes, lease.Grow)
 			if err != nil {
+				lease.Release()
 				state.resetTransaction()
 				switch {
+				case errors.Is(err, errDataNoMemory):
+					if s.metrics != nil {
+						s.metrics.Inc("smtp_data_memory_rejected_total")
+					}
+					if s.reply(conn, writer, 451, "4.3.1 Insufficient system resources; try again later") != nil {
+						return
+					}
+					continue
 				case errors.Is(err, errDataTooLarge):
 					if s.reply(conn, writer, 552, "5.3.4 Message size exceeds fixed maximum message size") != nil {
 						return
@@ -368,6 +398,7 @@ func (s *Server) handleConnection(ctx context.Context, initialConn net.Conn) {
 			callCtx, cancel := context.WithTimeout(ctx, s.cfg.CommandTimeout)
 			result, acceptErr := s.handler.Accept(callCtx, input)
 			cancel()
+			lease.Release()
 			state.resetTransaction()
 			if acceptErr != nil {
 				code, text := acceptErrorReply(acceptErr)

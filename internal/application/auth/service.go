@@ -12,6 +12,7 @@ import (
 	"postlane/internal/domain/addressing"
 	"postlane/internal/domain/identifier"
 	domainidentity "postlane/internal/domain/identity"
+	"postlane/internal/domain/textutil"
 )
 
 var (
@@ -58,6 +59,16 @@ type SessionRecord struct {
 	ExpiresAt  time.Time
 }
 
+// ProtocolIdentity is the result of a successful non-HTTP authentication.
+type ProtocolIdentity struct {
+	Account domainidentity.Account
+	// CredentialVersion is the account credential version that was verified.
+	CredentialVersion int64
+	// AppCredentialID is set when an application credential authenticated the
+	// session; it is then what must stay valid, not the account's version.
+	AppCredentialID string
+}
+
 type LoginResult struct {
 	Account             domainidentity.Account
 	SessionToken        string
@@ -73,6 +84,7 @@ type Service struct {
 	dummyHash    string
 	sessionTTL   time.Duration
 	now          func() time.Time
+	appCreds     AppCredentialRepository
 }
 
 func NewService(credentials CredentialRepository, sessions SessionRepository, passwords PasswordVerifier, secondFactor SecondFactorVerifier, sessionTTL time.Duration) (*Service, error) {
@@ -136,7 +148,9 @@ func (s *Service) authenticateCredentials(ctx context.Context, username, passwor
 		}
 		return domainidentity.Credentials{}, false, fmt.Errorf("verify stored password hash: %w", err)
 	}
-	if !ok || credentials.Account.Status != domainidentity.StatusActive {
+	// Application accounts have no usable password; they authenticate only
+	// through application credentials over SMTP.
+	if !ok || credentials.Account.Status != domainidentity.StatusActive || credentials.Account.Kind == domainidentity.KindApplication {
 		return domainidentity.Credentials{}, false, ErrInvalidCredentials
 	}
 	return credentials, s.passwords.NeedsRehash(credentials.PasswordHash), nil
@@ -183,8 +197,8 @@ func (s *Service) Login(ctx context.Context, username, password, secondFactorCod
 	if err := s.sessions.CreateSession(ctx, SessionRecord{
 		Account:    account,
 		TokenHash:  hash,
-		UserAgent:  truncate(userAgent, 512),
-		RemoteIP:   truncate(remoteIP, 64),
+		UserAgent:  textutil.StorableText(userAgent, 512),
+		RemoteIP:   textutil.StorableText(remoteIP, 64),
 		CreatedAt:  now,
 		LastSeenAt: now,
 		ExpiresAt:  expiresAt,
@@ -290,13 +304,6 @@ func tokenHash(token string) ([]byte, error) {
 	return sum[:], nil
 }
 
-func truncate(value string, max int) string {
-	if len(value) <= max {
-		return value
-	}
-	return value[:max]
-}
-
 type passwordCapacityError interface {
 	PasswordCapacityExceeded() bool
 }
@@ -314,18 +321,27 @@ var ErrSessionNotFound = errors.New("session not found")
 // AuthenticateProtocol verifies credentials for non-HTTP protocol adapters
 // such as SMTP submission. It performs the same opportunistic password-hash
 // upgrade as web login without creating a web session.
-func (s *Service) AuthenticateProtocol(ctx context.Context, username, password string) (domainidentity.Account, error) {
+//
+// The returned ProtocolIdentity carries the verified credential version.
+// Long-lived protocol sessions must present it with every privileged operation
+// so a password reset or MFA enablement ends their authority immediately.
+func (s *Service) AuthenticateProtocol(ctx context.Context, username, password string) (ProtocolIdentity, error) {
+	if identity, ok, err := s.authenticateAppCredential(ctx, username, password); err != nil {
+		return ProtocolIdentity{}, err
+	} else if ok {
+		return identity, nil
+	}
 	credentials, needsRehash, err := s.authenticateCredentials(ctx, username, password)
 	if err != nil {
-		return domainidentity.Account{}, err
+		return ProtocolIdentity{}, err
 	}
 	if s.secondFactor != nil {
 		enabled, factorErr := s.secondFactor.Enabled(ctx, credentials.Account.ID)
 		if factorErr != nil {
-			return domainidentity.Account{}, fmt.Errorf("check protocol multi-factor status: %w", factorErr)
+			return ProtocolIdentity{}, fmt.Errorf("check protocol multi-factor status: %w", factorErr)
 		}
 		if enabled {
-			return domainidentity.Account{}, ErrSecondFactorRequired
+			return ProtocolIdentity{}, ErrSecondFactorRequired
 		}
 	}
 	if needsRehash {
@@ -333,5 +349,5 @@ func (s *Service) AuthenticateProtocol(ctx context.Context, username, password s
 			_ = s.credentials.UpdatePasswordHashIfCurrent(ctx, credentials.Account.Username, credentials.PasswordHash, newHash)
 		}
 	}
-	return credentials.Account, nil
+	return ProtocolIdentity{Account: credentials.Account, CredentialVersion: credentials.CredentialVersion}, nil
 }
