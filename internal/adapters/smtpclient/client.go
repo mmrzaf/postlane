@@ -42,6 +42,15 @@ type smtpClient struct {
 	writer *bufio.Writer
 	host   string
 	esmtp  bool
+	// ext holds the capabilities from the most recent EHLO, so parameters are
+	// only sent to servers that advertised them.
+	ext map[string]string
+
+	// ctx cancels the session; nil once the DATA terminator is on the wire.
+	ctx     context.Context
+	unwatch func() bool
+	// cancelled is closed when the cancellation callback has finished.
+	cancelled chan struct{}
 }
 
 type response struct {
@@ -58,24 +67,72 @@ func dial(ctx context.Context, address, host string, cfg clientConfig) (*smtpCli
 	client := &smtpClient{
 		cfg: cfg, conn: conn, reader: bufio.NewReaderSize(conn, 4096), writer: bufio.NewWriterSize(conn, 4096), host: host,
 	}
+	client.watch(ctx, conn)
 	resp, err := client.readResponse(cfg.commandTimeout)
 	if err != nil {
-		_ = conn.Close()
+		client.close()
 		return nil, response{}, err
 	}
 	if resp.code != 220 {
-		_ = conn.Close()
+		client.close()
 		return nil, resp, fmt.Errorf("unexpected SMTP banner: %d %s", resp.code, resp.text())
 	}
 	return client, resp, nil
 }
 
-func (c *smtpClient) close() { _ = c.conn.Close() }
+func (c *smtpClient) close() {
+	if c.unwatch != nil {
+		c.unwatch()
+	}
+	_ = c.conn.Close()
+}
+
+// watch makes cancellation interrupt blocked I/O at once. The callback holds the
+// raw connection rather than c.conn, which STARTTLS replaces; a deadline on the
+// underlying connection also interrupts the TLS layer above it.
+func (c *smtpClient) watch(ctx context.Context, raw net.Conn) {
+	c.ctx = ctx
+	c.cancelled = make(chan struct{})
+	c.unwatch = context.AfterFunc(ctx, func() {
+		defer close(c.cancelled)
+		_ = raw.SetDeadline(time.Unix(1, 0))
+	})
+}
+
+// ignoreCancellation is called once the DATA terminator is written. From then
+// on the remote server decides the outcome, and abandoning the final reply
+// would turn a probable success into a certain resend.
+func (c *smtpClient) ignoreCancellation() {
+	// A callback that already started must finish first, or its deadline could
+	// land after the reply read arms its own and cut the read short.
+	if c.unwatch != nil && !c.unwatch() {
+		<-c.cancelled
+	}
+	c.ctx = nil
+}
+
+// armDeadline sets an I/O deadline and only then checks for cancellation. The
+// order matters: a cancellation landing between the two is observed by the
+// check, and one landing earlier is observed because it happened before the
+// deadline was overwritten.
+func (c *smtpClient) armDeadline(set func(time.Time) error, timeout time.Duration) error {
+	if err := set(time.Now().Add(timeout)); err != nil {
+		return err
+	}
+	if c.ctx != nil {
+		if err := c.ctx.Err(); err != nil {
+			_ = set(time.Unix(1, 0))
+			return err
+		}
+	}
+	return nil
+}
 
 func (c *smtpClient) hello() (map[string]string, response, error) {
 	// hello may run again after STARTTLS. Never carry ESMTP capability state
 	// across a fresh greeting exchange.
 	c.esmtp = false
+	c.ext = nil
 	resp, err := c.command(c.cfg.commandTimeout, "EHLO %s", c.cfg.heloName)
 	if err != nil {
 		return nil, resp, err
@@ -94,7 +151,8 @@ func (c *smtpClient) hello() (map[string]string, response, error) {
 		return nil, resp, fmt.Errorf("EHLO rejected: %d %s", resp.code, resp.text())
 	}
 	c.esmtp = true
-	return parseExtensions(resp.lines), resp, nil
+	c.ext = parseExtensions(resp.lines)
+	return c.ext, resp, nil
 }
 
 func (c *smtpClient) startTLS() (response, error) {
@@ -106,7 +164,7 @@ func (c *smtpClient) startTLS() (response, error) {
 		return resp, fmt.Errorf("STARTTLS rejected: %d %s", resp.code, resp.text())
 	}
 	tlsConn := tls.Client(c.conn, tlsConfigForHost(c.host, c.cfg.tlsPolicy))
-	if err := tlsConn.SetDeadline(time.Now().Add(c.cfg.commandTimeout)); err != nil {
+	if err := c.armDeadline(tlsConn.SetDeadline, c.cfg.commandTimeout); err != nil {
 		return resp, err
 	}
 	if err := tlsConn.Handshake(); err != nil {
@@ -134,9 +192,23 @@ func tlsConfigForHost(host string, policy tlsPolicy) *tls.Config {
 func (c *smtpClient) send(envelopeSender, recipient string, raw []byte) (response, error) {
 	mailCommand := "MAIL FROM:<%s>"
 	args := []any{envelopeSender}
-	if c.esmtp {
+	if value, advertised := c.ext["SIZE"]; advertised {
+		// RFC 1870: a non-zero advertised value is the largest message the
+		// server will accept. Fail locally rather than transmit a body it has
+		// already said it will refuse.
+		if limit, err := strconv.ParseInt(value, 10, 64); err == nil && limit > 0 && int64(len(raw)) > limit {
+			return response{code: 552, lines: []string{fmt.Sprintf("5.3.4 message size %d exceeds the remote limit of %d bytes", len(raw), limit)}},
+				fmt.Errorf("message exceeds remote SIZE limit %d", limit)
+		}
 		mailCommand += " SIZE=%d"
 		args = append(args, len(raw))
+	}
+	if hasEightBit(raw) {
+		if _, advertised := c.ext["8BITMIME"]; !advertised {
+			return response{code: 554, lines: []string{"5.6.1 message needs 8BITMIME, which the remote server does not support"}},
+				errors.New("remote server does not support 8BITMIME")
+		}
+		mailCommand += " BODY=8BITMIME"
 	}
 	resp, err := c.command(c.cfg.commandTimeout, mailCommand, args...)
 	if err != nil || resp.code < 200 || resp.code >= 300 {
@@ -177,7 +249,7 @@ func (c *smtpClient) quit() {
 }
 
 func (c *smtpClient) command(timeout time.Duration, format string, args ...any) (response, error) {
-	if err := c.conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+	if err := c.armDeadline(c.conn.SetWriteDeadline, timeout); err != nil {
 		return response{}, err
 	}
 	line := fmt.Sprintf(format, args...)
@@ -198,7 +270,7 @@ func (c *smtpClient) command(timeout time.Duration, format string, args ...any) 
 }
 
 func (c *smtpClient) readResponse(timeout time.Duration) (response, error) {
-	if err := c.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+	if err := c.armDeadline(c.conn.SetReadDeadline, timeout); err != nil {
 		return response{}, err
 	}
 	defer c.conn.SetReadDeadline(time.Time{})
@@ -265,7 +337,7 @@ func readBoundedResponseLine(reader *bufio.Reader, maxBytes int) (string, error)
 }
 
 func (c *smtpClient) writeData(raw []byte) error {
-	if err := c.conn.SetWriteDeadline(time.Now().Add(c.cfg.dataTimeout)); err != nil {
+	if err := c.armDeadline(c.conn.SetWriteDeadline, c.cfg.dataTimeout); err != nil {
 		return err
 	}
 	defer c.conn.SetWriteDeadline(time.Time{})
@@ -304,6 +376,9 @@ func (c *smtpClient) writeData(raw []byte) error {
 			return err
 		}
 	}
+	// Past this point the terminator may reach the server at any moment, so the
+	// final reply must be read whatever happens to the context.
+	c.ignoreCancellation()
 	if _, err := c.writer.WriteString(".\r\n"); err != nil {
 		return err
 	}
@@ -324,6 +399,15 @@ func parseExtensions(lines []string) map[string]string {
 		}
 	}
 	return ext
+}
+
+func hasEightBit(raw []byte) bool {
+	for _, b := range raw {
+		if b >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 func (r response) text() string { return strings.Join(r.lines, " ") }
