@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	appauth "postlane/internal/application/auth"
 	"postlane/internal/application/operations"
 	domainidentity "postlane/internal/domain/identity"
 )
@@ -31,6 +32,19 @@ func TestAdminPagesRenderApplicationAccountsAndQueueHealth(t *testing.T) {
 	}})
 	if !strings.Contains(accounts, "application") || !strings.Contains(accounts, "expires after 10m0s") || !strings.Contains(accounts, "person") {
 		t.Fatalf("accounts page does not show account kinds:\n%s", accounts)
+	}
+
+	if !strings.Contains(accounts, `/admin/accounts/billing/credentials`) || strings.Contains(accounts, `/admin/accounts/alice/credentials`) {
+		t.Fatalf("credentials link must appear for application accounts only:\n%s", accounts)
+	}
+
+	revoked := time.Now()
+	credentials := render("admin-credentials", adminCredentialsData{adminBaseData: base, Account: "billing", NewToken: "plk_0123456789abcdef_secret", Credentials: []appauth.AppCredential{
+		{KeyID: "0123456789abcdef", Label: "production", CreatedAt: time.Now()},
+		{KeyID: "fedcba9876543210", Label: "old", CreatedAt: time.Now(), RevokedAt: &revoked},
+	}})
+	if !strings.Contains(credentials, "plk_0123456789abcdef_secret") || strings.Count(credentials, ">Revoke<") != 1 || !strings.Contains(credentials, "revoked") {
+		t.Fatalf("credentials page wrong:\n%s", credentials)
 	}
 
 	dashboard := render("admin-dashboard", adminDashboardData{adminBaseData: base, Summary: operations.Summary{

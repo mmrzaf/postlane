@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
+	appauth "postlane/internal/application/auth"
 	appdiagnostics "postlane/internal/application/diagnostics"
 	appidentity "postlane/internal/application/identity"
 	"postlane/internal/application/operations"
@@ -35,6 +37,13 @@ type adminDashboardData struct {
 type adminAccountsData struct {
 	adminBaseData
 	Accounts []domainidentity.Account
+}
+
+type adminCredentialsData struct {
+	adminBaseData
+	Account     string
+	Credentials []appauth.AppCredential
+	NewToken    string
 }
 
 type adminAddressesData struct {
@@ -161,12 +170,21 @@ func (s *Server) handleAdminAddresses(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdminAddressCreate(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.identity.CreateAddress(r.Context(), r.Form.Get("address")); err != nil {
+	address, err := s.identity.CreateAddress(r.Context(), r.Form.Get("address"))
+	if err != nil {
 		s.adminMutationError(w, r, err)
 		return
 	}
 	s.adminAudit(r, "created address", r.Form.Get("address"))
-	s.adminRedirect(w, r, "/admin/addresses", "Address created")
+	if username := r.Form.Get("username"); username != "" {
+		input := appidentity.AssignmentInput{Address: s.identity.FullAddress(address.LocalPart), Username: username, CanReceive: r.Form.Get("receive") == "on", CanSend: r.Form.Get("send") == "on", IsDefaultSender: r.Form.Get("default") == "on"}
+		if err := s.identity.AssignAddress(r.Context(), input); err != nil {
+			s.adminMutationError(w, r, err)
+			return
+		}
+		s.adminAudit(r, "assigned address", input.Address+" -> "+username)
+	}
+	s.adminRedirect(w, r, "/admin/addresses", "Address saved")
 }
 
 func (s *Server) handleAdminAddressStatus(w http.ResponseWriter, r *http.Request) {
@@ -313,4 +331,73 @@ func (s *Server) renderAdminAccountsError(w http.ResponseWriter, r *http.Request
 	base := s.baseWithWriter(w, r, "Accounts", "accounts")
 	base.Error = err.Error()
 	s.render(w, http.StatusBadRequest, "admin-accounts", adminAccountsData{adminBaseData: base, Accounts: accounts})
+}
+
+func (s *Server) handleAdminApplicationCreate(w http.ResponseWriter, r *http.Request) {
+	var ttl time.Duration
+	if raw := strings.TrimSpace(r.Form.Get("message_ttl")); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil {
+			http.Error(w, "message lifetime must be a duration such as 10m or 2h", http.StatusBadRequest)
+			return
+		}
+		ttl = parsed
+	}
+	username := r.Form.Get("username")
+	display := strings.TrimSpace(r.Form.Get("display_name"))
+	if display == "" {
+		display = strings.TrimSpace(username)
+	}
+	account, _, err := s.identity.CreateApplicationAccount(r.Context(), appidentity.CreateApplicationInput{
+		Username: username, DisplayName: display, Address: r.Form.Get("address"), MessageTTL: ttl,
+	})
+	if err != nil {
+		s.adminMutationError(w, r, err)
+		return
+	}
+	s.adminAudit(r, "created application account", account.Username)
+	s.adminRedirect(w, r, "/admin/accounts/"+url.PathEscape(account.Username)+"/credentials", "Application account created. Create a credential for it below.")
+}
+
+func (s *Server) renderAdminCredentials(w http.ResponseWriter, r *http.Request, username, newToken string) {
+	credentials, err := s.auth.ListAppCredentials(r.Context(), username)
+	if err != nil {
+		s.adminCredentialError(w, r, err)
+		return
+	}
+	s.render(w, http.StatusOK, "admin-credentials", adminCredentialsData{adminBaseData: s.baseWithWriter(w, r, "Credentials", "accounts"), Account: username, Credentials: credentials, NewToken: newToken})
+}
+
+func (s *Server) handleAdminCredentials(w http.ResponseWriter, r *http.Request) {
+	s.renderAdminCredentials(w, r, r.PathValue("username"), "")
+}
+
+func (s *Server) handleAdminCredentialCreate(w http.ResponseWriter, r *http.Request) {
+	username := r.PathValue("username")
+	created, err := s.auth.CreateAppCredential(r.Context(), username, r.Form.Get("label"))
+	if err != nil {
+		s.adminCredentialError(w, r, err)
+		return
+	}
+	s.adminAudit(r, "created application credential", username+" "+created.KeyID)
+	s.renderAdminCredentials(w, r, username, created.Token)
+}
+
+func (s *Server) handleAdminCredentialRevoke(w http.ResponseWriter, r *http.Request) {
+	username := r.PathValue("username")
+	if err := s.auth.RevokeAppCredential(r.Context(), username, r.PathValue("key")); err != nil {
+		s.adminCredentialError(w, r, err)
+		return
+	}
+	s.adminAudit(r, "revoked application credential", username+" "+r.PathValue("key"))
+	s.adminRedirect(w, r, "/admin/accounts/"+url.PathEscape(username)+"/credentials", "Credential revoked")
+}
+
+func (s *Server) adminCredentialError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, appauth.ErrAppCredentialNotFound), errors.Is(err, appauth.ErrNotApplicationAccount), errors.Is(err, domainidentity.ErrAccountNotFound):
+		http.NotFound(w, r)
+	default:
+		s.adminMutationError(w, r, err)
+	}
 }
