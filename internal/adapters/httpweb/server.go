@@ -47,6 +47,7 @@ type Config struct {
 	CatchAllAccount   string
 	MailboxQuotaBytes int64
 	Brand             Brand
+	AdminMFAOptional  bool
 }
 
 type Counter interface{ Inc(string) }

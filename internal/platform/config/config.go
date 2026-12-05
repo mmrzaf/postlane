@@ -207,6 +207,7 @@ type HTTPConfig struct {
 	PublicOrigin      string
 	TrustedProxyCIDRs []netip.Prefix
 	SessionTTL        time.Duration
+	AdminRequireMFA   bool
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
@@ -604,6 +605,9 @@ func Load() (Config, error) {
 	}
 
 	cfg.HTTP.ListenAddress = envOrDefault("POSTLANE_HTTP_LISTEN", ":8080")
+	if cfg.HTTP.AdminRequireMFA, err = envBool("POSTLANE_ADMIN_REQUIRE_MFA", true); err != nil {
+		return Config{}, err
+	}
 	cfg.HTTP.PublicOrigin = strings.TrimRight(envOrDefault("POSTLANE_PUBLIC_ORIGIN", "https://"+cfg.Server.Hostname), "/")
 	if !strings.HasPrefix(cfg.HTTP.PublicOrigin, "https://") {
 		return Config{}, errors.New("POSTLANE_PUBLIC_ORIGIN must use https://")
