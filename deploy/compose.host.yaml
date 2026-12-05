@@ -1,0 +1,41 @@
+# Overlay for a Docker host with a Traefik proxy and a shared PostgreSQL (see README.md). It is applied on top of
+# compose.yaml: webmail goes through Traefik on the `proxy` network, the shared
+# PostgreSQL is reached over `data`, and only inbound SMTP is published.
+#
+# Port 25 is published by Docker, which bypasses ufw, so publishing it is what
+# opens it to the internet. Submission (587) stays unpublished until it is
+# deliberately enabled.
+services:
+  postlane:
+    container_name: postlane
+    ports: !override
+      - "${POSTLANE_SMTP_PUBLISH:-25}:2525"
+    expose:
+      - "8080"
+    networks: !override
+      - proxy
+      - data
+    mem_limit: 768m
+    cpus: 1.5
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.services.postlane.loadbalancer.server.port=8080
+      - traefik.http.routers.postlane.rule=Host(`${POSTLANE_HOSTNAME:?POSTLANE_HOSTNAME missing}`)
+      - traefik.http.routers.postlane.entrypoints=websecure
+      - traefik.http.routers.postlane.tls=true
+      # The mail hostname must point straight at this host so that remote
+      # servers can reach port 25, so do not add a middleware that only admits
+      # CDN source addresses.
+      - traefik.http.routers.postlane.middlewares=security-headers@file,rate-limit@file
+
+networks: !override
+  proxy:
+    external: true
+  data:
+    external: true

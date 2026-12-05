@@ -1,7 +1,9 @@
-# postlane on Gitman. Every run builds postlane:<version> on the host's
-# Docker: the tag for a v* tag, the commit for a branch.
+# postlane on Gitman. Every run builds an image on the host's Docker: a v*.*.*
+# tag builds postlane:<version> and deploys it to production, a branch builds
+# postlane:<commit> and deploys nothing.
 #
-# Ref rules: develop, main and v* tags need run and docker.
+# Ref rules: develop, main and v* tags need run and docker; v* tags also need
+# managed deployment.
 image: docker:29-cli
 docker: true
 requires:
@@ -13,20 +15,42 @@ images:
 
 env:
   DOCKER_BUILDKIT: "1"
+  BUILDKIT_PROGRESS: plain
   GO_IMAGE: golang:1.27-alpine
   RUNTIME_IMAGE: alpine:3.24
   APK_MIRROR: https://linux-mirror.liara.ir/repository/alpine
   GOPROXY: https://mirror.abrha.net/repository/go/,direct
 
+targets:
+  production:
+    tag: "v*.*.*"
+    env:
+      DEPLOY_DIR: /srv/apps/postlane
+
 steps:
+  - name: check the tag
+    when: tag
+    run: |
+      set -eu
+      version="${GITMAN_VERSION#v}"
+      if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+        echo "Tag $GITMAN_REF is not a version" >&2
+        exit 1
+      fi
+      if ! grep -Eq "^## \[?$version\]?( |$)" CHANGELOG.md; then
+        echo "CHANGELOG.md has no section for $version" >&2
+        exit 1
+      fi
+
   - name: build image
     run: |
       set -eu
-      image="postlane:$GITMAN_VERSION"
       if [ "$GITMAN_REF_KIND" = tag ]; then
-        version="$GITMAN_REF"
+        version="${GITMAN_VERSION#v}"
+        image="postlane:$version"
       else
         version="dev+$GITMAN_VERSION"
+        image="postlane:$GITMAN_VERSION"
       fi
       docker build \
         --pull=false \
@@ -39,7 +63,7 @@ steps:
         --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         --label "org.opencontainers.image.title=Postlane" \
         --label "org.opencontainers.image.revision=$GITMAN_COMMIT" \
-        --label "org.opencontainers.image.ref.name=$GITMAN_VERSION" \
+        --label "org.opencontainers.image.ref.name=$GITMAN_REF" \
         --label "org.opencontainers.image.version=$version" \
         --tag "$image" \
         .
@@ -49,10 +73,108 @@ steps:
   - name: check image
     run: |
       set -eu
-      image="postlane:$GITMAN_VERSION"
-      docker run --rm "$image" version
-      label() {
-        docker image inspect -f "{{ index .Config.Labels \"org.opencontainers.image.$1\" }}" "$image"
+      if [ "$GITMAN_REF_KIND" = tag ]; then
+        version="${GITMAN_VERSION#v}"
+        image="postlane:$version"
+      else
+        version="dev+$GITMAN_VERSION"
+        image="postlane:$GITMAN_VERSION"
+      fi
+      commit="$(printf '%s' "$GITMAN_COMMIT" | cut -c1-12)"
+      output="$(docker run --rm --pull never "$image" version)"
+      case "$output" in
+        "postlane $version ($commit, "*) ;;
+        *)
+          echo "Unexpected version output: $output" >&2
+          exit 1
+          ;;
+      esac
+      revision="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+      test "$revision" = "$GITMAN_COMMIT"
+      user="$(docker image inspect -f '{{ .Config.User }}' "$image")"
+      test "$user" = "postlane:postlane"
+
+  - name: deploy
+    type: deploy
+    when: production
+    run: |
+      set -eu
+      version="${GITMAN_VERSION#v}"
+      image="postlane:$version"
+      compose="$(cat deploy/compose.yaml)"
+      compose_host="$(cat deploy/compose.host.yaml)"
+      readme="$(cat deploy/README.md)"
+      env_example="$(cat deploy/.env.example)"
+      init_sql="$(cat deploy/db/init.sql)"
+      docker run --rm --pull never \
+        --network host \
+        --mount type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock \
+        --mount type=bind,src=/srv,dst=/srv \
+        --env DOCKER_HOST=unix:///var/run/docker.sock \
+        --env DEPLOY_DIR="$DEPLOY_DIR" \
+        --env IMAGE_REF="$image" \
+        --env COMPOSE_CONTENT="$compose" \
+        --env COMPOSE_HOST_CONTENT="$compose_host" \
+        --env README_CONTENT="$readme" \
+        --env ENV_EXAMPLE_CONTENT="$env_example" \
+        --env INIT_SQL_CONTENT="$init_sql" \
+        docker:29-cli sh -c '
+          set -eu
+          if [ ! -f "$DEPLOY_DIR/.env" ]; then
+            echo "Missing $DEPLOY_DIR/.env; create it from .env.example first (see README.md)" >&2
+            exit 1
+          fi
+          printf "%s\n" "$COMPOSE_CONTENT" > "$DEPLOY_DIR/compose.yaml"
+          printf "%s\n" "$COMPOSE_HOST_CONTENT" > "$DEPLOY_DIR/compose.host.yaml"
+          printf "%s\n" "$README_CONTENT" > "$DEPLOY_DIR/README.md"
+          printf "%s\n" "$ENV_EXAMPLE_CONTENT" > "$DEPLOY_DIR/.env.example"
+          mkdir -p "$DEPLOY_DIR/db"
+          printf "%s\n" "$INIT_SQL_CONTENT" > "$DEPLOY_DIR/db/init.sql"
+          if grep -q "^POSTLANE_IMAGE=" "$DEPLOY_DIR/.env"; then
+            sed -i "s#^POSTLANE_IMAGE=.*#POSTLANE_IMAGE=$IMAGE_REF#" "$DEPLOY_DIR/.env"
+          else
+            printf "POSTLANE_IMAGE=%s\n" "$IMAGE_REF" >> "$DEPLOY_DIR/.env"
+          fi
+          docker image inspect "$IMAGE_REF" >/dev/null
+          # compose.override.yaml is the operator'"'"'s own file and is never
+          # overwritten here.
+          files="-f $DEPLOY_DIR/compose.yaml -f $DEPLOY_DIR/compose.host.yaml"
+          if [ -f "$DEPLOY_DIR/compose.override.yaml" ]; then
+            files="$files -f $DEPLOY_DIR/compose.override.yaml"
+          fi
+          compose() {
+            docker compose \
+              --project-name postlane \
+              --project-directory "$DEPLOY_DIR" \
+              --env-file "$DEPLOY_DIR/.env" \
+              $files "$@"
+          }
+          # The schema is applied before the new version starts; a failed
+          # migration stops the deployment with the old version still running.
+          compose run --rm --no-deps postlane migrate
+          compose up -d --no-build --pull never --remove-orphans --wait --wait-timeout 120
+        '
+      echo "version=$version" >> "$GITMAN_SUMMARY"
+
+  - name: verify
+    when: production
+    run: |
+      set -eu
+      version="${GITMAN_VERSION#v}"
+      container="$(docker ps -q \
+        --filter label=com.docker.compose.project=postlane \
+        --filter label=com.docker.compose.service=postlane)"
+      count="$(printf '%s\n' "$container" | grep -c . || true)"
+      [ "$count" = "1" ] || {
+        echo "expected one running postlane container, found $count" >&2
+        exit 1
       }
-      test "$(label revision)" = "$GITMAN_COMMIT"
-      test "$(label ref.name)" = "$GITMAN_VERSION"
+      output="$(docker exec "$container" postlane version)"
+      case "$output" in
+        "postlane $version "*) ;;
+        *)
+          echo "Deployed version: $output" >&2
+          exit 1
+          ;;
+      esac
+      docker exec "$container" curl -fsS http://127.0.0.1:8080/readyz >/dev/null
