@@ -60,6 +60,15 @@ migrations before 1.0.0.
 - **Accessibility:** skip links on every page, visible focus, contrast fixes (axe found none left), `aria-current`, reduced motion, phone layout with sign-out reachable.
 - **Docs:** `DEPLOYMENT.md` documented backup flags that do not exist (`backup create` without `--out`); corrected, and a restore drill added.
 
+## Interface and administration (added after the engineering pass)
+
+- **Interface:** a top bar with folder pills and one centered column replaces the sidebar layout; message HTML shows by default in its sandbox frame; the pages are responsive without scripts. Axe (WCAG 2.2 AA) and the isolation test pass at 1280 and 390 px.
+- **Branding:** `POSTLANE_BRAND_*` (name, accent, logo, favicon, sign-in notice). Images are sniffed from their bytes, size limited, SVG with scripts or event handlers refused, served with a restrictive policy. The accent comes from a stylesheet because the CSP forbids inline styles.
+- **Optional administrator MFA:** `POSTLANE_ADMIN_REQUIRE_MFA` (default `true`). The sign-in form no longer shows a code field to everyone; accounts with MFA are asked for the code in a second step. Production keeps the default.
+- **Administration in the web UI:** application accounts, their credentials (shown once, revocable) and one-step address creation with delivery. These were CLI-only before.
+- **CLI:** `address add|enable|disable` refuse option-like arguments; `address add -h` used to create the address `-h@<domain>`.
+- **Tag deployment:** `.gitman.yml` builds on every ref and, for a `v*.*.*` tag, runs `postlane migrate`, deploys `deploy/compose.yaml` with the host overlay and verifies the running version. The runbook is `deploy/README.md`.
+
 ## Decisions recorded
 
 - **No JavaScript in webmail** (`script-src 'none'`): kept as a security feature. Consequently there are no keyboard shortcuts or client-side draft saving; all navigation works with plain links and forms.
@@ -71,7 +80,7 @@ migrations before 1.0.0.
 
 ## Remaining before GO (owner-side, cannot be done from a dev machine)
 
-1. **Real-world interoperability:** deliver to and receive from Gmail, Outlook and one independent MTA from a host with correct PTR, SPF, DKIM, DMARC and MTA-STS. Nothing here has talked to an external MTA.
+1. **Real-world interoperability (the first deployment to a real host is this step, not a substitute for it):** deliver to and receive from Gmail, Outlook and one independent MTA from a host with correct PTR, SPF, DKIM, DMARC and MTA-STS. Nothing here has talked to an external MTA.
 2. **Long soak on production-like hardware** (days, not minutes) with the oldest-overdue gauge watched; the load figures above are from one laptop.
 3. **Run `make check-all` / the full release gates and the CI container pipeline** on a clean checkout (they were deliberately not run in full here).
 4. **Tag and release:** requires explicit authorization; nothing has been committed, tagged or pushed.
