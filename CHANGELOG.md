@@ -13,5 +13,5 @@ Initial standalone Postlane release:
 - application accounts with revocable credentials, transactional priority and expiry, idempotent submission, and a read-only delivery status API;
 - a global SMTP DATA memory budget, SIZE/8BITMIME negotiation, and a concurrent worker pool;
 - a redesigned, responsive webmail interface with configurable name, accent colour, logo, favicon and sign-in notice;
-- optional administrator MFA (`POSTLANE_ADMIN_REQUIRE_MFA`), with the sign-in form asking for a code only when the account has MFA;
+- administration for application accounts: creation, credentials shown once, revocation, and one-step address creation with delivery;
 - unit, race, integration, fuzz, architecture, vulnerability, browser (isolation and accessibility), and container release gates.
