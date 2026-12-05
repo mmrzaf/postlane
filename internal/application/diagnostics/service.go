@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -304,16 +302,4 @@ func errorDetail(err error) string {
 		return "No usable DNS or network result was returned."
 	}
 	return err.Error()
-}
-
-func ParseListenPort(address string, fallback int) int {
-	_, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return fallback
-	}
-	value, err := strconv.Atoi(port)
-	if err != nil || value <= 0 || value > 65535 {
-		return fallback
-	}
-	return value
 }

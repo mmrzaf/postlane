@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	appdelivery "postlane/internal/application/delivery"
 	"strings"
 	"testing"
 	"time"
@@ -57,18 +58,24 @@ func (r *webMFARepo) SavePending(_ context.Context, _ string, secret []byte, now
 	r.codes = nil
 	return nil
 }
-func (r *webMFARepo) Enable(_ context.Context, _, _ string, hashes [][]byte, now time.Time) error {
+func (r *webMFARepo) Enable(_ context.Context, _, _ string, _ []byte, _ int64, hashes [][]byte, now time.Time) error {
 	r.record.Enabled = true
 	r.record.EnabledAt = &now
 	r.record.RecoveryLeft = len(hashes)
 	r.codes = hashes
 	return nil
 }
-func (r *webMFARepo) Disable(context.Context, string) error {
+func (r *webMFARepo) Disable(context.Context, string, time.Time) error {
 	r.record = appmfa.Record{}
 	r.codes = nil
 	return nil
 }
+func (r *webMFARepo) ReplaceRecoveryCodes(_ context.Context, _ string, hashes [][]byte, _ time.Time) error {
+	r.codes = hashes
+	r.record.RecoveryLeft = len(hashes)
+	return nil
+}
+func (r *webMFARepo) AcceptTOTPStep(context.Context, string, int64) (bool, error) { return true, nil }
 func (r *webMFARepo) ConsumeRecoveryCode(_ context.Context, _ string, hash []byte, _ time.Time) (bool, error) {
 	for i, candidate := range r.codes {
 		if string(candidate) == string(hash) {
@@ -78,6 +85,15 @@ func (r *webMFARepo) ConsumeRecoveryCode(_ context.Context, _ string, hash []byt
 		}
 	}
 	return false, nil
+}
+
+type webStatusRepo struct{}
+
+func (webStatusRepo) MessageStatus(context.Context, string, string) (appdelivery.MessageStatus, error) {
+	return appdelivery.MessageStatus{}, appdelivery.ErrMessageNotFound
+}
+func (webStatusRepo) MessageStatusByMessageID(context.Context, string, string) (appdelivery.MessageStatus, error) {
+	return appdelivery.MessageStatus{}, appdelivery.ErrMessageNotFound
 }
 
 type webPasswordVerifier struct{}
@@ -190,7 +206,7 @@ func (webMailboxRepo) GetMessage(_ context.Context, accountID, mailboxID string)
 	if accountID != "account-1" || mailboxID != "11111111-1111-4111-8111-111111111111" {
 		return mailbox.MessageDetail{}, mailbox.ErrMessageNotFound
 	}
-	return mailbox.MessageDetail{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", From: "Alice <alice@example.net>", Subject: "Hello", TextBody: "Plain body", HTMLBody: "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">", Folder: mailbox.FolderInbox, EnvelopeRecipient: "support@example.com", ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}, nil
+	return mailbox.MessageDetail{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", From: "Alice <alice@example.net>", Subject: "Hello", TextBody: "Plain body", HTMLBody: webMessageHTML, Folder: mailbox.FolderInbox, EnvelopeRecipient: "support@example.com", ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}, nil
 }
 func (webMailboxRepo) GetAttachment(context.Context, string, string) (mailbox.Attachment, error) {
 	return mailbox.Attachment{}, mailbox.ErrAttachmentNotFound
@@ -212,7 +228,7 @@ type webIdentityRepo struct{ account domainidentity.Account }
 func (r *webIdentityRepo) BootstrapAccountWithAddress(context.Context, string, string, string, string) (domainidentity.Account, domainidentity.Address, error) {
 	return domainidentity.Account{}, domainidentity.Address{}, nil
 }
-func (r *webIdentityRepo) CreateAccountWithAddress(context.Context, string, string, string, domainidentity.Role, string) (domainidentity.Account, domainidentity.Address, error) {
+func (r *webIdentityRepo) CreateAccountWithAddress(context.Context, string, string, string, domainidentity.Role, domainidentity.Kind, time.Duration, string) (domainidentity.Account, domainidentity.Address, error) {
 	return domainidentity.Account{}, domainidentity.Address{}, nil
 }
 func (r *webIdentityRepo) ListAccounts(context.Context) ([]domainidentity.Account, error) {
@@ -292,7 +308,18 @@ func (webDKIMInspector) Inspect(string) (appdiag.DKIMKeyInfo, error) {
 	return appdiag.DKIMKeyInfo{Bits: 2048, PublicRecord: "v=DKIM1; k=rsa; p=test"}, nil
 }
 
+// webMessageHTML is the HTML body served by the fake mailbox. The browser test
+// replaces it with hostile content.
+var webMessageHTML = "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">"
+
+var testBrand = Brand{Name: "Postlane", Accent: "#18181b", AccentForeground: "#ffffff"}
+
 func newWebTestServer(t *testing.T) (*Server, http.Handler) {
+	t.Helper()
+	return newWebTestServerBranded(t, testBrand)
+}
+
+func newWebTestServerBranded(t *testing.T, brand Brand) (*Server, http.Handler) {
 	t.Helper()
 	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
 	authRepo := &webAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret-password"}, sessions: map[string]appauth.SessionRecord{}}
@@ -329,7 +356,11 @@ func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, MFA: mfaService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	statusService, err := appdelivery.NewStatusService(webStatusRepo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20, Brand: brand}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, MFA: mfaService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Statuses: statusService, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -583,13 +614,27 @@ func TestSecurityHeadersHardenDynamicResponses(t *testing.T) {
 }
 
 func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
-	input := "<<metA>metA>"
-	out := isolateMessageHTML(input)
-	if navigationMetadata.MatchString(out) {
-		t.Fatalf("navigation metadata survived/synthesized: %q", out)
+	out := isolateMessageHTML("<<metA>metA>")
+	assertIsolated(t, out)
+	if strings.Contains(out, "<metA>") {
+		t.Fatalf("text re-formed a tag: %q", out)
 	}
-	if !strings.Contains(out, strippedNavigationMetadata) {
-		t.Fatalf("strip marker missing: %q", out)
+}
+
+func TestHTMLIsolationRewritesLinksAndDropsActiveContent(t *testing.T) {
+	out := isolateMessageHTML(`<p style="color:red" onclick="x()">Hi <a href="https://example.com/a?b=1&c=2" target="_top">link</a>` +
+		`<a href="javascript:alert(1)">bad</a></p><script>alert(1)</script><iframe src="//evil"></iframe>` +
+		`<style>td>p{margin:0}</style>`)
+	assertIsolated(t, out)
+	for _, want := range []string{`style="color:red"`, `href="https://example.com/a?b=1&amp;c=2"`, `target="_blank" rel="noopener noreferrer nofollow"`, "td>p{margin:0}", "Hi "} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lost %q: %q", want, out)
+		}
+	}
+	for _, banned := range []string{"alert(1)", "evil", "onclick", "javascript:"} {
+		if strings.Contains(out, banned) {
+			t.Fatalf("output kept %q: %q", banned, out)
+		}
 	}
 }
 
@@ -606,5 +651,48 @@ func TestHTMLMessageRemainsFrameableOnlySameOrigin(t *testing.T) {
 	handler.ServeHTTP(response, req)
 	if got := response.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
 		t.Fatalf("X-Frame-Options=%q", got)
+	}
+}
+
+func TestBrandAssetsAreServedAndVersioned(t *testing.T) {
+	t.Parallel()
+	brand := testBrand
+	brand.Name = "Acme Mail"
+	brand.Accent, brand.AccentForeground = "#2563eb", "#ffffff"
+	brand.LoginNotice = "Call IT"
+	brand.Logo = &BrandAsset{Data: []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`), ContentType: "image/svg+xml"}
+	_, server := newWebTestServerBranded(t, brand)
+
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		server.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mail.example.com"+path, nil))
+		return rec
+	}
+	login := get("/login")
+	body := login.Body.String()
+	for _, want := range []string{"Acme Mail", "Call IT", `href="/assets/brand/favicon?v=`, `src="/assets/brand/logo?v=`, `href="/assets/theme.css?v=`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("login page missing %q", want)
+		}
+	}
+	if css := get("/assets/theme.css"); css.Code != http.StatusOK || !strings.Contains(css.Body.String(), "--accent:#2563eb") || !strings.HasPrefix(css.Header().Get("Content-Type"), "text/css") {
+		t.Errorf("theme.css = %d %q %q", css.Code, css.Header().Get("Content-Type"), css.Body.String())
+	}
+	logo := get("/assets/brand/logo")
+	if logo.Code != http.StatusOK || logo.Header().Get("Content-Type") != "image/svg+xml" || !strings.Contains(logo.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Errorf("logo = %d %q csp=%q", logo.Code, logo.Header().Get("Content-Type"), logo.Header().Get("Content-Security-Policy"))
+	}
+	if ico := get("/favicon.ico"); ico.Code != http.StatusOK {
+		t.Errorf("favicon.ico = %d", ico.Code)
+	}
+}
+
+func TestBrandLogoRouteAbsentWithoutLogo(t *testing.T) {
+	t.Parallel()
+	rec := httptest.NewRecorder()
+	_, handler := newWebTestServerBranded(t, testBrand)
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mail.example.com/assets/brand/logo", nil))
+	if rec.Code == http.StatusOK {
+		t.Fatalf("logo served without configuration: %d", rec.Code)
 	}
 }

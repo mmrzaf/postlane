@@ -18,9 +18,7 @@ func NormalizeDomain(input string) (string, error) {
 		return "", ErrInvalidDomain
 	}
 
-	if strings.HasSuffix(domain, ".") {
-		domain = strings.TrimSuffix(domain, ".")
-	}
+	domain = strings.TrimSuffix(domain, ".")
 
 	labels := strings.Split(domain, ".")
 	for _, label := range labels {

@@ -112,7 +112,7 @@ func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewSubmissionServer(SubmissionConfig{Hostname: "mail.example.com", ListenAddress: ":2587", MaxConnections: 2, MaxRecipients: 20, MaxMessageBytes: 1 << 20, MaxCommandBytes: 512, MaxDataLineBytes: 1000, MaxAuthAttempts: 3, IdleTimeout: 5 * time.Second, CommandTimeout: 5 * time.Second, DataTimeout: 5 * time.Second, TLSCertFile: certFile, TLSKeyFile: keyFile}, authService, submitService, credentialGate, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server, err := NewSubmissionServer(SubmissionConfig{Hostname: "mail.example.com", ListenAddress: ":2587", MaxConnections: 2, MaxRecipients: 20, MaxMessageBytes: 1 << 20, MaxCommandBytes: 512, MaxDataLineBytes: 1000, MaxAuthAttempts: 3, IdleTimeout: 5 * time.Second, CommandTimeout: 5 * time.Second, DataTimeout: 5 * time.Second, TLSCertFile: certFile, TLSKeyFile: keyFile, Memory: NewMemoryBudget(64 << 20)}, authService, submitService, credentialGate, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

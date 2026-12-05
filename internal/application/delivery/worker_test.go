@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,11 +18,20 @@ type deliveryRepoFake struct {
 	delivered bool
 	deferred  bool
 	failed    bool
-	next      time.Time
-	bounce    LocalBounce
-	result    domaindelivery.Result
+	expired   bool
+	// requireLiveContext makes Finish* fail on a cancelled context, as a real database call would.
+	requireLiveContext bool
+	next               time.Time
+	bounce             LocalBounce
+	result             domaindelivery.Result
 }
 
+func (r *deliveryRepoFake) ExpireDue(context.Context, time.Time) (int, error) { return 0, nil }
+func (r *deliveryRepoFake) FinishExpired(_ context.Context, _ domaindelivery.Job, result domaindelivery.Result, _ time.Time) error {
+	r.expired = true
+	r.result = result
+	return nil
+}
 func (r *deliveryRepoFake) RecoverExpired(context.Context, time.Time) error { return nil }
 func (r *deliveryRepoFake) ClaimDue(context.Context, string, time.Time, int, time.Duration) ([]domaindelivery.Job, error) {
 	return nil, nil
@@ -32,7 +42,10 @@ func (r *deliveryRepoFake) RenewLease(context.Context, domaindelivery.Job, strin
 func (r *deliveryRepoFake) LoadMessage(context.Context, string) (domaindelivery.Message, error) {
 	return r.message, nil
 }
-func (r *deliveryRepoFake) FinishDelivered(_ context.Context, _ domaindelivery.Job, result domaindelivery.Result, _ time.Time) error {
+func (r *deliveryRepoFake) FinishDelivered(ctx context.Context, _ domaindelivery.Job, result domaindelivery.Result, _ time.Time) error {
+	if r.requireLiveContext && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	r.delivered = true
 	r.result = result
 	return nil
@@ -66,6 +79,17 @@ func TestPermanentFailureWithNullReversePathDoesNotCreateBounce(t *testing.T) {
 	}
 	if repo.bounce.AccountID != "" || len(repo.bounce.RawMessage) != 0 {
 		t.Fatalf("unexpected bounce=%+v", repo.bounce)
+	}
+}
+
+func TestPermanentFailureForSuppressedSubmitterDoesNotCreateBounce(t *testing.T) {
+	now := time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)
+	repo := &deliveryRepoFake{message: domaindelivery.Message{ID: "m1", SubmitterAccountID: "app1", EnvelopeSender: "noreply@example.com", SuppressBounce: true}}
+	result := domaindelivery.Result{Outcome: domaindelivery.OutcomePermanent, SMTPCode: 550, Response: "user unknown"}
+	w := newDeliveryWorkerForTest(t, repo, result, 10, now)
+	w.process(context.Background(), domaindelivery.Job{ID: "j1", MessageID: "m1", Recipient: "missing@example.net", Attempt: 1})
+	if !repo.failed || repo.bounce.AccountID != "" {
+		t.Fatalf("failed=%v bounce=%+v; want a failed job without a bounce", repo.failed, repo.bounce)
 	}
 }
 
@@ -211,5 +235,125 @@ func TestPermanentFailureBounceBuildErrorDoesNotRetryRemoteDelivery(t *testing.T
 	}
 	if repo.result.Outcome != domaindelivery.OutcomePermanent {
 		t.Fatalf("outcome=%s", repo.result.Outcome)
+	}
+}
+
+func TestRetryThatWouldOutliveTheMessageExpiresWithoutBounce(t *testing.T) {
+	now := time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)
+	repo := &deliveryRepoFake{message: domaindelivery.Message{ID: "m1", SubmitterAccountID: "a1", EnvelopeSender: "app@example.com"}}
+	result := domaindelivery.Result{Outcome: domaindelivery.OutcomeTemporary, SMTPCode: 451, Response: "try later"}
+	w := newDeliveryWorkerForTest(t, repo, result, 10, now)
+	// The first retry is a minute away, but the message is only good for 30 s.
+	w.process(context.Background(), domaindelivery.Job{ID: "j1", MessageID: "m1", Recipient: "bob@example.net", Attempt: 1, ExpiresAt: now.Add(30 * time.Second)})
+	if !repo.expired || repo.deferred || repo.failed || repo.bounce.AccountID != "" {
+		t.Fatalf("expired=%v deferred=%v failed=%v bounce=%+v", repo.expired, repo.deferred, repo.failed, repo.bounce)
+	}
+	if !strings.Contains(repo.result.Response, "expired") {
+		t.Fatalf("response %q does not say why", repo.result.Response)
+	}
+}
+
+func TestRetryWithinTheMessageLifetimeStillDefers(t *testing.T) {
+	now := time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)
+	repo := &deliveryRepoFake{message: domaindelivery.Message{ID: "m1", SubmitterAccountID: "a1", EnvelopeSender: "app@example.com"}}
+	result := domaindelivery.Result{Outcome: domaindelivery.OutcomeTemporary, SMTPCode: 451, Response: "try later"}
+	w := newDeliveryWorkerForTest(t, repo, result, 10, now)
+	w.process(context.Background(), domaindelivery.Job{ID: "j1", MessageID: "m1", Recipient: "bob@example.net", Attempt: 1, ExpiresAt: now.Add(10 * time.Minute)})
+	if !repo.deferred || repo.expired {
+		t.Fatalf("deferred=%v expired=%v", repo.deferred, repo.expired)
+	}
+}
+
+func TestOutcomeIsRecordedAfterShutdownBegins(t *testing.T) {
+	now := time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)
+	repo := &deliveryRepoFake{message: domaindelivery.Message{ID: "m1", SubmitterAccountID: "a1", EnvelopeSender: "me@example.com"}, requireLiveContext: true}
+	result := domaindelivery.Result{Outcome: domaindelivery.OutcomeDelivered, SMTPCode: 250, Response: "ok"}
+	w := newDeliveryWorkerForTest(t, repo, result, 10, now)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the process is shutting down
+	w.finish(ctx, domaindelivery.Job{ID: "j1", MessageID: "m1", Recipient: "bob@example.net", Attempt: 1}, repo.message, result)
+	if !repo.delivered {
+		t.Fatal("a delivered message was not recorded because the worker context was cancelled; it would be sent again after restart")
+	}
+}
+
+// queueRepo serves a fixed queue to Run and records deliveries concurrently.
+type queueRepo struct {
+	deliveryRepoFake
+	mu        sync.Mutex
+	queue     []domaindelivery.Job
+	delivered map[string]bool
+}
+
+func (r *queueRepo) ClaimDue(_ context.Context, _ string, _ time.Time, limit int, _ time.Duration) ([]domaindelivery.Job, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := min(limit, len(r.queue))
+	jobs := r.queue[:n]
+	r.queue = r.queue[n:]
+	return jobs, nil
+}
+
+func (r *queueRepo) FinishDelivered(_ context.Context, job domaindelivery.Job, _ domaindelivery.Result, _ time.Time) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.delivered[job.ID] = true
+	return nil
+}
+
+func (r *queueRepo) isDelivered(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.delivered[id]
+}
+
+type stuckThenFastTransport struct{ release chan struct{} }
+
+func (t stuckThenFastTransport) Deliver(ctx context.Context, job domaindelivery.Job, _ domaindelivery.Message) domaindelivery.Result {
+	if job.ID == "slow" {
+		select {
+		case <-t.release:
+		case <-ctx.Done():
+		}
+	}
+	return domaindelivery.Result{Outcome: domaindelivery.OutcomeDelivered, SMTPCode: 250, Response: "ok"}
+}
+
+// A job stuck on a dead remote host must not hold back jobs claimed after it.
+func TestStuckDeliveryDoesNotBlockLaterJobs(t *testing.T) {
+	repo := &queueRepo{
+		deliveryRepoFake: deliveryRepoFake{message: domaindelivery.Message{ID: "m", SubmitterAccountID: "a1", EnvelopeSender: "me@example.com"}},
+		queue:            []domaindelivery.Job{{ID: "slow", MessageID: "m", Recipient: "a@example.net", Attempt: 1}},
+		delivered:        map[string]bool{},
+	}
+	transport := stuckThenFastTransport{release: make(chan struct{})}
+	w, err := NewWorker(WorkerConfig{Domain: "example.com", Concurrency: 2, BatchSize: 1, PollInterval: 100 * time.Millisecond, Lease: time.Minute, MaxAttempts: 10, MaxAge: 5 * 24 * time.Hour}, repo, transport, bounceBuilderFake{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _ = w.Run(ctx); close(done) }()
+
+	time.Sleep(300 * time.Millisecond) // the slow job is now holding one slot
+	repo.mu.Lock()
+	repo.queue = append(repo.queue, domaindelivery.Job{ID: "otp", MessageID: "m", Recipient: "b@example.net", Attempt: 1})
+	repo.mu.Unlock()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for !repo.isDelivered("otp") {
+		if time.Now().After(deadline) {
+			t.Fatal("a later job waited behind a stuck delivery")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if repo.isDelivered("slow") {
+		t.Fatal("slow job should still be in flight")
+	}
+	close(transport.release)
+	cancel()
+	<-done
+	if !repo.isDelivered("slow") {
+		t.Fatal("in-flight job was dropped at shutdown instead of being recorded")
 	}
 }

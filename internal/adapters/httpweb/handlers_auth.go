@@ -16,6 +16,9 @@ type loginPageData struct {
 	Next   string
 	Error  string
 	Notice string
+	// NeedCode asks for the authenticator code after the password was accepted.
+	NeedCode bool
+	Username string
 }
 
 func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +66,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			s.render(w, http.StatusServiceUnavailable, "login", loginPageData{
 				Title: "Sign in", Domain: s.cfg.Domain, CSRF: s.ensureCSRFCookie(w, r), Next: next,
 				Error: "Sign-in is temporarily busy. Try again in a few seconds.",
+			})
+			return
+		}
+		if errors.Is(err, appauth.ErrSecondFactorRequired) {
+			s.render(w, http.StatusOK, "login", loginPageData{
+				Title: "Sign in", Domain: s.cfg.Domain, CSRF: s.ensureCSRFCookie(w, r), Next: next,
+				NeedCode: true, Username: username, Notice: "Enter the code from your authenticator app or a recovery code, and your password again.",
 			})
 			return
 		}

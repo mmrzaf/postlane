@@ -23,23 +23,23 @@ import (
 )
 
 type SubmissionConfig struct {
-	Hostname             string
-	ListenAddress        string
-	MaxConnections       int
-	MaxRecipients        int
-	MaxMessageBytes      int64
-	MaxCommandBytes      int
-	MaxDataLineBytes     int
-	MaxAuthAttempts      int
-	AccountMessageRate   int
-	AccountMessageWindow time.Duration
-	IdleTimeout          time.Duration
-	CommandTimeout       time.Duration
-	DataTimeout          time.Duration
-	TLSCertFile          string
-	TLSKeyFile           string
-	TrafficGate          ConnectionGate
-	Metrics              Counter
+	Hostname         string
+	ListenAddress    string
+	MaxConnections   int
+	MaxRecipients    int
+	MaxMessageBytes  int64
+	MaxCommandBytes  int
+	MaxDataLineBytes int
+	MaxAuthAttempts  int
+	IdleTimeout      time.Duration
+	CommandTimeout   time.Duration
+	DataTimeout      time.Duration
+	TLSCertFile      string
+	TLSKeyFile       string
+	TrafficGate      ConnectionGate
+	Metrics          Counter
+	// Memory is the global DATA budget shared with the inbound listener.
+	Memory *MemoryBudget
 }
 
 type SubmissionServer struct {
@@ -47,7 +47,6 @@ type SubmissionServer struct {
 	auth        *appauth.Service
 	submission  *submission.Service
 	credentials *abuse.CredentialGate
-	messageRate *abuse.KeyRateGate
 	traffic     ConnectionGate
 	logger      *slog.Logger
 	metrics     Counter
@@ -61,21 +60,11 @@ func NewSubmissionServer(cfg SubmissionConfig, auth *appauth.Service, service *s
 	if strings.TrimSpace(cfg.Hostname) == "" || strings.TrimSpace(cfg.ListenAddress) == "" {
 		return nil, errors.New("SMTP submission hostname and listen address are required")
 	}
-	if cfg.MaxConnections <= 0 || cfg.MaxRecipients <= 0 || cfg.MaxMessageBytes <= 0 || cfg.MaxCommandBytes <= 0 || cfg.MaxDataLineBytes <= 0 || cfg.MaxAuthAttempts <= 0 {
+	if cfg.MaxConnections <= 0 || cfg.MaxRecipients <= 0 || cfg.MaxMessageBytes <= 0 || cfg.MaxCommandBytes <= 0 || cfg.MaxDataLineBytes <= 0 || cfg.MaxAuthAttempts <= 0 || cfg.Memory == nil {
 		return nil, errors.New("SMTP submission limits must be positive")
 	}
 	if cfg.IdleTimeout <= 0 || cfg.CommandTimeout <= 0 || cfg.DataTimeout <= 0 {
 		return nil, errors.New("SMTP submission timeouts must be positive")
-	}
-	if cfg.AccountMessageRate <= 0 {
-		cfg.AccountMessageRate = 200
-	}
-	if cfg.AccountMessageWindow <= 0 {
-		cfg.AccountMessageWindow = time.Hour
-	}
-	messageRate, err := abuse.NewKeyRateGate(cfg.AccountMessageRate, cfg.AccountMessageWindow)
-	if err != nil {
-		return nil, fmt.Errorf("create SMTP submission message limiter: %w", err)
 	}
 	if strings.TrimSpace(cfg.TLSCertFile) == "" || strings.TrimSpace(cfg.TLSKeyFile) == "" {
 		return nil, errors.New("SMTP submission requires a TLS certificate and key")
@@ -85,7 +74,7 @@ func NewSubmissionServer(cfg SubmissionConfig, auth *appauth.Service, service *s
 		return nil, fmt.Errorf("load SMTP submission TLS certificate: %w", err)
 	}
 	return &SubmissionServer{
-		cfg: cfg, auth: auth, submission: service, credentials: credentials, messageRate: messageRate, traffic: cfg.TrafficGate, logger: logger, metrics: cfg.Metrics,
+		cfg: cfg, auth: auth, submission: service, credentials: credentials, traffic: cfg.TrafficGate, logger: logger, metrics: cfg.Metrics,
 		tlsConfig: &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12},
 	}, nil
 }
@@ -110,8 +99,11 @@ type submissionState struct {
 	tlsActive     bool
 	authenticated bool
 	account       domainidentity.Account
+	credVersion   int64
+	appCredential string
 	mailFromSet   bool
 	mailFrom      string
+	declaredSize  int64
 	recipients    []string
 	recipientSet  map[string]struct{}
 	authAttempts  int
@@ -120,6 +112,7 @@ type submissionState struct {
 func (s *submissionState) resetTransaction() {
 	s.mailFromSet = false
 	s.mailFrom = ""
+	s.declaredSize = 0
 	s.recipients = nil
 	s.recipientSet = make(map[string]struct{})
 }
@@ -262,7 +255,7 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 			}
 
 			callCtx, cancel := context.WithTimeout(ctx, s.cfg.CommandTimeout)
-			account, authErr := s.auth.AuthenticateProtocol(callCtx, username, password)
+			identity, authErr := s.auth.AuthenticateProtocol(callCtx, username, password)
 			cancel()
 			if authErr != nil {
 				if errors.Is(authErr, appauth.ErrSecondFactorRequired) {
@@ -298,7 +291,7 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 			if s.metrics != nil {
 				s.metrics.Inc("submission_auth_success_total")
 			}
-			state.authenticated, state.account = true, account
+			state.authenticated, state.account, state.credVersion, state.appCredential = true, identity.Account, identity.CredentialVersion, identity.AppCredentialID
 			if s.reply(conn, writer, 235, "2.7.0 Authentication successful") != nil {
 				return
 			}
@@ -338,6 +331,7 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 				}
 			}
 			state.mailFromSet, state.mailFrom = true, canonical
+			state.declaredSize = declaredSize
 			if s.reply(conn, writer, 250, "2.1.0 Sender OK") != nil {
 				return
 			}
@@ -396,11 +390,10 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 				}
 				continue
 			}
-			// Authentication limits expensive password work; this independent
-			// account budget limits what a successfully authenticated (or
-			// compromised) credential can enqueue. Charge before DATA so an
-			// over-budget client cannot make us receive a large body first.
-			if err := s.messageRate.Allow(state.account.ID); err != nil {
+			// The submission service charges the account budget. Checking it
+			// here lets an over-budget client be refused before it uploads a
+			// large body.
+			if !s.submission.MessageBudgetAvailable(state.account.Kind == domainidentity.KindApplication, state.account.ID) {
 				if s.metrics != nil {
 					s.metrics.Inc("submission_message_rate_limited_total")
 				}
@@ -409,13 +402,38 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 				}
 				continue
 			}
+			// A declared SIZE is reserved in full before the client uploads
+			// anything. Growing reservations chunk by chunk lets many clients
+			// each hold part of the budget and starve one another.
+			lease := s.cfg.Memory.NewLease()
+			if state.declaredSize > 0 && !lease.Grow(state.declaredSize) {
+				state.resetTransaction()
+				if s.metrics != nil {
+					s.metrics.Inc("submission_data_memory_rejected_total")
+				}
+				if s.reply(conn, writer, 451, "4.3.1 Insufficient system resources; try again later") != nil {
+					return
+				}
+				continue
+			}
 			if s.reply(conn, writer, 354, "End data with <CRLF>.<CRLF>") != nil {
+				lease.Release()
 				return
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(s.cfg.DataTimeout))
-			raw, err := readData(reader, s.cfg.MaxMessageBytes, s.cfg.MaxDataLineBytes)
+			raw, err := readData(reader, s.cfg.MaxMessageBytes, s.cfg.MaxDataLineBytes, lease.Grow)
 			if err != nil {
+				lease.Release()
 				state.resetTransaction()
+				if errors.Is(err, errDataNoMemory) {
+					if s.metrics != nil {
+						s.metrics.Inc("submission_data_memory_rejected_total")
+					}
+					if s.reply(conn, writer, 451, "4.3.1 Insufficient system resources; try again later") != nil {
+						return
+					}
+					continue
+				}
 				if errors.Is(err, errDataTooLarge) {
 					if s.reply(conn, writer, 552, "5.3.4 Message size exceeds fixed maximum message size") != nil {
 						return
@@ -432,6 +450,7 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 			}
 			traceID, traceErr := newSubmissionTraceID()
 			if traceErr != nil {
+				lease.Release()
 				state.resetTransaction()
 				logger.Error("generate SMTP submission trace id", "error", traceErr)
 				if s.reply(conn, writer, 451, "4.3.0 Temporary local problem") != nil {
@@ -444,14 +463,21 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 				Protocol: "ESMTPSA", TraceID: traceID, At: time.Now().UTC(),
 			}
 			input := submission.RawInput{
-				AccountID: state.account.ID, EnvelopeSender: state.mailFrom, Recipients: append([]string(nil), state.recipients...),
+				AccountID: state.account.ID, Application: state.account.Kind == domainidentity.KindApplication, MessageTTL: state.account.MessageTTL, CredentialVersion: &state.credVersion, AppCredentialID: state.appCredential, EnvelopeSender: state.mailFrom, Recipients: append([]string(nil), state.recipients...),
 				RawMessage: raw, TransportReceived: &received,
 			}
 			callCtx, cancel := context.WithTimeout(ctx, s.cfg.DataTimeout)
 			result, submitErr := s.submission.SubmitRaw(callCtx, input)
 			cancel()
+			lease.Release()
 			state.resetTransaction()
 			if submitErr != nil {
+				if errors.Is(submitErr, submission.ErrCredentialRevoked) {
+					// Close so the client re-authenticates and learns the real
+					// state, instead of seeing a permanent per-message failure.
+					_ = s.reply(conn, writer, 421, "4.7.0 Credentials changed; reconnect and authenticate again")
+					return
+				}
 				code, text := submissionErrorReply(submitErr)
 				logger.Warn("SMTP submission rejected after DATA", "error", submitErr, "reply_code", code)
 				if s.reply(conn, writer, code, text) != nil {
@@ -462,7 +488,7 @@ func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net
 			if s.metrics != nil {
 				s.metrics.Inc("submission_messages_accepted_total")
 			}
-			logger.Info("SMTP message queued", "trace_id", result.TraceID, "message_id", result.MessageID, "account_id", state.account.ID)
+			logger.Info("SMTP message queued", "trace_id", result.TraceID, "message_id", result.MessageID, "account_id", state.account.ID, "duplicate", result.Duplicate)
 			if s.reply(conn, writer, 250, "2.0.0 Queued as "+result.TraceID) != nil {
 				return
 			}
@@ -632,6 +658,8 @@ func submissionErrorReply(err error) (int, string) {
 		return 552, "5.3.4 Message size exceeds fixed maximum message size"
 	case errors.Is(err, submission.ErrInvalidMessage), errors.Is(err, submission.ErrInvalidSender):
 		return 554, "5.6.0 Invalid message content"
+	case errors.Is(err, submission.ErrMessageIDReused):
+		return 550, "5.6.0 Message-ID was already used for a different message"
 	case errors.Is(err, submission.ErrRateLimited):
 		return 451, "4.7.0 Submission rate limit exceeded; try again later"
 	case errors.Is(err, appstorage.ErrMailboxQuotaExceeded):

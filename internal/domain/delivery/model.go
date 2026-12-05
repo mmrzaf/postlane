@@ -10,6 +10,16 @@ const (
 	StatusDeferred   JobStatus = "deferred"
 	StatusDelivered  JobStatus = "delivered"
 	StatusFailed     JobStatus = "failed"
+	// StatusExpired means the message outlived its usefulness (an application
+	// account TTL) before it was delivered. No bounce is generated.
+	StatusExpired JobStatus = "expired"
+)
+
+// Queue priorities: lower is claimed first. Transactional mail (one-time codes,
+// receipts) must not wait behind bulk traffic.
+const (
+	PriorityTransactional = 0
+	PriorityStandard      = 1
 )
 
 type Outcome string
@@ -28,6 +38,8 @@ type Job struct {
 	Attempt         int
 	RetryGeneration int
 	CreatedAt       time.Time
+	// ExpiresAt is zero when the job never expires.
+	ExpiresAt time.Time
 }
 
 type Message struct {
@@ -40,6 +52,10 @@ type Message struct {
 	Subject            string
 	FromHeader         string
 	CreatedAt          time.Time
+	// SuppressBounce is set when the submitter has no mailbox to receive a
+	// failure notification (an application account); its backend reads the
+	// status API instead.
+	SuppressBounce bool
 }
 
 type Result struct {

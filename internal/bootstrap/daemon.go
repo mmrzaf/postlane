@@ -7,6 +7,7 @@ import (
 
 	"postlane/internal/adapters/httpweb"
 	"postlane/internal/adapters/smtp"
+	"postlane/internal/platform/config"
 )
 
 type Daemon struct {
@@ -21,6 +22,8 @@ func NewDaemon(app *App) (*Daemon, error) {
 		return nil, fmt.Errorf("application runtime is required")
 	}
 	cfg := app.Config
+
+	dataMemory := smtp.NewMemoryBudget(cfg.SMTP.DataMemoryBytes)
 
 	inboundServer, err := smtp.NewServer(smtp.Config{
 		Hostname:         cfg.Server.Hostname,
@@ -37,6 +40,7 @@ func NewDaemon(app *App) (*Daemon, error) {
 		TLSKeyFile:       cfg.SMTP.Inbound.TLS.KeyFile,
 		TrafficGate:      app.Abuse,
 		Metrics:          app.Metrics,
+		Memory:           dataMemory,
 	}, app.Inbound, app.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("create SMTP receiver: %w", err)
@@ -45,23 +49,22 @@ func NewDaemon(app *App) (*Daemon, error) {
 	var submissionServer *smtp.SubmissionServer
 	if cfg.SMTP.Submission.Enabled {
 		submissionServer, err = smtp.NewSubmissionServer(smtp.SubmissionConfig{
-			Hostname:             cfg.Server.Hostname,
-			ListenAddress:        cfg.SMTP.Submission.ListenAddress,
-			MaxConnections:       cfg.SMTP.Submission.MaxConnections,
-			MaxRecipients:        cfg.SMTP.Submission.MaxRecipients,
-			MaxMessageBytes:      cfg.Mail.MaxMessageBytes,
-			MaxCommandBytes:      cfg.SMTP.Submission.MaxCommandBytes,
-			MaxDataLineBytes:     cfg.SMTP.Submission.MaxDataLineBytes,
-			MaxAuthAttempts:      cfg.SMTP.Submission.MaxAuthAttempts,
-			AccountMessageRate:   cfg.Outbound.AccountMessageRate,
-			AccountMessageWindow: cfg.Outbound.AccountMessageWindow,
-			IdleTimeout:          cfg.SMTP.Submission.IdleTimeout,
-			CommandTimeout:       cfg.SMTP.Submission.CommandTimeout,
-			DataTimeout:          cfg.SMTP.Submission.DataTimeout,
-			TLSCertFile:          cfg.SMTP.Submission.TLS.CertFile,
-			TLSKeyFile:           cfg.SMTP.Submission.TLS.KeyFile,
-			TrafficGate:          app.Abuse,
-			Metrics:              app.Metrics,
+			Hostname:         cfg.Server.Hostname,
+			ListenAddress:    cfg.SMTP.Submission.ListenAddress,
+			MaxConnections:   cfg.SMTP.Submission.MaxConnections,
+			MaxRecipients:    cfg.SMTP.Submission.MaxRecipients,
+			MaxMessageBytes:  cfg.Mail.MaxMessageBytes,
+			MaxCommandBytes:  cfg.SMTP.Submission.MaxCommandBytes,
+			MaxDataLineBytes: cfg.SMTP.Submission.MaxDataLineBytes,
+			MaxAuthAttempts:  cfg.SMTP.Submission.MaxAuthAttempts,
+			IdleTimeout:      cfg.SMTP.Submission.IdleTimeout,
+			CommandTimeout:   cfg.SMTP.Submission.CommandTimeout,
+			DataTimeout:      cfg.SMTP.Submission.DataTimeout,
+			TLSCertFile:      cfg.SMTP.Submission.TLS.CertFile,
+			TLSKeyFile:       cfg.SMTP.Submission.TLS.KeyFile,
+			TrafficGate:      app.Abuse,
+			Metrics:          app.Metrics,
+			Memory:           dataMemory,
 		}, app.Auth, app.Submission, app.CredentialAbuse, app.Logger)
 		if err != nil {
 			return nil, fmt.Errorf("create SMTP submission server: %w", err)
@@ -69,16 +72,16 @@ func NewDaemon(app *App) (*Daemon, error) {
 	}
 
 	webServer, err := httpweb.NewServer(httpweb.Config{
-		ListenAddress: cfg.HTTP.ListenAddress, PublicOrigin: cfg.HTTP.PublicOrigin, Domain: cfg.Mail.Domain,
+		ListenAddress: cfg.HTTP.ListenAddress, PublicOrigin: cfg.HTTP.PublicOrigin, Domain: cfg.Mail.Domain, AdminMFAOptional: !cfg.HTTP.AdminRequireMFA,
 		TrustedProxyCIDRs: cfg.HTTP.TrustedProxyCIDRs,
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout, ReadTimeout: cfg.HTTP.ReadTimeout,
 		WriteTimeout: cfg.HTTP.WriteTimeout, IdleTimeout: cfg.HTTP.IdleTimeout, MaxMessageBytes: cfg.Mail.MaxMessageBytes, MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
 		MetricsToken: cfg.Operations.MetricsToken, Hostname: cfg.Server.Hostname,
 		DKIMSelector: cfg.DKIM.Selector, CatchAllEnabled: cfg.Mail.CatchAll.Enabled,
-		CatchAllAccount: cfg.Mail.CatchAll.AccountUsername, MailboxQuotaBytes: cfg.Storage.MailboxQuotaBytes,
+		CatchAllAccount: cfg.Mail.CatchAll.AccountUsername, MailboxQuotaBytes: cfg.Storage.MailboxQuotaBytes, Brand: webBrand(cfg.Brand),
 	}, httpweb.Dependencies{
 		Auth: app.Auth, Mailbox: app.Mailbox, Submission: app.Submission, Identity: app.Identity, MFA: app.MFA,
-		Operations: app.Operations, Diagnostics: app.Diagnostics, Credentials: app.CredentialAbuse, Metrics: app.Metrics, Logger: app.Logger,
+		Operations: app.Operations, Diagnostics: app.Diagnostics, Credentials: app.CredentialAbuse, Statuses: app.Statuses, Metrics: app.Metrics, Logger: app.Logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create webmail server: %w", err)
@@ -126,4 +129,17 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return first
 	}
 	return nil
+}
+
+func webBrand(brand config.BrandConfig) httpweb.Brand {
+	asset := func(a *config.BrandAsset) *httpweb.BrandAsset {
+		if a == nil {
+			return nil
+		}
+		return &httpweb.BrandAsset{Data: a.Data, ContentType: a.ContentType}
+	}
+	return httpweb.Brand{
+		Name: brand.Name, LoginNotice: brand.LoginNotice, Accent: brand.Accent, AccentForeground: brand.AccentForeground,
+		Logo: asset(brand.Logo), Favicon: asset(brand.Favicon),
+	}
 }

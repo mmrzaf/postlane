@@ -13,6 +13,7 @@ import (
 	appdelivery "postlane/internal/application/delivery"
 	appstorage "postlane/internal/application/storage"
 	domaindelivery "postlane/internal/domain/delivery"
+	"postlane/internal/domain/textutil"
 )
 
 var _ appdelivery.Repository = (*DeliveryRepository)(nil)
@@ -50,7 +51,7 @@ func (r *DeliveryRepository) ClaimDue(ctx context.Context, workerID string, now 
 			FROM delivery_jobs
 			WHERE status IN ('pending', 'deferred')
 			  AND next_attempt_at <= $2
-			ORDER BY next_attempt_at, created_at, id
+			ORDER BY priority, next_attempt_at, created_at, id
 			FOR UPDATE SKIP LOCKED
 			LIMIT $3
 		)
@@ -62,7 +63,7 @@ func (r *DeliveryRepository) ClaimDue(ctx context.Context, workerID string, now 
 		    updated_at = $2
 		FROM candidates c
 		WHERE j.id = c.id
-		RETURNING j.id::text, j.message_id::text, j.recipient, j.attempt_count, j.retry_generation, j.created_at
+		RETURNING j.id::text, j.message_id::text, j.recipient, j.attempt_count, j.retry_generation, j.created_at, j.expires_at
 	`, workerID, now, limit, postgresInterval(lease))
 	if err != nil {
 		return nil, fmt.Errorf("claim delivery jobs: %w", err)
@@ -71,8 +72,12 @@ func (r *DeliveryRepository) ClaimDue(ctx context.Context, workerID string, now 
 	var jobs []domaindelivery.Job
 	for rows.Next() {
 		var job domaindelivery.Job
-		if err := rows.Scan(&job.ID, &job.MessageID, &job.Recipient, &job.Attempt, &job.RetryGeneration, &job.CreatedAt); err != nil {
+		var expiresAt *time.Time
+		if err := rows.Scan(&job.ID, &job.MessageID, &job.Recipient, &job.Attempt, &job.RetryGeneration, &job.CreatedAt, &expiresAt); err != nil {
 			return nil, fmt.Errorf("scan delivery job: %w", err)
+		}
+		if expiresAt != nil {
+			job.ExpiresAt = *expiresAt
 		}
 		jobs = append(jobs, job)
 	}
@@ -104,14 +109,17 @@ func (r *DeliveryRepository) LoadMessage(ctx context.Context, messageID string) 
 	var message domaindelivery.Message
 	err := r.pool.QueryRow(ctx, `
 		SELECT
-			id::text, trace_id, COALESCE(internet_message_id, ''),
-			COALESCE(submitted_by_account_id::text, ''), envelope_sender,
-			raw_message, subject, from_header, created_at
-		FROM messages
-		WHERE id = $1::uuid AND direction = 'outbound'
+			m.id::text, m.trace_id, COALESCE(m.internet_message_id, ''),
+			COALESCE(m.submitted_by_account_id::text, ''), m.envelope_sender,
+			m.raw_message, m.subject, m.from_header, m.created_at,
+			COALESCE(a.kind = 'application', FALSE)
+		FROM messages m
+		LEFT JOIN accounts a ON a.id = m.submitted_by_account_id
+		WHERE m.id = $1::uuid AND m.direction = 'outbound'
 	`, messageID).Scan(
 		&message.ID, &message.TraceID, &message.InternetMessageID, &message.SubmitterAccountID,
 		&message.EnvelopeSender, &message.Raw, &message.Subject, &message.FromHeader, &message.CreatedAt,
+		&message.SuppressBounce,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return domaindelivery.Message{}, appdelivery.ErrJobNotFound
@@ -144,6 +152,36 @@ func (r *DeliveryRepository) FinishDeferred(ctx context.Context, job domaindeliv
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	if err := updateJobTx(ctx, tx, job, "deferred", result, &nextAttempt, finishedAt); err != nil {
+		return err
+	}
+	if err := insertAttemptTx(ctx, tx, job, result, finishedAt); err != nil {
+		return err
+	}
+	return commitDeliveryTx(ctx, tx)
+}
+
+func (r *DeliveryRepository) ExpireDue(ctx context.Context, now time.Time) (int, error) {
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE delivery_jobs
+		SET status = 'expired',
+		    failed_at = $1,
+		    last_error = CASE WHEN last_error = '' THEN 'message expired before it could be delivered' ELSE last_error || '; message expired before it could be delivered' END,
+		    updated_at = $1
+		WHERE status IN ('pending', 'deferred') AND expires_at IS NOT NULL AND expires_at <= $1
+	`, now)
+	if err != nil {
+		return 0, fmt.Errorf("expire delivery jobs: %w", err)
+	}
+	return int(tag.RowsAffected()), nil
+}
+
+func (r *DeliveryRepository) FinishExpired(ctx context.Context, job domaindelivery.Job, result domaindelivery.Result, finishedAt time.Time) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin expire delivery: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := updateJobTx(ctx, tx, job, "expired", result, nil, finishedAt); err != nil {
 		return err
 	}
 	if err := insertAttemptTx(ctx, tx, job, result, finishedAt); err != nil {
@@ -242,10 +280,10 @@ func updateJobTx(ctx context.Context, tx pgx.Tx, job domaindelivery.Job, status 
 		    last_smtp_code = $5,
 		    last_error = $6,
 		    delivered_at = CASE WHEN $3 = 'delivered' THEN $7 ELSE delivered_at END,
-		    failed_at = CASE WHEN $3 = 'failed' THEN $7 ELSE failed_at END,
+		    failed_at = CASE WHEN $3 IN ('failed', 'expired') THEN $7 ELSE failed_at END,
 		    updated_at = $7
 		WHERE id = $1::uuid AND status = 'processing' AND attempt_count = $2
-	`, job.ID, job.Attempt, status, next, smtpCode, truncateDB(lastError, 4000), finishedAt)
+	`, job.ID, job.Attempt, status, next, smtpCode, textutil.StorableText(lastError, 4000), finishedAt)
 	if err != nil {
 		return fmt.Errorf("update delivery job: %w", err)
 	}
@@ -269,7 +307,7 @@ func insertAttemptTx(ctx context.Context, tx pgx.Tx, job domaindelivery.Job, res
 			job_id, retry_generation, attempt_number, outcome, remote_host, smtp_code, response, error_text, finished_at
 		)
 		VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9)
-	`, job.ID, job.RetryGeneration, job.Attempt, string(result.Outcome), truncateDB(result.RemoteHost, 998), smtpCode, truncateDB(result.Response, 4000), truncateDB(errorText, 4000), finishedAt); err != nil {
+	`, job.ID, job.RetryGeneration, job.Attempt, string(result.Outcome), textutil.StorableText(result.RemoteHost, 998), smtpCode, textutil.StorableText(result.Response, 4000), textutil.StorableText(errorText, 4000), finishedAt); err != nil {
 		return fmt.Errorf("insert delivery attempt: %w", err)
 	}
 	return nil
@@ -284,18 +322,4 @@ func commitDeliveryTx(ctx context.Context, tx pgx.Tx) error {
 
 func postgresInterval(value time.Duration) string {
 	return fmt.Sprintf("%f seconds", value.Seconds())
-}
-
-func truncateDB(value string, max int) string {
-	if len(value) <= max {
-		return value
-	}
-	return value[:max]
-}
-
-func nonempty(value, fallback string) string {
-	if strings.TrimSpace(value) != "" {
-		return value
-	}
-	return fallback
 }

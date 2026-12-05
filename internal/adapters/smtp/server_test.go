@@ -63,6 +63,7 @@ func (f *sizedFakeHandler) CheckRecipientSize(ctx context.Context, address strin
 func newTestServer(t *testing.T, handler Handler) *Server {
 	t.Helper()
 	server, err := NewServer(Config{
+		Memory:           NewMemoryBudget(64 << 20),
 		Hostname:         "mail.example.com",
 		ListenAddress:    "127.0.0.1:0",
 		MaxConnections:   10,
@@ -196,7 +197,7 @@ func TestReadDataDrainsOversizedMessage(t *testing.T) {
 	t.Parallel()
 
 	reader := bufio.NewReader(strings.NewReader("12345\r\n67890\r\n.\r\nNEXT\r\n"))
-	_, err := readData(reader, 8, 1000)
+	_, err := readData(reader, 8, 1000, nil)
 	if !errors.Is(err, errDataTooLarge) {
 		t.Fatalf("readData() error = %v", err)
 	}
@@ -293,7 +294,7 @@ func TestSMTPRejectsBareLFCommandFraming(t *testing.T) {
 func TestSMTPRejectsBareLFInsideData(t *testing.T) {
 	t.Parallel()
 	reader := bufio.NewReader(strings.NewReader("From: a@example.net\r\n\n.\r\n"))
-	_, err := readData(reader, 1024, 1000)
+	_, err := readData(reader, 1024, 1000, nil)
 	if !errors.Is(err, errInvalidLineEnding) {
 		t.Fatalf("readData() error = %v, want invalid line ending", err)
 	}

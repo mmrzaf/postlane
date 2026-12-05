@@ -23,6 +23,7 @@ type Config struct {
 	Outbound    OutboundConfig
 	DKIM        DKIMConfig
 	HTTP        HTTPConfig
+	Brand       BrandConfig
 	Database    DatabaseConfig
 	Password    PasswordConfig
 	Security    SecurityConfig
@@ -100,8 +101,11 @@ type CatchAllConfig struct {
 }
 
 type SMTPConfig struct {
-	Inbound    SMTPInboundConfig
-	Submission SMTPSubmissionConfig
+	// DataMemoryBytes bounds the memory pinned by all in-flight SMTP messages
+	// across both listeners.
+	DataMemoryBytes int64
+	Inbound         SMTPInboundConfig
+	Submission      SMTPSubmissionConfig
 }
 
 type SMTPInboundConfig struct {
@@ -151,6 +155,9 @@ type OutboundConfig struct {
 	AccountMessageWindow   time.Duration
 	AccountRecipientRate   int
 	AccountRecipientWindow time.Duration
+	// Budgets for application accounts, over the same windows.
+	ApplicationMessageRate   int
+	ApplicationRecipientRate int
 }
 
 type DKIMConfig struct {
@@ -200,6 +207,7 @@ type HTTPConfig struct {
 	PublicOrigin      string
 	TrustedProxyCIDRs []netip.Prefix
 	SessionTTL        time.Duration
+	AdminRequireMFA   bool
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
@@ -267,6 +275,16 @@ func Load() (Config, error) {
 	)
 	if err != nil {
 		return Config{}, err
+	}
+
+	cfg.SMTP.DataMemoryBytes, err = envInt64("POSTLANE_SMTP_DATA_MEMORY_BYTES", 256*1024*1024, 1024*1024, 1<<40)
+	if err != nil {
+		return Config{}, err
+	}
+	// Each message pins roughly three times its size while processed, so a
+	// budget below that could never accept a maximum-size message.
+	if minimum := 3 * cfg.Mail.MaxMessageBytes; cfg.SMTP.DataMemoryBytes < minimum {
+		return Config{}, fmt.Errorf("POSTLANE_SMTP_DATA_MEMORY_BYTES must be at least 3 x POSTLANE_MAX_MESSAGE_BYTES (%d)", minimum)
 	}
 
 	cfg.Storage.MailboxQuotaBytes, err = envInt64("POSTLANE_MAILBOX_QUOTA_BYTES", 5*1024*1024*1024, 128*1024*1024, 1<<60)
@@ -559,6 +577,14 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	cfg.Outbound.ApplicationMessageRate, err = envInt("POSTLANE_OUTBOUND_APP_MESSAGE_RATE", 6000, 1, 10_000_000)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Outbound.ApplicationRecipientRate, err = envInt("POSTLANE_OUTBOUND_APP_RECIPIENT_RATE", 12000, 1, 50_000_000)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.Outbound.AccountRecipientRate, err = envInt("POSTLANE_OUTBOUND_ACCOUNT_RECIPIENT_RATE", 500, 1, 5_000_000)
 	if err != nil {
 		return Config{}, err
@@ -579,11 +605,18 @@ func Load() (Config, error) {
 	}
 
 	cfg.HTTP.ListenAddress = envOrDefault("POSTLANE_HTTP_LISTEN", ":8080")
+	if cfg.HTTP.AdminRequireMFA, err = envBool("POSTLANE_ADMIN_REQUIRE_MFA", true); err != nil {
+		return Config{}, err
+	}
 	cfg.HTTP.PublicOrigin = strings.TrimRight(envOrDefault("POSTLANE_PUBLIC_ORIGIN", "https://"+cfg.Server.Hostname), "/")
 	if !strings.HasPrefix(cfg.HTTP.PublicOrigin, "https://") {
 		return Config{}, errors.New("POSTLANE_PUBLIC_ORIGIN must use https://")
 	}
 	cfg.HTTP.TrustedProxyCIDRs, err = envPrefixes("POSTLANE_HTTP_TRUSTED_PROXY_CIDRS")
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.Brand, err = loadBrand()
 	if err != nil {
 		return Config{}, err
 	}

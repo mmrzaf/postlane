@@ -13,6 +13,7 @@ import (
 	"postlane/internal/application/mailtrace"
 	"postlane/internal/application/routing"
 	domainmail "postlane/internal/domain/mail"
+	"postlane/internal/domain/textutil"
 )
 
 type Options struct {
@@ -163,9 +164,5 @@ func newTraceID() (string, error) {
 }
 
 func truncateError(err error, max int) string {
-	value := strings.ReplaceAll(err.Error(), "\x00", "�")
-	if len(value) <= max {
-		return value
-	}
-	return value[:max]
+	return textutil.StorableText(err.Error(), max)
 }

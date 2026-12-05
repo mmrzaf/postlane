@@ -236,6 +236,16 @@ func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 			s.render(w, http.StatusUnauthorized, "security", data)
 			return
 		}
+		if errors.Is(err, appmfa.ErrAlreadyEnabled) {
+			data.Error = "Two-factor authentication is already enabled; your recovery codes were shown when it was first confirmed."
+			s.render(w, http.StatusConflict, "security", data)
+			return
+		}
+		if errors.Is(err, appmfa.ErrSetupChanged) {
+			data.Error = "Setup was restarted in another window. Scan the new code and try again."
+			s.render(w, http.StatusConflict, "security", data)
+			return
+		}
 		if errors.Is(err, appmfa.ErrNotEnabled) {
 			data.Error = "Start two-factor setup first."
 			s.render(w, http.StatusBadRequest, "security", data)
@@ -288,13 +298,47 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	if err := s.auth.RevokeAccountSessions(r.Context(), session.Account.ID); err != nil {
-		s.logger.Error("revoke sessions after MFA disable", "error", err, "account_id", session.Account.ID)
+	s.clearSessionCookie(w)
+	http.Redirect(w, r, "/login?mfa_disabled=1", http.StatusSeeOther)
+}
+
+func (s *Server) handleMFARecoveryRegenerate(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	data, err := s.securityPageDataWithWriter(w, r)
+	if err != nil {
+		s.logger.Error("prepare recovery regenerate page", "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	s.clearSessionCookie(w)
-	http.Redirect(w, r, "/login?mfa_disabled=1", http.StatusSeeOther)
+	if !data.MFAEnabled {
+		data.Error = "Two-factor authentication is not enabled."
+		s.render(w, http.StatusBadRequest, "security", data)
+		return
+	}
+	if !s.verifySecurityPassword(w, r, &data, r.Form.Get("current_password")) {
+		return
+	}
+	ok, err := s.mfa.Verify(r.Context(), session.Account.ID, r.Form.Get("code"))
+	if err != nil {
+		s.logger.Error("verify MFA before recovery regenerate", "error", err, "account_id", session.Account.ID)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if !ok {
+		data.Error = "Authenticator or recovery code is not valid."
+		s.render(w, http.StatusUnauthorized, "security", data)
+		return
+	}
+	codes, err := s.mfa.RegenerateRecoveryCodes(r.Context(), session.Account.ID)
+	if err != nil {
+		s.logger.Error("regenerate recovery codes", "error", err, "account_id", session.Account.ID)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	data.MFARecoveryLeft = len(codes)
+	data.MFARecoveryCodes = codes
+	data.Notice = "New recovery codes created. The previous codes no longer work. Save these now; they are shown only once."
+	s.render(w, http.StatusOK, "security", data)
 }
 
 func (s *Server) verifySecurityPassword(w http.ResponseWriter, r *http.Request, data *securityPageData, password string) bool {
