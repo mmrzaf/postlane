@@ -14,7 +14,7 @@ Postlane provides a compact, auditable mail system for one private/business doma
 
 ## Non-goals
 
-Postlane does not provide IMAP, POP3, JMAP, public signup, organizations/tenants, calendar/contact sync, mailing lists, newsletter/bulk delivery, or an extensible plugin ecosystem.
+Postlane does not provide IMAP, POP3, JMAP, public signup, organizations/tenants, calendar/contact sync, mailing lists, newsletter/bulk delivery, or an extensible plugin ecosystem. There is also no HTTP send endpoint and no webhooks: SMTP is the single submission path, and status is polled.
 
 ## Account/address model
 
@@ -67,11 +67,15 @@ An operator can reset a lost MFA configuration through the authenticated host CL
 
 Webmail compose and SMTP submission share the same application service. The shared service owns sender authorization, recipient normalization, account throughput limits, message limits, DKIM signing and persistence.
 
+Application accounts (`kind='application'`) are the identity for backends: no webmail login, revocable `plk_` credentials, transactional queue priority, a per-account message lifetime, and their own sending budget. A client-chosen `Message-ID` identifies a message per account: an identical resubmission returns the original receipt, and a different message reusing the id is refused with `550 5.6.0`. Webmail compose uses the same mechanism through a per-form key, so a double click sends once.
+
 SMTP submission additionally requires TLS and password authentication. Raw submitted headers are normalized/validated before signing. Postlane owns trace/authentication/DKIM fields; clients cannot inject them. Duplicate singleton headers are rejected, closing ambiguous `From`/signing behavior.
 
 ## Outbound queue
 
 Each external recipient is represented by a durable job. Workers claim due jobs with a lease. A crashed worker's lease is recovered.
+
+Application mail is claimed before ordinary mail. A job whose message lifetime has passed ends as `expired` without a bounce. Workers run in slots, so one slow remote does not hold back others, and outcomes are recorded even during shutdown. Backends read per-recipient results from `GET /api/v1/messages`; states describe what Postlane knows (`remotely_accepted` is the remote server's SMTP acceptance, not inbox placement).
 
 Temporary SMTP/network/DNS failures are retried. Early retries are fast for time-sensitive mail and include random jitter to avoid synchronized retry storms. Retry age and attempt counts are finite.
 

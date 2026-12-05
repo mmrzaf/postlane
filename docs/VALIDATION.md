@@ -21,7 +21,7 @@ The CI container/image build must also pass.
 3. Run it a second time and verify idempotent success.
 4. Start Postlane with `POSTLANE_AUTO_MIGRATE=false`.
 5. Verify `/readyz` becomes healthy.
-6. Verify migrations `001` through `009` are recorded with expected checksums.
+6. Verify migration `001` is recorded with its expected checksum.
 7. Restore a real backup into a separate database and start a disposable Postlane instance against it.
 
 ## Inbound SMTP

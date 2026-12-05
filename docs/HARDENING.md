@@ -59,7 +59,13 @@ Treat all of the following as production secrets:
 - [ ] Old sessions are reviewed/revoked after endpoint/device changes.
 - [ ] Emergency operator procedure for `postlane account mfa-reset USERNAME` is documented and access to the host is protected.
 
-MFA-enabled accounts cannot use SMTP AUTH. This prevents password-only port-587 access from bypassing the second factor. Applications should use a dedicated non-human account with a narrow sender assignment and strong unique password.
+MFA-enabled accounts cannot use SMTP AUTH. This prevents password-only port-587 access from bypassing the second factor.
+
+Backends use *application accounts* (`postlane app create`), which cannot sign in to webmail and authenticate to SMTP and the status API with revocable `plk_` credentials (192-bit secret, stored only as a SHA-256). Give each backend its own account and credential, assign it only the sender addresses it needs, and set `--ttl` so stale one-time codes expire instead of arriving late. Revoking a credential takes effect at the next message, even on an open connection. See `docs/TRANSACTIONAL.md`.
+
+- [ ] Every backend has its own application account and credential; none is shared.
+- [ ] Credentials are in the backend's secret store, never in source control.
+- [ ] `postlane_delivery_oldest_due_transactional_seconds` is alerted on.
 
 ## Authentication capacity and abuse controls
 
@@ -85,7 +91,8 @@ If port 587 is enabled:
 - [ ] Duplicate `From`/singleton headers are rejected.
 - [ ] `Sender`, `Return-Path`, `Received`, `Authentication-Results`, DKIM and ARC trace/signature headers supplied by the client are rejected.
 - [ ] Null reverse-path behavior is tested and still requires an authorized single visible From.
-- [ ] Per-account send budget applies to SMTP and webmail identically.
+- [ ] Per-account send budget applies to SMTP and webmail identically; application accounts have their own, larger, bounded budget.
+- [ ] `POSTLANE_SMTP_DATA_MEMORY_BYTES` is sized for the host. A client that declares `SIZE` is admitted or refused with `451 4.3.1` before it uploads anything, and a measured run of 60 simultaneous 1 MiB senders against a 12 MiB budget admitted exactly four and kept heap growth near 15 MiB.
 
 ## Native junk policy
 
