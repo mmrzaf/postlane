@@ -58,3 +58,13 @@ func TestReadPasswordFromPipe(t *testing.T) {
 		t.Fatalf("password = %q", password)
 	}
 }
+
+func TestAddressCommandsRejectOptionLikeAddresses(t *testing.T) {
+	for _, command := range []string{"add", "enable", "disable"} {
+		var stdout, stderr bytes.Buffer
+		code := runAddress(context.Background(), []string{command, "-h"}, &stdout, &stderr, Dependencies{})
+		if code != 2 || !strings.Contains(stderr.String(), "usage: postlane address") {
+			t.Errorf("address %s -h: code=%d stderr=%q", command, code, stderr.String())
+		}
+	}
+}

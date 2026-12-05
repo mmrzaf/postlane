@@ -325,7 +325,7 @@ func runAddress(ctx context.Context, args []string, stdout, stderr io.Writer, de
 
 	switch args[0] {
 	case "add":
-		if len(args) != 2 {
+		if len(args) != 2 || strings.HasPrefix(args[1], "-") {
 			fmt.Fprintln(stderr, "usage: postlane address add ADDRESS")
 			return 2
 		}
@@ -419,7 +419,7 @@ func runAddress(ctx context.Context, args []string, stdout, stderr io.Writer, de
 		})
 
 	case "enable", "disable":
-		if len(args) != 2 {
+		if len(args) != 2 || strings.HasPrefix(args[1], "-") {
 			fmt.Fprintf(stderr, "usage: postlane address %s ADDRESS\n", args[0])
 			return 2
 		}
