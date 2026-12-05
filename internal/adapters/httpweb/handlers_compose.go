@@ -106,7 +106,10 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 
 	attachments, err := readComposeAttachments(r, s.cfg.MaxMessageBytes)
 	if err != nil {
-		data.Error = err.Error()
+		data.Error = "Could not read an attachment."
+		if errors.Is(err, errAttachmentsTooLarge) {
+			data.Error = "Attachments exceed the message size limit."
+		}
 		s.render(w, http.StatusBadRequest, "compose", data)
 		return
 	}
@@ -390,6 +393,11 @@ func (s *Server) forwardedAttachments(r *http.Request, accountID, mailboxID stri
 	return attachments, append([]mailbox.AttachmentMeta(nil), message.Attachments...), nil
 }
 
+var (
+	errAttachmentUnreadable = errors.New("attachment could not be read")
+	errAttachmentsTooLarge  = errors.New("attachments exceed the message size limit")
+)
+
 func readComposeAttachments(r *http.Request, maxBytes int64) ([]submission.AttachmentInput, error) {
 	if r.MultipartForm == nil {
 		return nil, nil
@@ -400,20 +408,20 @@ func readComposeAttachments(r *http.Request, maxBytes int64) ([]submission.Attac
 	for _, header := range files {
 		file, err := header.Open()
 		if err != nil {
-			return nil, errors.New("Could not read an attachment.")
+			return nil, errAttachmentUnreadable
 		}
 		remaining := maxBytes - total
 		if remaining <= 0 {
 			file.Close()
-			return nil, errors.New("Attachments exceed the message size limit.")
+			return nil, errAttachmentsTooLarge
 		}
 		content, readErr := io.ReadAll(io.LimitReader(file, remaining+1))
 		closeErr := file.Close()
 		if readErr != nil || closeErr != nil {
-			return nil, errors.New("Could not read an attachment.")
+			return nil, errAttachmentUnreadable
 		}
 		if int64(len(content)) > remaining {
-			return nil, errors.New("Attachments exceed the message size limit.")
+			return nil, errAttachmentsTooLarge
 		}
 		total += int64(len(content))
 		contentType := strings.TrimSpace(header.Header.Get("Content-Type"))
