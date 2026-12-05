@@ -583,13 +583,27 @@ func TestSecurityHeadersHardenDynamicResponses(t *testing.T) {
 }
 
 func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
-	input := "<<metA>metA>"
-	out := isolateMessageHTML(input)
-	if navigationMetadata.MatchString(out) {
-		t.Fatalf("navigation metadata survived/synthesized: %q", out)
+	out := isolateMessageHTML("<<metA>metA>")
+	assertIsolated(t, out)
+	if strings.Contains(out, "<metA>") {
+		t.Fatalf("text re-formed a tag: %q", out)
 	}
-	if !strings.Contains(out, strippedNavigationMetadata) {
-		t.Fatalf("strip marker missing: %q", out)
+}
+
+func TestHTMLIsolationRewritesLinksAndDropsActiveContent(t *testing.T) {
+	out := isolateMessageHTML(`<p style="color:red" onclick="x()">Hi <a href="https://example.com/a?b=1&c=2" target="_top">link</a>` +
+		`<a href="javascript:alert(1)">bad</a></p><script>alert(1)</script><iframe src="//evil"></iframe>` +
+		`<style>td>p{margin:0}</style>`)
+	assertIsolated(t, out)
+	for _, want := range []string{`style="color:red"`, `href="https://example.com/a?b=1&amp;c=2"`, `target="_blank" rel="noopener noreferrer nofollow"`, "td>p{margin:0}", "Hi "} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lost %q: %q", want, out)
+		}
+	}
+	for _, banned := range []string{"alert(1)", "evil", "onclick", "javascript:"} {
+		if strings.Contains(out, banned) {
+			t.Fatalf("output kept %q: %q", banned, out)
+		}
 	}
 }
 
