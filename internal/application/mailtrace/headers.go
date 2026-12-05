@@ -5,7 +5,8 @@ import (
 	"net"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"postlane/internal/domain/textutil"
 )
 
 type Received struct {
@@ -168,14 +169,7 @@ func safeHeaderValue(value string, max int) string {
 		return r
 	}, value)
 	value = strings.Join(strings.Fields(value), " ")
-	if len(value) > max {
-		limit := max
-		for limit > 0 && !utf8.RuneStart(value[limit]) {
-			limit--
-		}
-		value = value[:limit]
-	}
-	return value
+	return textutil.TruncateUTF8(value, max)
 }
 
 func safeToken(value string, max int) string {
@@ -186,8 +180,5 @@ func safeToken(value string, max int) string {
 		}
 		return -1
 	}, value)
-	if len(value) > max {
-		value = value[:max]
-	}
 	return value
 }
