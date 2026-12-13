@@ -172,12 +172,13 @@ type webSubmissionRepo struct{}
 func (webSubmissionRepo) ListSenders(context.Context, string) ([]submission.SenderIdentity, error) {
 	return []submission.SenderIdentity{{Address: "alice@example.com", LocalPart: "alice", Default: true}}, nil
 }
-func (webSubmissionRepo) AuthorizeSender(_ context.Context, accountID, address string) (string, string, error) {
+func (webSubmissionRepo) AuthorizeSender(_ context.Context, accountID, address string) (submission.SenderIdentity, error) {
 	if accountID != "account-1" || address != "alice@example.com" {
-		return "", "", submission.ErrUnauthorizedSender
+		return submission.SenderIdentity{}, submission.ErrUnauthorizedSender
 	}
-	return "address-1", address, nil
+	return submission.SenderIdentity{ID: "address-1", Address: address, LocalPart: "alice", Name: "Alice"}, nil
 }
+func (webSubmissionRepo) SetSenderName(context.Context, string, string, string) error { return nil }
 func (webSubmissionRepo) StoreOutbound(context.Context, submission.StoredMessage) (submission.SubmitResult, error) {
 	return submission.SubmitResult{MessageID: "message-out", TraceID: "trace-out", RecipientCount: 1}, nil
 }
@@ -214,10 +215,28 @@ func (webMailboxRepo) GetAttachment(context.Context, string, string) (mailbox.At
 func (webMailboxRepo) FolderCounts(context.Context, string) (mailbox.FolderCounts, error) {
 	return mailbox.FolderCounts{mailbox.FolderInbox: 1}, nil
 }
-func (webMailboxRepo) SetRead(context.Context, string, string, bool) error               { return nil }
-func (webMailboxRepo) SetStarred(context.Context, string, string, bool) error            { return nil }
-func (webMailboxRepo) MoveMessage(context.Context, string, string, mailbox.Folder) error { return nil }
-func (webMailboxRepo) DeleteMessage(context.Context, string, string) (bool, error)       { return false, nil }
+func (webMailboxRepo) Conversation(context.Context, string, string, int) ([]mailbox.MessageSummary, error) {
+	return nil, nil
+}
+func (webMailboxRepo) SetRead(context.Context, string, []string, bool) error  { return nil }
+func (webMailboxRepo) SetStarred(context.Context, string, string, bool) error { return nil }
+func (webMailboxRepo) MoveMessages(_ context.Context, _ string, ids []string, folder mailbox.Folder) ([]mailbox.Moved, error) {
+	return movedTo(ids, folder), nil
+}
+func (webMailboxRepo) RestoreMessages(_ context.Context, _ string, ids []string, _ mailbox.Folder) ([]mailbox.Moved, error) {
+	return movedTo(ids, mailbox.FolderInbox), nil
+}
+
+func movedTo(ids []string, folder mailbox.Folder) []mailbox.Moved {
+	moved := make([]mailbox.Moved, len(ids))
+	for i, id := range ids {
+		moved[i] = mailbox.Moved{ID: id, Folder: folder}
+	}
+	return moved
+}
+func (webMailboxRepo) DeleteForever(_ context.Context, _ string, ids []string) (int, error) {
+	return len(ids), nil
+}
 func (webMailboxRepo) EmptyTrash(context.Context, string, int) (int, bool, error) {
 	return 0, false, nil
 }
@@ -230,6 +249,9 @@ func (r *webIdentityRepo) BootstrapAccountWithAddress(context.Context, string, s
 }
 func (r *webIdentityRepo) CreateAccountWithAddress(context.Context, string, string, string, domainidentity.Role, domainidentity.Kind, time.Duration, string) (domainidentity.Account, domainidentity.Address, error) {
 	return domainidentity.Account{}, domainidentity.Address{}, nil
+}
+func (r *webIdentityRepo) UpdatePreferences(context.Context, string, appidentity.Preferences) error {
+	return nil
 }
 func (r *webIdentityRepo) ListAccounts(context.Context) ([]domainidentity.Account, error) {
 	return []domainidentity.Account{r.account}, nil
@@ -312,7 +334,7 @@ func (webDKIMInspector) Inspect(string) (appdiag.DKIMKeyInfo, error) {
 // replaces it with hostile content.
 var webMessageHTML = "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">"
 
-var testBrand = Brand{Name: "Postlane", Accent: "#18181b", AccentForeground: "#ffffff"}
+var testBrand = Brand{Name: "Postlane", Accent: "#18181b", AccentForeground: "#ffffff", DarkAccent: "#e8eaef", DarkAccentForeground: "#000000"}
 
 func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 	t.Helper()
@@ -360,7 +382,7 @@ func newWebTestServerBranded(t *testing.T, brand Brand) (*Server, http.Handler) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20, Brand: brand}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, MFA: mfaService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Statuses: statusService, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	server, err := NewServer(Config{ListenAddress: ":0", PublicOrigin: "https://mail.example.com", Domain: "example.com", MetricsToken: "0123456789abcdefghijklmnop", ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, IdleTimeout: time.Second, MaxMessageBytes: 25 << 20, Brand: brand, DefaultZone: time.UTC}, Dependencies{Auth: authService, Mailbox: mailboxService, Submission: submissionService, Identity: identityService, MFA: mfaService, Operations: operationsService, Diagnostics: diagnosticsService, Credentials: credentialGate, Statuses: statusService, Metrics: metrics, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -469,7 +491,7 @@ func TestHTMLMessageIsSandboxedAndBlocksRemoteResources(t *testing.T) {
 		t.Fatalf("status=%d", response.Code)
 	}
 	policy := response.Header().Get("Content-Security-Policy")
-	if !strings.Contains(policy, "sandbox") || !strings.Contains(policy, "img-src 'none'") {
+	if !strings.Contains(policy, "sandbox") || !strings.Contains(policy, "img-src data:;") {
 		t.Fatalf("unsafe CSP: %q", policy)
 	}
 	body := response.Body.String()
@@ -478,6 +500,48 @@ func TestHTMLMessageIsSandboxedAndBlocksRemoteResources(t *testing.T) {
 	}
 	if !strings.Contains(body, "tracker.invalid/pixel") {
 		t.Fatal("expected non-executing original HTML content to remain")
+	}
+	if !strings.HasPrefix(body, `<!doctype html><html dir="auto"><body>`) || !strings.HasSuffix(body, "</body></html>") {
+		t.Fatalf("message HTML is not a direction-neutral document: %s", body)
+	}
+}
+
+func TestHTMLIsolationKeepsSenderDirection(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`<p>hi</p>`, `<!doctype html><html dir="auto"><body><p>hi</p></body></html>`},
+		{`<html dir="rtl" lang="fa"><body><p>سلام</p></body></html>`, `<!doctype html><html dir="rtl" lang="fa"><body><p>سلام</p></body></html>`},
+		{`<html dir="ltr"><body dir="RTL"><p>x</p>`, `<!doctype html><html dir="rtl"><body><p>x</p></body></html>`},
+		{`<html dir="sideways" lang="x&quot;y"><p>x</p>`, `<!doctype html><html dir="auto"><body><p>x</p></body></html>`},
+	}
+	for _, tc := range cases {
+		out := isolateMessageHTML(tc.in, nil)
+		if out != tc.want {
+			t.Errorf("isolate(%q) = %q, want %q", tc.in, out, tc.want)
+		}
+		if again := isolateMessageHTML(out, nil); again != out {
+			t.Errorf("not idempotent: %q then %q", out, again)
+		}
+	}
+}
+
+func TestHTMLIsolationEmbedsOnlyResolvedInlineImages(t *testing.T) {
+	resolve := func(id string) (string, bool) {
+		if id == "logo@x" {
+			return "data:image/png;base64,AAAA", true
+		}
+		return "", false
+	}
+	out := isolateMessageHTML(`<img src="cid:logo%40x"><img src="cid:missing@x"><img src="data:image/svg+xml,<svg/>"><img src="data:image/gif;base64,R0lG"><img src="https://tracker.invalid/p.gif">`, resolve)
+	assertIsolated(t, out)
+	for _, want := range []string{`<img src="data:image/png;base64,AAAA">`, `<img src="data:image/gif;base64,R0lG">`, `<img src="https://tracker.invalid/p.gif">`} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in %q", want, out)
+		}
+	}
+	for _, banned := range []string{"cid:", "svg"} {
+		if strings.Contains(out, banned) {
+			t.Errorf("kept %q in %q", banned, out)
+		}
 	}
 }
 
@@ -496,7 +560,8 @@ func TestReplyAddressPrefersReplyTo(t *testing.T) {
 func TestPopulateReplyAllUsesReplyToAndExcludesOwnAddresses(t *testing.T) {
 	t.Parallel()
 	data := composePageData{
-		From: "alice@example.com",
+		chrome: chrome{Zone: time.UTC},
+		From:   "alice@example.com",
 		Senders: []submission.SenderIdentity{
 			{Address: "alice@example.com", Default: true},
 			{Address: "support@example.com"},
@@ -614,7 +679,7 @@ func TestSecurityHeadersHardenDynamicResponses(t *testing.T) {
 }
 
 func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
-	out := isolateMessageHTML("<<metA>metA>")
+	out := isolateMessageHTML("<<metA>metA>", nil)
 	assertIsolated(t, out)
 	if strings.Contains(out, "<metA>") {
 		t.Fatalf("text re-formed a tag: %q", out)
@@ -622,9 +687,9 @@ func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
 }
 
 func TestHTMLIsolationRewritesLinksAndDropsActiveContent(t *testing.T) {
-	out := isolateMessageHTML(`<p style="color:red" onclick="x()">Hi <a href="https://example.com/a?b=1&c=2" target="_top">link</a>` +
-		`<a href="javascript:alert(1)">bad</a></p><script>alert(1)</script><iframe src="//evil"></iframe>` +
-		`<style>td>p{margin:0}</style>`)
+	out := isolateMessageHTML(`<p style="color:red" onclick="x()">Hi <a href="https://example.com/a?b=1&c=2" target="_top">link</a>`+
+		`<a href="javascript:alert(1)">bad</a></p><script>alert(1)</script><iframe src="//evil"></iframe>`+
+		`<style>td>p{margin:0}</style>`, nil)
 	assertIsolated(t, out)
 	for _, want := range []string{`style="color:red"`, `href="https://example.com/a?b=1&amp;c=2"`, `target="_blank" rel="noopener noreferrer nofollow"`, "td>p{margin:0}", "Hi "} {
 		if !strings.Contains(out, want) {
@@ -694,5 +759,38 @@ func TestBrandLogoRouteAbsentWithoutLogo(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://mail.example.com/assets/brand/logo", nil))
 	if rec.Code == http.StatusOK {
 		t.Fatalf("logo served without configuration: %d", rec.Code)
+	}
+}
+
+func TestListedAttachmentsOmitsInlineImagesShownInHTML(t *testing.T) {
+	detail := mailbox.MessageDetail{
+		HTMLBody: `<p><img src="CID:Logo@x"></p>`,
+		Attachments: []mailbox.AttachmentMeta{
+			{ID: "1", ContentID: "logo@x", ContentType: "image/png", SizeBytes: 10},
+			{ID: "2", ContentID: "unused@x", ContentType: "image/png", SizeBytes: 10},
+			{ID: "3", Filename: "report.pdf", ContentType: "application/pdf", SizeBytes: 10},
+		},
+	}
+	listed := listedAttachments(detail)
+	if len(listed) != 2 || listed[0].ID != "2" || listed[1].ID != "3" {
+		t.Fatalf("listed = %#v", listed)
+	}
+}
+
+func TestSafeRelativeRefusesEveryOffOriginForm(t *testing.T) {
+	for _, value := range []string{
+		"//evil.example", "/\t/evil.example", "/\n/evil.example", "/\\evil.example", "\\\\evil.example",
+		"https://evil.example", "javascript:alert(1)", "/%09", "evil", "",
+	} {
+		want := "/mail/inbox"
+		if value == "/%09" {
+			want = "/%09" // percent-encoded bytes are path data, not URL syntax
+		}
+		if got := safeRelative(value, "/mail/inbox"); got != want {
+			t.Errorf("safeRelative(%q) = %q", value, got)
+		}
+	}
+	if got := safeRelative("/mail/archive?page=2", "/"); got != "/mail/archive?page=2" {
+		t.Errorf("same-origin path refused: %q", got)
 	}
 }

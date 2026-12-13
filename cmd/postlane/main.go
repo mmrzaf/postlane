@@ -5,6 +5,9 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	// Account time zones must load on any host, including one without a
+	// system zoneinfo database; Go uses the system copy when there is one.
+	_ "time/tzdata"
 
 	"postlane/internal/bootstrap"
 )

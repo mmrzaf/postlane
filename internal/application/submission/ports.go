@@ -9,7 +9,8 @@ import (
 
 type SenderAuthorizer interface {
 	ListSenders(ctx context.Context, accountID string) ([]SenderIdentity, error)
-	AuthorizeSender(ctx context.Context, accountID, address string) (senderAddressID string, canonicalAddress string, err error)
+	AuthorizeSender(ctx context.Context, accountID, address string) (SenderIdentity, error)
+	SetSenderName(ctx context.Context, accountID, address, name string) error
 }
 
 type RecipientRouter interface {

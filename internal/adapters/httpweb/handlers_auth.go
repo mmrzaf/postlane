@@ -116,9 +116,20 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
+// safeRelative accepts only a same-origin path. Browsers drop tab and newline
+// characters from URLs and read a backslash as a slash, so "/\t/evil.example"
+// or "/\\evil.example" would otherwise become a protocol-relative redirect.
 func safeRelative(value, fallback string) string {
 	value = strings.TrimSpace(value)
-	if value == "" || !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.ContainsAny(value, "\\\r\n") {
+	if value == "" || !strings.HasPrefix(value, "/") {
+		return fallback
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || r == '\\' {
+			return fallback
+		}
+	}
+	if strings.HasPrefix(value, "//") {
 		return fallback
 	}
 	return value

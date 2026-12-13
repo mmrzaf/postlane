@@ -76,12 +76,13 @@ type submissionStore struct{ stored submission.StoredMessage }
 func (s *submissionStore) ListSenders(context.Context, string) ([]submission.SenderIdentity, error) {
 	return []submission.SenderIdentity{{Address: "support@example.com", LocalPart: "support", Default: true}}, nil
 }
-func (s *submissionStore) AuthorizeSender(_ context.Context, accountID, address string) (string, string, error) {
+func (s *submissionStore) AuthorizeSender(_ context.Context, accountID, address string) (submission.SenderIdentity, error) {
 	if accountID != "account-1" || !strings.EqualFold(address, "support@example.com") {
-		return "", "", submission.ErrUnauthorizedSender
+		return submission.SenderIdentity{}, submission.ErrUnauthorizedSender
 	}
-	return "address-1", "support@example.com", nil
+	return submission.SenderIdentity{ID: "address-1", Address: "support@example.com", LocalPart: "support", Name: "Support"}, nil
 }
+func (s *submissionStore) SetSenderName(context.Context, string, string, string) error { return nil }
 func (s *submissionStore) StoreOutbound(_ context.Context, message submission.StoredMessage) (submission.SubmitResult, error) {
 	s.stored = message
 	return submission.SubmitResult{MessageID: "message-1", TraceID: message.TraceID, RecipientCount: len(message.EnvelopeRecipients)}, nil

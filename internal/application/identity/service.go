@@ -6,9 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"postlane/internal/domain/addressing"
 	domainidentity "postlane/internal/domain/identity"
@@ -219,6 +217,29 @@ func (s *Service) ListAddressBindings(ctx context.Context) ([]domainidentity.Add
 	return bindings, nil
 }
 
+// Preferences are the settings account holders change for themselves.
+type Preferences struct {
+	DisplayName string
+	TimeZone    string
+	Signature   string
+}
+
+func (s *Service) UpdatePreferences(ctx context.Context, accountID string, input Preferences) error {
+	displayName, err := domainidentity.NormalizeDisplayName(input.DisplayName)
+	if err != nil {
+		return err
+	}
+	timeZone, err := domainidentity.NormalizeTimeZone(input.TimeZone)
+	if err != nil {
+		return err
+	}
+	signature, err := domainidentity.NormalizeSignature(input.Signature)
+	if err != nil {
+		return err
+	}
+	return s.repo.UpdatePreferences(ctx, accountID, Preferences{DisplayName: displayName, TimeZone: timeZone, Signature: signature})
+}
+
 func (s *Service) FullAddress(localPart string) string { return localPart + "@" + s.domain }
 
 type validatedCreateAccount struct {
@@ -230,9 +251,9 @@ func (s *Service) validateCreateAccount(input CreateAccountInput) (validatedCrea
 	if err != nil {
 		return validatedCreateAccount{}, err
 	}
-	displayName := strings.TrimSpace(input.DisplayName)
-	if displayName == "" || utf8.RuneCountInString(displayName) > 200 {
-		return validatedCreateAccount{}, domainidentity.ErrInvalidDisplayName
+	displayName, err := domainidentity.NormalizeDisplayName(input.DisplayName)
+	if err != nil {
+		return validatedCreateAccount{}, err
 	}
 	if !input.Role.Valid() {
 		return validatedCreateAccount{}, domainidentity.ErrInvalidRole

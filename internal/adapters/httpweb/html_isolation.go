@@ -19,6 +19,8 @@ import (
 var dropWithContent = map[string]bool{
 	"script": true, "iframe": true, "frame": true, "frameset": true, "object": true, "embed": true,
 	"applet": true, "noscript": true, "template": true, "title": true,
+	// Legacy raw-text elements: their content would re-parse differently.
+	"xmp": true, "plaintext": true, "noembed": true, "noframes": true,
 	// Inside svg and math a style element is ordinary markup to a browser but a
 	// raw-text element to this tokenizer, so markup hidden in its text would
 	// re-parse as live elements. Foreign content is dropped whole.
@@ -31,8 +33,17 @@ var dropTag = map[string]bool{
 	"select": true, "textarea": true, "head": true, "html": true, "body": true,
 }
 
-func isolateMessageHTML(value string) string {
+// inlineImageResolver returns a data: URL for the inline part a cid: URL names,
+// or false when the part does not exist or is not a safe raster image.
+type inlineImageResolver func(contentID string) (string, bool)
+
+// isolateMessageHTML returns message HTML as a complete, inert document. The
+// sender's text direction and language (from html or body, which are otherwise
+// dropped) are kept; without one, dir="auto" lets right-to-left mail align
+// itself. Inline images are embedded through resolve, which may be nil.
+func isolateMessageHTML(value string, resolve inlineImageResolver) string {
 	var out strings.Builder
+	var dir, lang string
 	z := html.NewTokenizer(strings.NewReader(value))
 	skipUntil := ""
 	skipDepth := 0 // nesting of skipUntil elements, so an inner close does not end the skip early
@@ -40,7 +51,11 @@ func isolateMessageHTML(value string) string {
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
-			return out.String()
+			if inStyle {
+				// An unterminated style would swallow the closing markup as CSS.
+				out.WriteString("</style>")
+			}
+			return messageDocument(dir, lang, out.String())
 		}
 		switch tt {
 		case html.TextToken:
@@ -71,19 +86,30 @@ func isolateMessageHTML(value string) string {
 				}
 				continue
 			}
-			if dropTag[tag] {
-				continue
-			}
 			var attrs []html.Attribute
 			for hasAttr {
 				var key, val []byte
 				key, val, hasAttr = z.TagAttr()
 				attrs = append(attrs, html.Attribute{Key: strings.ToLower(string(key)), Val: string(val)})
 			}
+			if tag == "html" || tag == "body" {
+				// body is more specific than html, so its values win.
+				for _, attr := range attrs {
+					switch {
+					case attr.Key == "dir" && validDir(attr.Val) && (dir == "" || tag == "body"):
+						dir = strings.ToLower(strings.TrimSpace(attr.Val))
+					case attr.Key == "lang" && validLang(attr.Val) && (lang == "" || tag == "body"):
+						lang = strings.TrimSpace(attr.Val)
+					}
+				}
+			}
+			if dropTag[tag] {
+				continue
+			}
 			if tag == "style" && tt == html.StartTagToken {
 				inStyle = true
 			}
-			writeStartTag(&out, tag, attrs, tt == html.SelfClosingTagToken)
+			writeStartTag(&out, tag, attrs, tt == html.SelfClosingTagToken, resolve)
 		case html.EndTagToken:
 			name, _ := z.TagName()
 			tag := string(name)
@@ -109,7 +135,74 @@ func isolateMessageHTML(value string) string {
 	}
 }
 
-func writeStartTag(out *strings.Builder, tag string, attrs []html.Attribute, selfClosing bool) {
+func messageDocument(dir, lang, body string) string {
+	if dir == "" {
+		dir = "auto"
+	}
+	head := `<!doctype html><html dir="` + dir + `"`
+	if lang != "" {
+		head += ` lang="` + html.EscapeString(lang) + `"`
+	}
+	return head + "><body>" + body + "</body></html>"
+}
+
+func validDir(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "ltr", "rtl", "auto":
+		return true
+	}
+	return false
+}
+
+// validLang accepts the BCP 47 tag shape (letters, digits, hyphens).
+func validLang(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" || len(value) > 35 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// imageSource rewrites an image URL. cid: references become embedded data:
+// URLs when resolvable and are dropped otherwise; data: URLs survive only as
+// raster images. Anything else is kept and left to the frame's CSP, which
+// blocks every network image.
+func imageSource(value string, resolve inlineImageResolver) (string, bool) {
+	trimmed := strings.TrimSpace(value)
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "cid:"):
+		if resolve == nil {
+			return "", false
+		}
+		id, err := url.PathUnescape(trimmed[len("cid:"):])
+		if err != nil {
+			return "", false
+		}
+		return resolve(id)
+	case strings.HasPrefix(lower, "data:"):
+		return trimmed, rasterDataURL(lower)
+	}
+	return value, true
+}
+
+var rasterImageTypes = []string{"image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"}
+
+func rasterDataURL(lower string) bool {
+	for _, mediaType := range rasterImageTypes {
+		if strings.HasPrefix(lower, "data:"+mediaType+";") || strings.HasPrefix(lower, "data:"+mediaType+",") {
+			return true
+		}
+	}
+	return false
+}
+
+func writeStartTag(out *strings.Builder, tag string, attrs []html.Attribute, selfClosing bool, resolve inlineImageResolver) {
 	link := tag == "a" || tag == "area"
 	out.WriteString("<" + tag)
 	for _, attr := range attrs {
@@ -128,7 +221,14 @@ func writeStartTag(out *strings.Builder, tag string, attrs []html.Attribute, sel
 				continue
 			}
 		}
-		out.WriteString(" " + key + `="` + html.EscapeString(attr.Val) + `"`)
+		value := attr.Val
+		if tag == "img" && key == "src" {
+			var ok bool
+			if value, ok = imageSource(value, resolve); !ok {
+				continue
+			}
+		}
+		out.WriteString(" " + key + `="` + html.EscapeString(value) + `"`)
 	}
 	if link {
 		out.WriteString(` target="_blank" rel="noopener noreferrer nofollow"`)
@@ -163,4 +263,35 @@ func safeAttributeName(name string) bool {
 		}
 	}
 	return true
+}
+
+// inlineContentIDs returns the lowercased Content-IDs that message HTML shows
+// through cid: image sources, so those parts need not be listed again as
+// attachments.
+func inlineContentIDs(value string) map[string]bool {
+	ids := make(map[string]bool)
+	z := html.NewTokenizer(strings.NewReader(value))
+	for {
+		tt := z.Next()
+		if tt == html.ErrorToken {
+			return ids
+		}
+		if tt != html.StartTagToken && tt != html.SelfClosingTagToken {
+			continue
+		}
+		name, hasAttr := z.TagName()
+		if string(name) != "img" {
+			continue
+		}
+		for hasAttr {
+			var key, val []byte
+			key, val, hasAttr = z.TagAttr()
+			src := strings.TrimSpace(string(val))
+			if string(key) == "src" && len(src) > 4 && strings.EqualFold(src[:4], "cid:") {
+				if id, err := url.PathUnescape(src[4:]); err == nil {
+					ids[strings.ToLower(id)] = true
+				}
+			}
+		}
+	}
 }

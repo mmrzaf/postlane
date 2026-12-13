@@ -15,4 +15,7 @@ var (
 	ErrInvalidRole              = errors.New("invalid account role")
 	ErrInvalidAssignment        = errors.New("invalid address assignment")
 	ErrAssignmentNotFound       = errors.New("address assignment not found")
+	ErrInvalidTimeZone          = errors.New("unknown time zone")
+	ErrInvalidSignature         = errors.New("signature is too long or contains control characters")
+	ErrInvalidSenderName        = errors.New("sender name is too long or contains control characters")
 )

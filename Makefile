@@ -35,6 +35,7 @@ fuzz-smoke:
 	go test ./internal/domain/addressing -run=^$$ -fuzz=FuzzNormalizeDomain -fuzztime=5s
 	go test ./internal/adapters/smtp -run=^$$ -fuzz=FuzzParseSMTPPath -fuzztime=5s
 	go test ./internal/platform/mime -run=^$$ -fuzz=FuzzParser -fuzztime=5s
+	go test ./internal/platform/mime -run=^$$ -fuzz=FuzzTextFromHTML -fuzztime=5s
 	go test ./internal/adapters/httpweb -run=^$$ -fuzz=FuzzHTMLIsolation -fuzztime=5s
 	go test ./internal/application/auth -run=^$$ -fuzz=FuzzAppCredentialToken -fuzztime=5s
 

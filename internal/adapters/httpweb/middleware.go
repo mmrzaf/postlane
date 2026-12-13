@@ -5,11 +5,13 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 
 	appauth "postlane/internal/application/auth"
 )
@@ -49,6 +51,7 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 		limit := int64(1 << 20)
 		if r.URL.Path == "/compose" {
 			limit = s.cfg.MaxMessageBytes + (2 << 20)
+			s.extendTransfer(w, true)
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if !s.sameOrigin(r) {
@@ -173,6 +176,25 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
+// extendTransfer gives a message-sized request body or response the transfer
+// deadline instead of the server-wide one, which is sized for ordinary pages.
+func (s *Server) extendTransfer(w http.ResponseWriter, reading bool) {
+	if s.cfg.TransferTimeout <= 0 {
+		return
+	}
+	controller := http.NewResponseController(w)
+	deadline := time.Now().Add(s.cfg.TransferTimeout)
+	var err error
+	if reading {
+		err = controller.SetReadDeadline(deadline)
+	} else {
+		err = controller.SetWriteDeadline(deadline)
+	}
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		s.logger.Warn("extend HTTP transfer deadline", "error", err)
+	}
+}
+
 func (s *Server) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
@@ -263,7 +285,7 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			return
 		}
 		if !enabled {
-			http.Redirect(w, r, "/settings/security?mfa_required=1", http.StatusSeeOther)
+			http.Redirect(w, r, "/settings?mfa_required=1", http.StatusSeeOther)
 			return
 		}
 		next.ServeHTTP(w, r)

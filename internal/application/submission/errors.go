@@ -20,3 +20,11 @@ var (
 	// this Message-ID. Treating it as a retry would silently drop the new message.
 	ErrMessageIDReused = errors.New("message-id already used for a different message")
 )
+
+// RejectedRecipientError names the local recipient that has no mailbox. It
+// matches ErrRecipientRejected.
+type RejectedRecipientError struct{ Address string }
+
+func (e RejectedRecipientError) Error() string { return "recipient address rejected: " + e.Address }
+
+func (e RejectedRecipientError) Is(target error) bool { return target == ErrRecipientRejected }

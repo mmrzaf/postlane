@@ -53,6 +53,25 @@ func TestBrandAccentDerivesReadableForeground(t *testing.T) {
 	}
 }
 
+func TestDarkAccentStandsOutOnTheDarkSurface(t *testing.T) {
+	surface := relativeLuminance(darkSurface)
+	for _, accent := range []string{"#18181b", "#1f5fd1", "#0b6b43", "#b3261e", "#6a2380", "#000000"} {
+		dark := darkAccent(accent)
+		if got := contrast(relativeLuminance(dark), surface); got < minAccentOnDark {
+			t.Errorf("darkAccent(%s) = %s at %.2f:1, want at least %.1f:1", accent, dark, got, minAccentOnDark)
+		}
+		if got := contrast(relativeLuminance(dark), relativeLuminance(readableOn(dark))); got < 4.5 {
+			t.Errorf("text on %s reaches only %.2f:1", dark, got)
+		}
+	}
+	if inverted := darkAccent("#18181b"); inverted != darkText {
+		t.Errorf("a neutral accent became %s, want the dark text colour", inverted)
+	}
+	if teal := darkAccent("#0d9488"); teal != "#0d9488" {
+		t.Errorf("a coloured accent already light enough changed to %s", teal)
+	}
+}
+
 func TestBrandRejectsInvalidSettings(t *testing.T) {
 	longName := strings.Repeat("n", 61)
 	for name, values := range map[string]map[string]string{

@@ -14,7 +14,15 @@ var (
 	ErrAttachmentNotFound = errors.New("attachment not found")
 	ErrInvalidFolder      = errors.New("invalid mailbox folder")
 	ErrInvalidQuery       = errors.New("invalid search query")
+	ErrNothingSelected    = errors.New("no messages selected")
+	ErrTooManySelected    = errors.New("too many messages selected")
 )
+
+// MaxSelection bounds one batch action. It matches the largest list page.
+const MaxSelection = 100
+
+// conversationLimit bounds the conversation shown beside a message.
+const conversationLimit = 50
 
 type Service struct{ repo Repository }
 
@@ -64,7 +72,7 @@ func (s *Service) Open(ctx context.Context, accountID, mailboxID string) (Messag
 		return MessageDetail{}, err
 	}
 	if !detail.IsRead {
-		if err := s.repo.SetRead(ctx, accountID, mailboxID, true); err != nil {
+		if err := s.repo.SetRead(ctx, accountID, []string{mailboxID}, true); err != nil {
 			return MessageDetail{}, fmt.Errorf("mark message read: %w", err)
 		}
 		detail.IsRead = true
@@ -91,11 +99,28 @@ func (s *Service) Counts(ctx context.Context, accountID string) (FolderCounts, e
 	return counts, nil
 }
 
-func (s *Service) SetRead(ctx context.Context, accountID, mailboxID string, read bool) error {
-	if !identifier.ValidUUID(mailboxID) {
-		return ErrMessageNotFound
+// Conversation lists the messages of detail's conversation, oldest first and
+// including detail itself, or nothing when detail stands alone.
+func (s *Service) Conversation(ctx context.Context, accountID string, detail MessageDetail) ([]MessageSummary, error) {
+	if detail.ThreadKey == "" {
+		return nil, nil
 	}
-	return s.repo.SetRead(ctx, accountID, mailboxID, read)
+	messages, err := s.repo.Conversation(ctx, accountID, detail.ThreadKey, conversationLimit)
+	if err != nil {
+		return nil, fmt.Errorf("list conversation: %w", err)
+	}
+	if len(messages) < 2 {
+		return nil, nil
+	}
+	return messages, nil
+}
+
+func (s *Service) SetRead(ctx context.Context, accountID string, mailboxIDs []string, read bool) error {
+	ids, err := selection(mailboxIDs)
+	if err != nil {
+		return err
+	}
+	return s.repo.SetRead(ctx, accountID, ids, read)
 }
 
 func (s *Service) SetStarred(ctx context.Context, accountID, mailboxID string, starred bool) error {
@@ -105,21 +130,58 @@ func (s *Service) SetStarred(ctx context.Context, accountID, mailboxID string, s
 	return s.repo.SetStarred(ctx, accountID, mailboxID, starred)
 }
 
-func (s *Service) Move(ctx context.Context, accountID, mailboxID string, folder Folder) error {
-	if !identifier.ValidUUID(mailboxID) {
-		return ErrMessageNotFound
-	}
+// Move puts messages in a folder the user may choose and reports the moved
+// messages for Undo.
+func (s *Service) Move(ctx context.Context, accountID string, mailboxIDs []string, folder Folder) ([]Moved, error) {
 	if !folder.UserMovable() {
-		return ErrInvalidFolder
+		return nil, ErrInvalidFolder
 	}
-	return s.repo.MoveMessage(ctx, accountID, mailboxID, folder)
+	ids, err := selection(mailboxIDs)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.MoveMessages(ctx, accountID, ids, folder)
 }
 
-func (s *Service) Delete(ctx context.Context, accountID, mailboxID string) (bool, error) {
-	if strings.TrimSpace(accountID) == "" || !identifier.ValidUUID(strings.TrimSpace(mailboxID)) {
-		return false, ErrMessageNotFound
+// Restore returns messages that are still in from to the folder each last
+// left. It serves Undo after a move and Restore in Trash, and is the only way
+// back into Sent.
+func (s *Service) Restore(ctx context.Context, accountID string, mailboxIDs []string, from Folder) ([]Moved, error) {
+	if !from.Valid() {
+		return nil, ErrInvalidFolder
 	}
-	return s.repo.DeleteMessage(ctx, accountID, mailboxID)
+	ids, err := selection(mailboxIDs)
+	if err != nil {
+		return nil, err
+	}
+	return s.repo.RestoreMessages(ctx, accountID, ids, from)
+}
+
+// DeleteForever permanently deletes the selected messages that are in Trash.
+func (s *Service) DeleteForever(ctx context.Context, accountID string, mailboxIDs []string) (int, error) {
+	ids, err := selection(mailboxIDs)
+	if err != nil {
+		return 0, err
+	}
+	return s.repo.DeleteForever(ctx, accountID, ids)
+}
+
+// selection validates the ids of a batch action. Malformed ids cannot name a
+// message, so they are dropped like ids of messages that no longer exist.
+func selection(mailboxIDs []string) ([]string, error) {
+	if len(mailboxIDs) > MaxSelection {
+		return nil, ErrTooManySelected
+	}
+	ids := make([]string, 0, len(mailboxIDs))
+	for _, id := range mailboxIDs {
+		if id = strings.TrimSpace(id); identifier.ValidUUID(id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, ErrNothingSelected
+	}
+	return ids, nil
 }
 
 func (s *Service) EmptyTrash(ctx context.Context, accountID string, limit int) (int, bool, error) {

@@ -17,12 +17,13 @@ type testSenders struct{}
 func (testSenders) ListSenders(context.Context, string) ([]SenderIdentity, error) {
 	return []SenderIdentity{{Address: "support@example.com", LocalPart: "support", Default: true}}, nil
 }
-func (testSenders) AuthorizeSender(_ context.Context, accountID, address string) (string, string, error) {
+func (testSenders) AuthorizeSender(_ context.Context, accountID, address string) (SenderIdentity, error) {
 	if accountID != "acct-1" || !strings.EqualFold(address, "support@example.com") {
-		return "", "", ErrUnauthorizedSender
+		return SenderIdentity{}, ErrUnauthorizedSender
 	}
-	return "addr-1", "support@example.com", nil
+	return SenderIdentity{ID: "addr-1", Address: "support@example.com", LocalPart: "support", Name: "Support Team"}, nil
 }
+func (testSenders) SetSenderName(context.Context, string, string, string) error { return nil }
 
 type testRecipientRouter struct {
 	routes map[string]routing.ResolvedRecipient
@@ -105,6 +106,10 @@ func TestSubmitComposeKeepsBCCOutOfHeadersButPersistsHiddenRecipient(t *testing.
 	}
 	if !strings.HasPrefix(string(repo.stored.RawMessage), "DKIM-Signature:") {
 		t.Fatal("signed raw message was not stored")
+	}
+	// The header names the sender; the envelope carries the bare address.
+	if builder.input.From != `"Support Team" <support@example.com>` || repo.stored.EnvelopeSender != "support@example.com" {
+		t.Fatalf("From header %q, envelope sender %q", builder.input.From, repo.stored.EnvelopeSender)
 	}
 }
 

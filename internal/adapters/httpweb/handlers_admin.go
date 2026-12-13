@@ -21,6 +21,7 @@ type adminBaseData struct {
 	Username    string
 	DisplayName string
 	CSRF        string
+	Zone        *time.Location
 	Section     string
 	Flash       string
 	Error       string
@@ -77,7 +78,7 @@ func (s *Server) baseWithWriter(w http.ResponseWriter, r *http.Request, title, s
 	session := sessionFromContext(r.Context())
 	return adminBaseData{
 		Title: title, Domain: s.cfg.Domain, Username: session.Account.Username,
-		DisplayName: session.Account.DisplayName, CSRF: s.ensureCSRFCookie(w, r), Section: section,
+		DisplayName: session.Account.DisplayName, CSRF: s.ensureCSRFCookie(w, r), Zone: s.zone(session.Account), Section: section,
 		Flash: strings.TrimSpace(r.URL.Query().Get("ok")),
 	}
 }

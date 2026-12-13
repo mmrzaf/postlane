@@ -23,8 +23,12 @@ type BrandConfig struct {
 	// AccentForeground is the text colour that stays readable on it.
 	Accent           string
 	AccentForeground string
-	Logo             *BrandAsset
-	Favicon          *BrandAsset
+	// DarkAccent and DarkAccentForeground replace them under a dark colour
+	// scheme: the accent lightened until it stands out on the dark surface.
+	DarkAccent           string
+	DarkAccentForeground string
+	Logo                 *BrandAsset
+	Favicon              *BrandAsset
 }
 
 // BrandAsset is an operator-supplied image, read once at startup.
@@ -44,6 +48,14 @@ const (
 	// white page; text readability is guaranteed separately by the derived
 	// foreground.
 	minAccentOnWhite = 3.0
+	// darkSurface and darkText are the webmail's dark-scheme card and text
+	// colours (app.css); minAccentOnDark is what the dark accent must reach
+	// against the surface.
+	darkSurface     = "#171a20"
+	darkText        = "#e8eaef"
+	minAccentOnDark = 4.5
+	// neutralChroma is the largest channel spread still read as grey.
+	neutralChroma = 24
 )
 
 var accentPattern = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
@@ -73,6 +85,8 @@ func loadBrand() (BrandConfig, error) {
 		return BrandConfig{}, fmt.Errorf("POSTLANE_BRAND_ACCENT: %w", err)
 	}
 	brand.Accent, brand.AccentForeground = strings.ToLower(accent), foreground
+	brand.DarkAccent = darkAccent(brand.Accent)
+	brand.DarkAccentForeground = readableOn(brand.DarkAccent)
 	if brand.Logo, err = loadBrandAsset("POSTLANE_BRAND_LOGO", maxLogoBytes); err != nil {
 		return BrandConfig{}, err
 	}
@@ -153,10 +167,56 @@ func accentForeground(accent string) (string, error) {
 	if contrast(1, luminance) < minAccentOnWhite {
 		return "", fmt.Errorf("too light: it needs at least %.0f:1 contrast against white", minAccentOnWhite)
 	}
+	return readableOn(accent), nil
+}
+
+// readableOn picks black or white text for a fill, whichever reads better.
+// Every colour has one of the two at 4.5:1 or more.
+func readableOn(fill string) string {
+	luminance := relativeLuminance(fill)
 	if contrast(1, luminance) >= contrast(luminance, 0) {
-		return "#ffffff", nil
+		return "#ffffff"
 	}
-	return "#000000", nil
+	return "#000000"
+}
+
+// darkAccent is the accent for the dark scheme. A neutral accent (a grey or
+// near-black) becomes the dark scheme's text colour, as dark interfaces invert
+// it; a coloured one is mixed towards white until it reaches minAccentOnDark
+// against the dark surface, keeping as much of its hue as that allows.
+func darkAccent(accent string) string {
+	if chroma(accent) <= neutralChroma {
+		return darkText
+	}
+	surface := relativeLuminance(darkSurface)
+	for step := 0; step <= 100; step++ {
+		mixed := mixWithWhite(accent, float64(step)/100)
+		if contrast(relativeLuminance(mixed), surface) >= minAccentOnDark {
+			return mixed
+		}
+	}
+	return "#ffffff"
+}
+
+// chroma is the spread between the strongest and weakest channel.
+func chroma(hex string) int {
+	low, high := 255, 0
+	for i := 1; i < 7; i += 2 {
+		v, _ := strconv.ParseUint(hex[i:i+2], 16, 8)
+		low, high = min(low, int(v)), max(high, int(v))
+	}
+	return high - low
+}
+
+func mixWithWhite(hex string, amount float64) string {
+	var out strings.Builder
+	out.WriteByte('#')
+	for i := 1; i < 7; i += 2 {
+		v, _ := strconv.ParseUint(hex[i:i+2], 16, 8)
+		mixed := float64(v) + (255-float64(v))*amount
+		fmt.Fprintf(&out, "%02x", int(math.Round(mixed)))
+	}
+	return out.String()
 }
 
 func relativeLuminance(hex string) float64 {

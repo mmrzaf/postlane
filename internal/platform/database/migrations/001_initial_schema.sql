@@ -1,5 +1,6 @@
--- Postlane schema. Postlane has not been released, so this single file is the
--- schema and is edited in place until the first release.
+-- Postlane schema. This single file is the schema and is edited in place: the
+-- installed database holds only disposable mail, so a release that changes this
+-- file recreates the database instead of migrating it (deploy/README.md).
 
 CREATE TABLE accounts (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -22,10 +23,16 @@ CREATE TABLE accounts (
         CHECK (message_ttl_seconds IS NULL OR message_ttl_seconds BETWEEN 30 AND 604800),
     status TEXT NOT NULL DEFAULT 'active'
         CHECK (status IN ('active', 'disabled')),
+    -- IANA zone the webmail shows times in; empty means the server default.
+    time_zone TEXT NOT NULL DEFAULT '',
+    -- Plain text appended to new messages written in webmail.
+    signature TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 
     CHECK (kind = 'application' OR message_ttl_seconds IS NULL),
+    CHECK (char_length(time_zone) <= 64),
+    CHECK (char_length(signature) <= 2000),
     CHECK (username = lower(username)),
     CHECK (char_length(username) BETWEEN 1 AND 64),
     CHECK (char_length(display_name) BETWEEN 1 AND 200),
@@ -75,10 +82,14 @@ CREATE TABLE account_addresses (
     can_receive BOOLEAN NOT NULL DEFAULT TRUE,
     can_send BOOLEAN NOT NULL DEFAULT TRUE,
     is_default_sender BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Name shown in From when this account sends from this address; empty
+    -- means the account's display name.
+    sender_name TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 
     PRIMARY KEY (account_id, address_id),
+    CHECK (char_length(sender_name) <= 200),
     CHECK (can_receive OR can_send),
     CHECK (NOT is_default_sender OR can_send)
 );
@@ -121,12 +132,21 @@ CREATE TABLE messages (
     direction TEXT NOT NULL
         CHECK (direction IN ('inbound', 'outbound', 'system')),
     internet_message_id TEXT,
+    -- Threading (RFC 5322 3.6.4): bracketed msg-ids, References space-separated.
+    in_reply_to TEXT NOT NULL DEFAULT '',
+    references_header TEXT NOT NULL DEFAULT '',
+    -- The msg-id that names this message's conversation: the first References
+    -- entry, else the parent's key, else its own Message-ID. Empty when the
+    -- message carries none of them.
+    thread_key TEXT NOT NULL DEFAULT '',
     envelope_sender TEXT NOT NULL DEFAULT '',
     from_header TEXT NOT NULL DEFAULT '',
     reply_to_header TEXT NOT NULL DEFAULT '',
     subject TEXT NOT NULL DEFAULT '',
     text_body TEXT NOT NULL DEFAULT '',
     html_body TEXT NOT NULL DEFAULT '',
+    -- Text derived from html_body when the message has no text part.
+    derived_text TEXT NOT NULL DEFAULT '',
     raw_message BYTEA NOT NULL,
     transport_headers TEXT NOT NULL DEFAULT '',
     size_bytes BIGINT NOT NULL CHECK (size_bytes >= 0),
@@ -146,17 +166,27 @@ CREATE TABLE messages (
     -- resubmission be told apart from a different message that reuses a Message-ID.
     submission_fingerprint BYTEA CHECK (submission_fingerprint IS NULL OR octet_length(submission_fingerprint) = 32),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- A tsvector holds at most 1 MiB of lexeme text and an insert past that
+    -- fails. 250000 characters of at most 4 bytes each stay under it whatever
+    -- the words are; search covers the first 250000 characters of a message.
     search_vector TSVECTOR
         GENERATED ALWAYS AS (
             to_tsvector(
                 'simple',
-                coalesce(from_header, '') || ' ' ||
-                coalesce(subject, '') || ' ' ||
-                coalesce(text_body, '')
+                left(
+                    coalesce(from_header, '') || ' ' ||
+                    coalesce(subject, '') || ' ' ||
+                    coalesce(text_body, '') || ' ' ||
+                    coalesce(derived_text, ''),
+                    250000
+                )
             )
         ) STORED,
 
     CHECK (char_length(trace_id) BETWEEN 1 AND 128),
+    CHECK (char_length(in_reply_to) <= 998),
+    CHECK (char_length(references_header) <= 40000),
+    CHECK (char_length(thread_key) <= 998),
     CHECK (octet_length(raw_message) = size_bytes)
 );
 
@@ -178,6 +208,10 @@ CREATE INDEX messages_internet_message_id_idx
 CREATE INDEX messages_submitted_by_account_idx
     ON messages (submitted_by_account_id, sent_at DESC)
     WHERE direction = 'outbound';
+
+CREATE INDEX messages_thread_key_idx
+    ON messages (thread_key)
+    WHERE thread_key <> '';
 
 CREATE INDEX messages_search_vector_idx
     ON messages USING GIN (search_vector);
@@ -222,6 +256,9 @@ CREATE TABLE mailbox_messages (
     message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
     folder TEXT NOT NULL DEFAULT 'inbox'
         CHECK (folder IN ('inbox', 'sent', 'spam', 'trash', 'archive')),
+    -- The folder this projection last left; Undo and Restore return it there.
+    previous_folder TEXT
+        CHECK (previous_folder IN ('inbox', 'sent', 'spam', 'trash', 'archive')),
     delivery_address_id UUID REFERENCES addresses(id) ON DELETE SET NULL,
     envelope_recipient TEXT,
     sender_address_id UUID REFERENCES addresses(id) ON DELETE SET NULL,
@@ -240,8 +277,14 @@ CREATE TABLE mailbox_messages (
     )
 );
 
+-- Serves the folder listing, which pages in (created_at, id) order.
 CREATE INDEX mailbox_messages_account_folder_created_idx
-    ON mailbox_messages (account_id, folder, created_at DESC);
+    ON mailbox_messages (account_id, folder, created_at DESC, id DESC);
+
+-- Serves the unread badges without reading read mail.
+CREATE INDEX mailbox_messages_unread_idx
+    ON mailbox_messages (account_id, folder)
+    WHERE NOT is_read;
 
 CREATE INDEX mailbox_messages_message_id_idx
     ON mailbox_messages (message_id);

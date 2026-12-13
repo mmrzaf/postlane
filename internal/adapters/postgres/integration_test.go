@@ -499,6 +499,8 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 			"Subject: Integration test\r\n" +
 			"Date: Sun, 16 Aug 2026 12:00:00 +0000\r\n" +
 			"Message-ID: <integration@example.net>\r\n" +
+			"In-Reply-To: <parent@example.com>\r\n" +
+			"References: <root@example.com> <parent@example.com>\r\n" +
 			"Content-Type: text/plain; charset=utf-8\r\n" +
 			"\r\n" +
 			"hello from integration test\r\n")
@@ -536,6 +538,9 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		}
 		if !detail.IsRead || detail.Subject != "Integration test" {
 			t.Fatalf("message detail = %#v", detail)
+		}
+		if detail.InReplyTo != "<parent@example.com>" || detail.References != "<root@example.com> <parent@example.com>" {
+			t.Fatalf("threading in-reply-to=%q references=%q", detail.InReplyTo, detail.References)
 		}
 
 		var storedRaw []byte
@@ -594,13 +599,16 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil || usageBefore <= 0 {
 			t.Fatalf("StorageUsage() before delete = %d, %v", usageBefore, err)
 		}
-		permanent, err := mailboxService.Delete(ctx, account.ID, page.Messages[0].MailboxID)
-		if err != nil || permanent {
-			t.Fatalf("first Delete() permanent=%v err=%v", permanent, err)
+		selected := []string{page.Messages[0].MailboxID}
+		if deleted, err := mailboxService.DeleteForever(ctx, account.ID, selected); err != nil || deleted != 0 {
+			t.Fatalf("DeleteForever() outside Trash deleted=%d err=%v, want nothing deleted", deleted, err)
 		}
-		permanent, err = mailboxService.Delete(ctx, account.ID, page.Messages[0].MailboxID)
-		if err != nil || !permanent {
-			t.Fatalf("Trash Delete() permanent=%v err=%v", permanent, err)
+		trashed, err := mailboxService.Move(ctx, account.ID, selected, mailbox.FolderTrash)
+		if err != nil || len(trashed) != 1 || trashed[0].Folder != mailbox.FolderTrash {
+			t.Fatalf("Move() to Trash = %v, %v", trashed, err)
+		}
+		if deleted, err := mailboxService.DeleteForever(ctx, account.ID, mailbox.MovedIDs(trashed)); err != nil || deleted != 1 {
+			t.Fatalf("DeleteForever() in Trash deleted=%d err=%v", deleted, err)
 		}
 		var messagesLeft int
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM messages WHERE id=$1::uuid`, accepted.MessageID).Scan(&messagesLeft); err != nil {
@@ -684,10 +692,9 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if len(mailboxIDs) != 2 {
 			t.Fatalf("self-send mailbox projections=%d, want 2", len(mailboxIDs))
 		}
-		for _, id := range mailboxIDs {
-			if err := mailboxService.Move(ctx, account.ID, id, mailbox.FolderTrash); err != nil {
-				t.Fatal(err)
-			}
+		trashed, err := mailboxService.Move(ctx, account.ID, mailboxIDs, mailbox.FolderTrash)
+		if err != nil || len(trashed) != 2 || trashed[0].ID != trashed[1].ID {
+			t.Fatalf("Move() of both projections = %v, %v; want both merged into one", trashed, err)
 		}
 		var trashCopies int
 		if err := pool.QueryRow(ctx, `
@@ -722,6 +729,190 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		}
 		if expected <= 0 || used != expected {
 			t.Fatalf("storage usage after batch delete=%d, referenced-message total=%d", used, expected)
+		}
+	})
+
+	t.Run("conversations, moves and restores follow the stored thread", func(t *testing.T) {
+		truncateAll(t, ctx, pool)
+		account, _, err := identityService.BootstrapAdmin(ctx, appidentity.CreateAccountInput{
+			Username: "thread", DisplayName: "Thread Reader", Address: "thread@example.com",
+			Password: "correct horse battery staple", Role: domainidentity.RoleAdmin,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		accept := integrationInbound(t, ctx, pool, logger)
+		deliver := func(headers, body string) string {
+			t.Helper()
+			raw := []byte("From: Lena <lena@example.net>\r\nTo: thread@example.com\r\n" + headers + "Content-Type: text/plain; charset=utf-8\r\n\r\n" + body + "\r\n")
+			accepted, err := accept(ctx, inbound.AcceptInput{
+				Envelope:   inbound.Envelope{Sender: "lena@example.net", Recipients: []string{"thread@example.com"}, RemoteIP: net.ParseIP("203.0.113.10"), HeloName: "sender.example.net"},
+				RawMessage: raw,
+			})
+			if err != nil {
+				t.Fatalf("Accept(): %v", err)
+			}
+			return accepted.MessageID
+		}
+		rootID := deliver("Subject: Plan\r\nMessage-ID: <root@example.net>\r\n", "first")
+		// The reply names only its parent: its thread comes from the parent's row.
+		deliver("Subject: Re: Plan\r\nMessage-ID: <reply@example.net>\r\nIn-Reply-To: <root@example.net>\r\n", "second")
+		deliver("Subject: Re: Plan\r\nMessage-ID: <third@example.net>\r\nReferences: <root@example.net> <reply@example.net>\r\n", "third")
+		deliver("Subject: Unrelated\r\nMessage-ID: <other@example.net>\r\n", "other")
+
+		var keys []string
+		rows, err := pool.Query(ctx, `SELECT thread_key FROM messages ORDER BY received_at, id`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var key string
+			if err := rows.Scan(&key); err != nil {
+				t.Fatal(err)
+			}
+			keys = append(keys, key)
+		}
+		rows.Close()
+		if strings.Join(keys, " ") != "<root@example.net> <root@example.net> <root@example.net> <other@example.net>" {
+			t.Fatalf("thread keys = %q", keys)
+		}
+
+		mailboxService, err := mailbox.NewService(mailpostgres.NewMailboxRepository(pool))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inbox, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Limit: 50})
+		if err != nil || inbox.Total != 4 {
+			t.Fatalf("inbox = %+v, %v", inbox, err)
+		}
+		var root mailbox.MessageSummary
+		for _, message := range inbox.Messages {
+			if message.MessageID == rootID {
+				root = message
+			}
+		}
+		detail, err := mailboxService.Open(ctx, account.ID, root.MailboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conversation, err := mailboxService.Conversation(ctx, account.ID, detail)
+		if err != nil || len(conversation) != 3 || conversation[0].MessageID != rootID {
+			t.Fatalf("conversation = %+v, %v; want three messages, root first", conversation, err)
+		}
+
+		archived, err := mailboxService.Move(ctx, account.ID, []string{root.MailboxID}, mailbox.FolderArchive)
+		if err != nil || mailbox.CommonFolder(archived) != mailbox.FolderArchive {
+			t.Fatalf("Move() to Archive = %+v, %v", archived, err)
+		}
+		if moved, err := mailboxService.Restore(ctx, account.ID, mailbox.MovedIDs(archived), mailbox.FolderInbox); err != nil || len(moved) != 0 {
+			t.Fatalf("Restore() from the wrong folder moved %+v, %v", moved, err)
+		}
+		undone, err := mailboxService.Restore(ctx, account.ID, mailbox.MovedIDs(archived), mailbox.FolderArchive)
+		if err != nil || mailbox.CommonFolder(undone) != mailbox.FolderInbox {
+			t.Fatalf("Undo of Archive = %+v, %v", undone, err)
+		}
+
+		trashed, err := mailboxService.Move(ctx, account.ID, []string{root.MailboxID}, mailbox.FolderTrash)
+		if err != nil || len(trashed) != 1 {
+			t.Fatalf("Move() to Trash = %+v, %v", trashed, err)
+		}
+		reply, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Query: "second", Limit: 5})
+		if err != nil || len(reply.Messages) != 1 {
+			t.Fatalf("search for the reply = %+v, %v", reply, err)
+		}
+		replyDetail, err := mailboxService.Open(ctx, account.ID, reply.Messages[0].MailboxID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if conversation, err := mailboxService.Conversation(ctx, account.ID, replyDetail); err != nil || len(conversation) != 2 {
+			t.Fatalf("conversation with the root in Trash = %+v, %v; want two", conversation, err)
+		}
+		var previous string
+		if err := pool.QueryRow(ctx, `SELECT previous_folder FROM mailbox_messages WHERE id=$1::uuid`, root.MailboxID).Scan(&previous); err != nil || previous != "inbox" {
+			t.Fatalf("previous_folder = %q, %v", previous, err)
+		}
+		restored, err := mailboxService.Restore(ctx, account.ID, mailbox.MovedIDs(trashed), mailbox.FolderTrash)
+		if err != nil || mailbox.CommonFolder(restored) != mailbox.FolderInbox {
+			t.Fatalf("Restore() from Trash = %+v, %v", restored, err)
+		}
+	})
+
+	t.Run("search text is bounded for very long multibyte bodies", func(t *testing.T) {
+		truncateAll(t, ctx, pool)
+		account, _, err := identityService.BootstrapAdmin(ctx, appidentity.CreateAccountInput{
+			Username: "longtext", DisplayName: "Long Text", Address: "longtext@example.com",
+			Password: "correct horse battery staple", Role: domainidentity.RoleAdmin,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 150,000 distinct four-character Persian words: over a megabyte of
+		// lexemes if the whole body were indexed, which PostgreSQL refuses.
+		letters := []rune("ابپتثجچحخدذرزژسشصضطظعغفقکگلمنوهی")
+		var body strings.Builder
+		body.WriteString("نشانه ")
+		for i := range 150000 {
+			n := i
+			for range 4 {
+				body.WriteRune(letters[n%len(letters)])
+				n /= len(letters)
+			}
+			body.WriteByte(' ')
+			if i%20 == 19 {
+				body.WriteString("\r\n")
+			}
+		}
+		raw := []byte("From: lena@example.net\r\nTo: longtext@example.com\r\nSubject: Long\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n" + body.String() + "\r\n")
+		accept := integrationInbound(t, ctx, pool, logger)
+		if _, err := accept(ctx, inbound.AcceptInput{
+			Envelope:   inbound.Envelope{Sender: "lena@example.net", Recipients: []string{"longtext@example.com"}, RemoteIP: net.ParseIP("203.0.113.10"), HeloName: "sender.example.net"},
+			RawMessage: raw,
+		}); err != nil {
+			t.Fatalf("Accept() of a long multibyte body: %v", err)
+		}
+		mailboxService, err := mailbox.NewService(mailpostgres.NewMailboxRepository(pool))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Query: "نشانه", Limit: 5})
+		if err != nil || found.Total != 1 {
+			t.Fatalf("search for the first word = %+v, %v", found, err)
+		}
+	})
+
+	t.Run("preferences and sender names are stored and used", func(t *testing.T) {
+		truncateAll(t, ctx, pool)
+		account, _, err := identityService.BootstrapAdmin(ctx, appidentity.CreateAccountInput{
+			Username: "prefs", DisplayName: "Pref Person", Address: "prefs@example.com",
+			Password: "correct horse battery staple", Role: domainidentity.RoleAdmin,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := identityService.UpdatePreferences(ctx, account.ID, appidentity.Preferences{
+			DisplayName: "Pref P. Person", TimeZone: "Asia/Tehran", Signature: "Pref\nOperations",
+		}); err != nil {
+			t.Fatalf("UpdatePreferences(): %v", err)
+		}
+		stored, err := identityRepo.FindAccountByUsername(ctx, "prefs")
+		if err != nil || stored.DisplayName != "Pref P. Person" || stored.TimeZone != "Asia/Tehran" || stored.Signature != "Pref\nOperations" {
+			t.Fatalf("stored account = %+v, %v", stored, err)
+		}
+
+		submissionRepo := mailpostgres.NewSubmissionRepository(pool, "example.com", appstorage.Limits{})
+		senders, err := submissionRepo.ListSenders(ctx, account.ID)
+		if err != nil || len(senders) != 1 || senders[0].Name != "Pref P. Person" || senders[0].SenderName != "" {
+			t.Fatalf("senders before naming = %+v, %v", senders, err)
+		}
+		if err := submissionRepo.SetSenderName(ctx, account.ID, "prefs@example.com", "Pref Desk"); err != nil {
+			t.Fatal(err)
+		}
+		sender, err := submissionRepo.AuthorizeSender(ctx, account.ID, "prefs@example.com")
+		if err != nil || sender.Name != "Pref Desk" || sender.FromHeader() != `"Pref Desk" <prefs@example.com>` {
+			t.Fatalf("AuthorizeSender() = %+v (%s), %v", sender, sender.FromHeader(), err)
+		}
+		if err := submissionRepo.SetSenderName(ctx, account.ID, "nobody@example.com", "Nobody"); err == nil {
+			t.Fatal("SetSenderName() for an address the account cannot send from succeeded")
 		}
 	})
 
@@ -779,6 +970,30 @@ func (integrationAuthenticator) Evaluate(context.Context, inboundpolicy.AuthInpu
 		DMARC:                 authentication.DMARC{Result: authentication.ResultNone},
 		AuthenticationResults: "mail.example.com; spf=pass smtp.mailfrom=example.net; dkim=none; dmarc=none",
 	}, nil
+}
+
+// integrationInbound builds the inbound path the SMTP listener uses, with
+// authentication that always passes, and returns its Accept.
+func integrationInbound(t *testing.T, ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) func(context.Context, inbound.AcceptInput) (inbound.AcceptResult, error) {
+	t.Helper()
+	parser, err := mailmime.NewParser(25 * 1024 * 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := mailpostgres.NewInboundRepository(pool, appstorage.Limits{})
+	router, err := routing.NewService(repo, routing.Options{Domain: "example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := inboundpolicy.NewService(integrationAuthenticator{}, nil, inboundpolicy.Options{LocalDomain: "example.com", SpamThreshold: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := inbound.NewService(router, repo, parser, policy, logger, inbound.Options{Hostname: "mx.example.com", MaxMessageBytes: 25 * 1024 * 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service.Accept
 }
 
 func truncateAll(t *testing.T, ctx context.Context, pool *pgxpool.Pool) {
