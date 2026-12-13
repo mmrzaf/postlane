@@ -193,7 +193,7 @@ Start DMARC reporting early. Move the domain policy to the enforcement level app
 
 ## 11. TLS
 
-SMTP STARTTLS should serve a certificate whose identity matches `POSTLANE_HOSTNAME`. Automate renewal and deploy renewed files atomically; restart/reload the container according to your certificate workflow.
+SMTP STARTTLS should serve a certificate whose identity matches `POSTLANE_HOSTNAME`. Automate renewal and deploy renewed files atomically (write to a temporary name, then rename). Both SMTP listeners recheck the certificate and key files every 30 seconds and switch to a renewed pair without a restart; if the pair does not load (for example, halfway through a copy), the last good certificate stays in use and the failure is logged.
 
 The reverse proxy separately owns the browser HTTPS certificate.
 
@@ -283,6 +283,19 @@ Monitor at least:
 - CPU/RAM/file descriptors/disk.
 
 A business mailbox needs alerts that reach you somewhere other than the mailbox being monitored.
+
+`/metrics` (Prometheus text, bearer `POSTLANE_METRICS_TOKEN`) exposes counters since process start and gauges read from the database at scrape time. Starting points for alerts:
+
+| Alert | Expression | Why |
+| --- | --- | --- |
+| Queue stuck | `postlane_delivery_oldest_due_standard_seconds > 3600` | outbound mail has waited past its retry time for an hour: a remote outage, a blocklisting, or the worker is not running |
+| Transactional mail late | `postlane_delivery_oldest_due_transactional_seconds > 300` | application mail (password resets, codes) is useless when late |
+| Delivery failures | `increase(postlane_delivery_queue_failed[1h]) > 0` | a permanent failure is often a DNS, SPF or reputation problem, not the recipient |
+| Password guessing | `rate(postlane_login_failure_total[15m]) > 0.2` or `rate(postlane_submission_auth_failure_total[15m]) > 0.2` | sustained failures beyond normal typos; the rate limits hold, but someone is trying |
+| Storage near the ceiling | `postlane_logical_mail_storage_bytes / <POSTLANE_SYSTEM_MAIL_STORAGE_MAX_BYTES> > 0.85` | at the ceiling, inbound mail is refused with a temporary error |
+| Clients sending bare LF | `increase(postlane_smtp_bare_lf_rejected_total[1d]) > 0` | a sender or a local script is broken; each attempt is refused with `521` |
+
+Counters reset when the process restarts, so alert on `rate` or `increase`, not on raw values.
 
 ## 16. Cutover
 

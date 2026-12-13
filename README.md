@@ -8,12 +8,13 @@ Postlane is intentionally narrow: webmail is the mailbox client; IMAP, POP3, JMA
 
 ## Included
 
-- inbound SMTP with recipient validation, plus addressing, optional catch-all, STARTTLS, open-relay protection, bounded protocol reads, per-IP abuse controls, and transactional quota enforcement;
+- inbound SMTP with recipient validation, plus addressing, optional catch-all, STARTTLS, PIPELINING, open-relay protection, bounded protocol reads, per-IP abuse controls, and transactional quota enforcement; certificates are reloaded on renewal without a restart;
 - application accounts for backends: revocable `plk_` credentials, transactional queue priority and expiry, idempotent resubmission, and a read-only delivery status endpoint (see `docs/TRANSACTIONAL.md`);
 - inbound SPF, DKIM, DMARC, optional DNSBL checks, and native deterministic junk scoring for authentication failures, local-domain impersonation, suspicious links, malformed mail, and risky attachments;
 - original message preservation plus trusted local `Received`, `Return-Path`, and `Authentication-Results` metadata;
+- MIME decoding for the charsets browsers know (windows-1256, ISO-2022-JP, KOI8-R, GB18030 and the rest of the WHATWG table) in bodies and encoded-word headers; forwarded messages, calendar invitations and unnamed parts are kept as attachments;
 - PostgreSQL mailboxes with folders, flags, search, attachments, per-account quotas, installation-wide storage limits, Trash retention, and physical orphan cleanup;
-- private webmail with compose/reply/forward, sender identities, attachment download isolation, sandboxed HTML mail, password management, active-session management, and TOTP two-factor authentication with one-time recovery codes;
+- private webmail with compose/reply/forward (RFC 5322 threading headers), bulk selection, Undo after every move, confirmation before permanent deletion, unread counts, conversation context, per-recipient delivery state for sent mail, sender names and a signature, a per-account time zone, light and dark themes, attachment download isolation, sandboxed HTML mail with inline images, password management, active-session management, and TOTP two-factor authentication with one-time recovery codes;
 - on-premise branding: product name, accent colour, logo, favicon and sign-in notice;
 - optional TLS-only authenticated SMTP submission with strict raw-message header validation and sender authorization;
 - one shared per-account outbound budget covering both webmail and SMTP submission;

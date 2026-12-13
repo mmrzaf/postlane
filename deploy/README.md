@@ -16,7 +16,7 @@ Nothing here is done by the pipeline, and several steps open the host to the int
        sudo install -d -o 10001 -g 10001 -m 0750 /srv/data/snapshots/postlane
        sudo install -d -o root -g root -m 0755 /srv/data/apps/postlane/brand
 
-3. **Certificate.** The key in `/srv/.secrets/tls/current` is `root:root 0600`, which the container user cannot read. Copy both files into `/srv/data/apps/postlane/tls` as `fullchain.pem` and `privkey.pem` (`root:postlane-secrets`, `0640`). Repeat the copy after each certificate renewal and run `docker compose restart postlane`, because the certificate is read at startup.
+3. **Certificate.** The key in `/srv/.secrets/tls/current` is `root:root 0600`, which the container user cannot read. Copy both files into `/srv/data/apps/postlane/tls` as `fullchain.pem` and `privkey.pem` (`root:postlane-secrets`, `0640`). Repeat the copy after each certificate renewal (copy the chain before the key, or both through a temporary name and `mv`). Postlane rechecks the files every 30 seconds and serves the new pair without a restart; a half-written pair is ignored and the last good one stays in use until the copy completes.
 4. **DKIM key.** Generate it with `postlane dkim generate --out ./dkim.pem --bits 2048` (see `docs/DEPLOYMENT.md` section 5), store it as `/srv/data/apps/postlane/secrets/dkim.pem` (`root:postlane-secrets`, `0640`) and publish the printed TXT record.
 5. **Database.** Create the role and database on the shared PostgreSQL with `db/init.sql` (usage is in its header). The schema needs no extensions.
 6. **`.env`.** Copy `.env.example` to `.env` (`chmod 600`) and set at least:
@@ -50,11 +50,33 @@ Push the tag from `main` (git-flow release). The pipeline builds `postlane:<vers
 
 Then create the first administrator (`docker compose -f compose.yaml -f compose.host.yaml run --rm --no-deps postlane init --username admin --address admin@<domain> --name Administrator`), sign in, enable two-factor authentication, open Administration, Diagnostics and fix whatever it reports. Send test mail to and from several providers before relying on it (`docs/VALIDATION.md`).
 
+## Large uploads through the proxy
+
+Postlane gives compose uploads and attachment downloads `POSTLANE_HTTP_TRANSFER_TIMEOUT` (10 minutes) instead of its 30-second request timeouts. Traefik has its own limit: an entrypoint's `respondingTimeouts.readTimeout` defaults to 60 seconds, which cuts off a 25 MB upload on a slow connection. If users send large attachments, raise it on the `websecure` entrypoint (for example to `10m`) in the host's Traefik configuration.
+
 ## Update and roll back
 
 A new tag redeploys. The pipeline migrates before the new version starts and the old container keeps running if the migration fails. A release that changes the schema needs the stop-then-migrate sequence in `docs/DEPLOYMENT.md` section 17 instead; do not tag it without reading that first.
 
 To roll back, set `POSTLANE_IMAGE` in `.env` to the previous image (`docker images postlane`) and run `docker compose -f compose.yaml -f compose.host.yaml up -d`. If the newer version changed the schema, restore the pre-upgrade database backup as well.
+
+## Release that resets the database
+
+A release whose notes say it **edits `001_initial_schema.sql`** cannot migrate the existing database: migrations are checksum-verified and `postlane migrate` refuses the old one, so the pipeline stops before replacing the running container. The database is recreated instead, and the mail in it is lost. Only the owner runs this, at release time.
+
+1. **Back up**, even though the mail is disposable: `docker compose exec postlane postlane backup create --out /var/lib/postlane/backups/pre-reset-$(date +%F).pgbackup`, then copy the archive off the host. Note the accounts, addresses, assignments, sender names and application accounts you will recreate (Administration lists them). This backup has the old schema: it restores only together with the previous image, as a way back, never into the new release.
+2. **Stop Postlane**: `docker compose -f compose.yaml -f compose.host.yaml stop postlane`. Remote servers queue mail for port 25 and retry; nothing is bounced during a short stop.
+3. **Recreate the database** on the shared PostgreSQL, then rerun `db/init.sql` as in its header:
+
+       docker exec -i -e PGPASSWORD="$(docker exec postgres printenv POSTGRES_PASSWORD)" postgres \
+         psql -U postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE postlane WITH (FORCE)'
+
+4. **Push the tag.** The pipeline migrates the empty database and starts the new version.
+5. **Recreate the administrator** with `init` (see "Deploy and verify"), sign in and **enable two-factor authentication** again: the old enrolment went with the database. The MFA master key and the DKIM key are files, so they stay valid.
+6. **Recreate** accounts, addresses and assignments, and issue new credentials to application accounts; their old credentials no longer exist. Update every client that used them.
+7. **Verify**: Diagnostics is clean, and a test message to and from an outside provider arrives.
+
+Rehearsed on 2026-12-13 against a database created by 1.0.0: the new `migrate` stopped with "checksum changed … applied migrations are immutable" and changed nothing, `serve` refused to start the same way, and after the drop the new `migrate`, `init` and `/readyz` succeeded.
 
 ## Backups
 

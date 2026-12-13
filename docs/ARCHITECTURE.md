@@ -61,6 +61,8 @@ Mailbox/account logical storage accounting is reference-aware. Removing one proj
 
 ## Inbound SMTP
 
+Inbound and submission share one session engine (`adapters/smtp/session.go`) with a policy per listener: inbound routes recipients and never offers AUTH; submission requires TLS before AUTH and authorizes senders. Both advertise PIPELINING (RFC 2920): replies are buffered until the client's input is drained, and a client that pipelines commands after STARTTLS gets `554` and is disconnected, so plaintext cannot be injected into the encrypted session. A line ending in a bare LF is refused with `521 5.5.2` and the connection closed, which blocks SMTP smuggling through lenient line parsing. Certificates are reloaded from disk when they change.
+
 The inbound adapter performs protocol/state validation and cheap abuse admission first. Recipient routing is checked before DATA. Message persistence and final quota checks happen transactionally before the final `250` response.
 
 The application pipeline is:
@@ -132,6 +134,8 @@ External recipients create durable delivery jobs. Workers claim jobs with leases
 
 Temporary failures use fast early retries with bounded jitter before longer backoff. Permanent recipient failures finalize the job and generate a local DSN where appropriate.
 
+STARTTLS is opportunistic unless MTA-STS enforces (RFC 7435): when a receiver advertises STARTTLS but the handshake fails, delivery retries once on a fresh connection without TLS instead of deferring until the message expires. Under an enforcing MTA-STS policy there is no such fallback. Opportunistic TLS accepts TLS 1.0 and up, because the alternative for an old receiver is no encryption at all.
+
 Direct MX resolution is guarded before dialing. Loopback, private, link-local, CGNAT, multicast, documentation, benchmark, and other non-public destinations are refused to prevent malicious MX records from turning Postlane into an internal-network probe.
 
 MTA-STS policies are fetched over bounded HTTPS, validated, persisted in PostgreSQL, cached, and enforced until expiry. Cached policies periodically re-check the `_mta-sts` TXT policy id so legitimate policy updates are adopted without discarding a still-valid enforcing policy when refresh fails. Under an enforcing policy, every failure before authenticated TLS remains temporary; a pre-TLS attacker cannot manufacture a permanent SMTP failure to force a bounce.
@@ -144,7 +148,7 @@ Three separate controls prevent unbounded growth:
 2. installation-wide logical mail ceiling;
 3. bounded retention for Trash and completed delivery history.
 
-Delete from a normal folder moves to Trash. Delete from Trash is permanent. Housekeeping purges expired Trash projections, terminal queue history, expired sessions, stale MTA-STS entries, and physical messages that no longer have any durable reference.
+Delete from a normal folder moves to Trash. Each move records `previous_folder`, which is what Undo and Restore use; the server decides where a message returns, so the browser never names a destination it could forge. Delete from Trash is permanent and confirmed first. Housekeeping purges expired Trash projections, terminal queue history, expired sessions, stale MTA-STS entries, and physical messages that no longer have any durable reference.
 
 Housekeeping uses bounded batches so cleanup does not become a long blocking transaction.
 

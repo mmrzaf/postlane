@@ -81,6 +81,13 @@ Recommended starting values are in `deploy/.env.example`.
 - [ ] Shared outbound account message and recipient budgets are active; both cover webmail and SMTP submission.
 - [ ] Submission recipient limit is appropriate for a private/business server, not bulk mail.
 
+## Inbound SMTP transport
+
+The public MX listener accepts TLS 1.0 and up on STARTTLS: a sender limited to old TLS would otherwise fall back to plaintext, which protects less (RFC 7435). Submission, which carries credentials, requires TLS 1.2. Outbound delivery falls back to plaintext after a failed STARTTLS handshake unless the destination enforces MTA-STS.
+
+- [ ] Senders are expected to tolerate `521 5.5.2` for bare-LF line endings; a count above zero in `postlane_smtp_bare_lf_rejected_total` names a broken client, not an attack to tune away.
+- [ ] Certificate renewal writes the chain and key atomically; Postlane reloads them within 30 seconds.
+
 ## SMTP submission
 
 If port 587 is enabled:
