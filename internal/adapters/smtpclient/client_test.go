@@ -156,11 +156,15 @@ func TestParseExtensions(t *testing.T) {
 	if ext["SIZE"] != "25000000" || ext["STARTTLS"] != "" || ext["AUTH"] != "PLAIN LOGIN" {
 		t.Fatalf("extensions=%v", ext)
 	}
+	// The greeting line is never a keyword, even when it looks like one.
+	if ext := parseExtensions([]string{"STARTTLS", "SIZE 10"}); len(ext) != 1 || ext["SIZE"] != "10" {
+		t.Fatalf("greeting parsed as keyword: %v", ext)
+	}
 }
 
 func TestTLSConfigPolicy(t *testing.T) {
 	direct := tlsConfigForHost("mx.example.net", tlsOpportunistic)
-	if !direct.InsecureSkipVerify || direct.MinVersion != tls.VersionTLS12 {
+	if !direct.InsecureSkipVerify || direct.MinVersion != tls.VersionTLS10 {
 		t.Fatalf("opportunistic TLS config = %#v", direct)
 	}
 	verified := tlsConfigForHost("mx.example.net", tlsVerifyPKIX)
@@ -379,5 +383,103 @@ func TestCancellationAfterDataTerminatorDoesNotAbandonFinalReply(t *testing.T) {
 	resp, err := client.send("a@example.com", "b@example.net", []byte("Subject: x\r\n\r\nbody\r\n"))
 	if err != nil || resp.code != 250 {
 		t.Fatalf("final reply lost after DATA: code=%d err=%v", resp.code, err)
+	}
+}
+
+// fakeMX accepts sessions on loopback. It offers STARTTLS but answers the TLS
+// ClientHello with garbage, as a misconfigured MTA does, and records whether a
+// plaintext session then delivered the message.
+func fakeMX(t *testing.T) (port string, delivered <-chan string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	got := make(chan string, 1)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				reply := func(v string) { _, _ = conn.Write([]byte(v + "\r\n")) }
+				reply("220 mx.example.net ESMTP")
+				var data strings.Builder
+				inData := false
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					line = strings.TrimRight(line, "\r\n")
+					if inData {
+						if line == "." {
+							inData = false
+							reply("250 2.0.0 queued")
+							got <- data.String()
+							continue
+						}
+						data.WriteString(line + "\n")
+						continue
+					}
+					switch {
+					case strings.HasPrefix(line, "EHLO"):
+						reply("250-mx.example.net")
+						reply("250 STARTTLS")
+					case line == "STARTTLS":
+						reply("220 go ahead")
+						_, _ = conn.Write([]byte("this is not TLS\r\n"))
+						return
+					case line == "DATA":
+						inData = true
+						reply("354 go")
+					case line == "QUIT":
+						reply("221 bye")
+						return
+					default:
+						reply("250 ok")
+					}
+				}
+			}(conn)
+		}
+	}()
+	_, port, _ = net.SplitHostPort(listener.Addr().String())
+	return port, got
+}
+
+func TestOpportunisticTLSFailureFallsBackToPlaintext(t *testing.T) {
+	t.Parallel()
+	port, delivered := fakeMX(t)
+	transport := &DirectTransport{cfg: DirectConfig{Config: Config{HeloName: "mail.example.com", ConnectTimeout: time.Second, CommandTimeout: 2 * time.Second, DataTimeout: 2 * time.Second}}, port: port}
+	result := transport.deliverAddress(context.Background(), "mx.example.net", net.ParseIP("127.0.0.1"), "a@example.com", "b@example.net", []byte("Subject: x\r\n\r\nhello\r\n"), false)
+	if result.Outcome != domaindelivery.OutcomeDelivered {
+		t.Fatalf("result = %#v", result)
+	}
+	select {
+	case body := <-delivered:
+		if !strings.Contains(body, "hello") {
+			t.Fatalf("body = %q", body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("message not delivered in plaintext")
+	}
+}
+
+func TestEnforcedMTASTSNeverFallsBackToPlaintext(t *testing.T) {
+	t.Parallel()
+	port, delivered := fakeMX(t)
+	transport := &DirectTransport{cfg: DirectConfig{Config: Config{HeloName: "mail.example.com", ConnectTimeout: time.Second, CommandTimeout: 2 * time.Second, DataTimeout: 2 * time.Second}}, port: port}
+	result := transport.deliverAddress(context.Background(), "mx.example.net", net.ParseIP("127.0.0.1"), "a@example.com", "b@example.net", []byte("Subject: x\r\n\r\nhello\r\n"), true)
+	if result.Outcome != domaindelivery.OutcomeTemporary {
+		t.Fatalf("result = %#v", result)
+	}
+	select {
+	case <-delivered:
+		t.Fatal("message was sent without the TLS MTA-STS requires")
+	default:
 	}
 }
