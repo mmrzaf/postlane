@@ -88,7 +88,10 @@ func (s *submissionStore) StoreOutbound(_ context.Context, message submission.St
 	return submission.SubmitResult{MessageID: "message-1", TraceID: message.TraceID, RecipientCount: len(message.EnvelopeRecipients)}, nil
 }
 
-func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
+// newTestSubmissionServer builds a submission listener for account alice
+// (password "secret") who may send as support@example.com.
+func newTestSubmissionServer(t *testing.T) (*SubmissionServer, *submissionStore) {
+	t.Helper()
 	certFile, keyFile := writeTestCertificate(t)
 	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
 	authRepo := submissionAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret"}}
@@ -117,7 +120,11 @@ func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return server, store
+}
 
+func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
+	server, store := newTestSubmissionServer(t)
 	serverConn, clientConn := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
