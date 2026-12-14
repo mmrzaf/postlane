@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0
 
 This release edits the initial schema in place. The production database must be recreated (backup, stop, drop, tag); see "Release that resets the database" in `deploy/README.md`.
 

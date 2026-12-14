@@ -1,6 +1,6 @@
 # Postlane 1.1.0 working document
 
-Status: **complete on `develop`, uncommitted; awaiting `/release` and the owner-run database reset.** This file is the persistent record of the 1.1.0 effort: findings, decisions, progress and verification evidence. Update it at every phase boundary. The version name is provisional; `/release` decides.
+Status: **complete and committed on `develop`; CHANGELOG section renamed to 1.1.0; awaiting `/release` and the owner-run database reset.** This file is the persistent record of the 1.1.0 effort: findings, decisions, progress and verification evidence. Update it at every phase boundary. The version is 1.1.0 (owner decision, 2026-12-14): the change set adds user-visible features (Settings page, threading, bulk actions with Undo, dark theme, new env vars) on top of fixes, which is a minor bump, not a 1.0.1 patch.
 
 Deployment consequence: this release edits `001_initial_schema.sql`. Migrations are checksum-verified, so the production database is recreated at release (owner-approved, owner-triggered; runbook in `deploy/README.md`).
 
