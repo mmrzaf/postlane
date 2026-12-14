@@ -1,0 +1,118 @@
+name: release
+
+# On a v*.*.* tag: build release binaries (tarball + SHA256SUMS per arch),
+# push the Docker image to GHCR, and publish the GitHub Release with the
+# CHANGELOG section as notes. A manual dispatch runs the same builds but
+# publishes nothing, so the workflow can be exercised before tagging.
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          # Pinned like the CI unit job: 1.27.x resolved to 1.27.4.
+          go-version: '1.27.5'
+          cache: true
+
+      - name: Determine version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="0.0.0-dev"
+          fi
+          IMAGE="ghcr.io/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          {
+            echo "VERSION=$VERSION"
+            echo "IMAGE=$IMAGE"
+          } >> "$GITHUB_ENV"
+          echo "version=$VERSION image=$IMAGE"
+
+      - name: Build binary tarballs
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist staging
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
+              -ldflags="-s -w -X postlane/internal/platform/buildinfo.Version=${VERSION} -X postlane/internal/platform/buildinfo.Commit=${GITHUB_SHA} -X postlane/internal/platform/buildinfo.BuiltAt=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              -o staging/postlane ./cmd/postlane
+            if [ "$arch" = "amd64" ]; then ./staging/postlane version; fi
+            tar -C staging -czf "dist/postlane_${VERSION}_linux_${arch}.tar.gz" postlane
+          done
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          ls -l dist
+          cat dist/SHA256SUMS
+
+      - name: Build Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker build --pull \
+            --build-arg VERSION="$VERSION" \
+            --build-arg COMMIT="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "$IMAGE:$VERSION" .
+          docker run --rm "$IMAGE:$VERSION" version
+
+      - name: Push Docker image to GHCR
+        if: github.ref_type == 'tags'
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:$VERSION"
+          case "$VERSION" in
+            *-*) echo "prerelease version: not tagging latest" ;;
+            *)
+              docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+              docker push "$IMAGE:latest"
+              ;;
+          esac
+
+      - name: Extract changelog notes
+        if: github.ref_type == 'tags'
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk -v ver="$VERSION" '
+            index($0, "## " ver) == 1 && length($0) == length(ver) + 3 { flag=1; next }
+            /^## / { if (flag) exit }
+            flag { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+          head -5 release-notes.md
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tags'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/postlane_*.tar.gz dist/SHA256SUMS --clobber
+          else
+            args=(--verify-tag --title "Postlane $VERSION" --notes-file release-notes.md)
+            case "$VERSION" in
+              *-*) args+=(--prerelease) ;;
+            esac
+            gh release create "$GITHUB_REF_NAME" dist/postlane_*.tar.gz dist/SHA256SUMS "${args[@]}"
+          fi
