@@ -31,7 +31,10 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.x'
+          # Pinned, not 1.27.x: 1.27.x resolved to 1.27.4, whose standard
+          # library govulncheck flags (fixed in 1.27.5). The compatibility
+          # job keeps 1.27.x to cover the minimum supported toolchain.
+          go-version: '1.27.5'
           cache: true
       - name: Verify formatting
         run: test -z "$(gofmt -l .)"
