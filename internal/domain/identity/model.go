@@ -40,8 +40,13 @@ type Account struct {
 	// MessageTTL bounds how long queued mail from an application account stays
 	// worth delivering; zero means no limit.
 	MessageTTL time.Duration
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	// TimeZone is the IANA zone the webmail shows times in; empty means the
+	// server default.
+	TimeZone string
+	// Signature is plain text appended to new messages written in webmail.
+	Signature string
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 type Credentials struct {

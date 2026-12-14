@@ -10,14 +10,16 @@ import (
 )
 
 // Brand is how an installation presents itself. The zero value is not usable;
-// the composition root fills Name, Accent and AccentForeground.
+// the composition root fills the name and all four accent colours.
 type Brand struct {
-	Name             string
-	LoginNotice      string
-	Accent           string
-	AccentForeground string
-	Logo             *BrandAsset
-	Favicon          *BrandAsset
+	Name                 string
+	LoginNotice          string
+	Accent               string
+	AccentForeground     string
+	DarkAccent           string
+	DarkAccentForeground string
+	Logo                 *BrandAsset
+	Favicon              *BrandAsset
 }
 
 type BrandAsset struct {
@@ -57,9 +59,10 @@ func newBrandAssets(brand Brand, appCSS, defaultFavicon []byte) brandAssets {
 		initial = strings.ToUpper(string(r))
 	}
 	assets := brandAssets{
-		themeCSS: []byte(":root{--accent:" + brand.Accent + ";--accent-fg:" + brand.AccentForeground + "}\n"),
-		logo:     brand.Logo,
-		favicon:  brand.Favicon,
+		themeCSS: []byte(":root{--accent:" + brand.Accent + ";--accent-fg:" + brand.AccentForeground + "}\n" +
+			"@media (prefers-color-scheme: dark){:root{--accent:" + brand.DarkAccent + ";--accent-fg:" + brand.DarkAccentForeground + "}}\n"),
+		logo:    brand.Logo,
+		favicon: brand.Favicon,
 	}
 	if assets.favicon == nil {
 		assets.favicon = &BrandAsset{Data: defaultFavicon, ContentType: "image/svg+xml"}

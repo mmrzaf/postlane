@@ -25,14 +25,21 @@ type Attachment struct {
 
 type Parsed struct {
 	InternetMessageID string
-	FromHeader        string
-	ReplyToHeader     string
-	Subject           string
-	Date              *time.Time
-	Recipients        []Recipient
-	TextBody          string
-	HTMLBody          string
-	Attachments       []Attachment
+	// InReplyTo and References hold bracketed msg-ids (RFC 5322 3.6.4); References
+	// is space-separated, oldest first, and bounded to its most recent entries.
+	InReplyTo     string
+	References    string
+	FromHeader    string
+	ReplyToHeader string
+	Subject       string
+	Date          *time.Time
+	Recipients    []Recipient
+	TextBody      string
+	HTMLBody      string
+	// DerivedText is readable text taken from HTMLBody when the message has no
+	// text part. It serves previews, search and reply quoting.
+	DerivedText string
+	Attachments []Attachment
 }
 
 type BuildAttachment struct {

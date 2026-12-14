@@ -10,8 +10,14 @@ import (
 	"mime/multipart"
 	"mime/quotedprintable"
 	stdmail "net/mail"
+	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/htmlindex"
+	"golang.org/x/text/transform"
 
 	domainmail "postlane/internal/domain/mail"
 )
@@ -24,6 +30,8 @@ var (
 const (
 	defaultMaxParts = 1000
 	defaultMaxDepth = 20
+	// maxReferences bounds a stored References chain to its newest msg-ids.
+	maxReferences = 40
 )
 
 type Parser struct {
@@ -52,6 +60,8 @@ func (p *Parser) Parse(raw []byte) (domainmail.Parsed, error) {
 
 	result := domainmail.Parsed{
 		InternetMessageID: sanitizeText(strings.TrimSpace(msg.Header.Get("Message-ID"))),
+		InReplyTo:         firstMessageID(msg.Header.Get("In-Reply-To")),
+		References:        strings.Join(domainmail.MessageIDs(msg.Header.Get("References"), maxReferences), " "),
 		FromHeader:        decodeHeader(msg.Header.Get("From")),
 		ReplyToHeader:     decodeHeader(msg.Header.Get("Reply-To")),
 		Subject:           decodeHeader(msg.Header.Get("Subject")),
@@ -72,6 +82,9 @@ func (p *Parser) Parse(raw []byte) (domainmail.Parsed, error) {
 
 	result.TextBody = strings.TrimSpace(result.TextBody)
 	result.HTMLBody = strings.TrimSpace(result.HTMLBody)
+	if result.TextBody == "" && result.HTMLBody != "" {
+		result.DerivedText = TextFromHTML(result.HTMLBody)
+	}
 	return result, nil
 }
 
@@ -119,11 +132,18 @@ func (p *Parser) walk(header stdmail.Header, body io.Reader, depth int, parts *i
 	}
 	contentID := strings.Trim(strings.TrimSpace(header.Get("Content-ID")), "<>")
 
-	isAttachment := disposition == "attachment" || filename != "" || contentID != "" || disposition == "inline" && !strings.HasPrefix(mediaType, "text/")
-	if isAttachment {
+	// Only inline text/plain and text/html without a name form the readable
+	// body. Every other leaf (a forwarded message/rfc822, a text/calendar
+	// invitation, an unnamed PDF) is kept as an attachment, never dropped.
+	bodyText := (mediaType == "text/plain" || mediaType == "text/html") &&
+		disposition != "attachment" && filename == "" && contentID == ""
+	if !bodyText {
 		content, err := readAllLimited(decodedBody, p.maxPartBytes)
 		if err != nil {
 			return err
+		}
+		if filename == "" {
+			filename = derivedFilename(mediaType, *parts)
 		}
 		result.Attachments = append(result.Attachments, domainmail.Attachment{
 			Filename:    sanitizeText(filename),
@@ -135,21 +155,47 @@ func (p *Parser) walk(header stdmail.Header, body io.Reader, depth int, parts *i
 		return nil
 	}
 
-	switch mediaType {
-	case "text/plain", "text/html":
-		content, err := readAllLimited(decodedBody, p.maxPartBytes)
-		if err != nil {
-			return err
-		}
-		text := decodeText(content, params["charset"])
-		if mediaType == "text/plain" {
-			result.TextBody = appendBody(result.TextBody, text)
-		} else {
-			result.HTMLBody = appendBody(result.HTMLBody, text)
-		}
+	content, err := readAllLimited(decodedBody, p.maxPartBytes)
+	if err != nil {
+		return err
 	}
-
+	text := decodeText(content, params["charset"])
+	if mediaType == "text/plain" {
+		result.TextBody = appendBody(result.TextBody, text)
+	} else {
+		result.HTMLBody = appendBody(result.HTMLBody, text)
+	}
 	return nil
+}
+
+// derivedFilename names an attachment the sender left unnamed, so it can be
+// listed and downloaded with a sensible extension.
+func derivedFilename(mediaType string, part int) string {
+	switch mediaType {
+	case "message/rfc822", "message/global":
+		return "message.eml"
+	case "text/calendar":
+		return "invite.ics"
+	}
+	name := "part-" + strconv.Itoa(part)
+	if extension, ok := preferredExtensions[mediaType]; ok {
+		return name + extension
+	}
+	// ExtensionsByType is sorted alphabetically, not by preference, so common
+	// types are named from the table above first.
+	if extensions, err := mime.ExtensionsByType(mediaType); err == nil && len(extensions) > 0 {
+		name += extensions[0]
+	}
+	return name
+}
+
+var preferredExtensions = map[string]string{
+	"text/plain": ".txt", "text/html": ".html", "text/csv": ".csv",
+	"application/pdf": ".pdf", "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+}
+
+func firstMessageID(raw string) string {
+	return strings.Join(domainmail.MessageIDs(raw, 1), "")
 }
 
 func parseContentType(raw string) (string, map[string]string) {
@@ -217,51 +263,57 @@ func appendAddressHeader(dst []domainmail.Recipient, raw string, kind domainmail
 	return dst
 }
 
+var headerDecoder = &mime.WordDecoder{CharsetReader: func(charset string, input io.Reader) (io.Reader, error) {
+	enc := lookupCharset(charset)
+	if enc == nil {
+		return nil, fmt.Errorf("unsupported charset %q", charset)
+	}
+	return transform.NewReader(input, enc.NewDecoder()), nil
+}}
+
 func decodeHeader(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	decoded, err := (&mime.WordDecoder{}).DecodeHeader(raw)
+	decoded, err := headerDecoder.DecodeHeader(raw)
 	if err != nil {
 		decoded = raw
 	}
 	return sanitizeText(strings.TrimSpace(decoded))
 }
 
+// lookupCharset resolves a MIME charset label with the WHATWG table browsers
+// use, so mail decodes the way the sender's client most likely rendered it
+// (for example iso-8859-1 and us-ascii as windows-1252).
+func lookupCharset(label string) encoding.Encoding {
+	label = strings.ToLower(strings.TrimSpace(label))
+	if label == "" {
+		return nil
+	}
+	enc, err := htmlindex.Get(label)
+	if err != nil {
+		return nil
+	}
+	return enc
+}
+
+// decodeText converts a text part to UTF-8. Undeclared or unknown charsets are
+// read as UTF-8 when valid and otherwise as windows-1252, the most common
+// legacy encoding of undeclared 8-bit mail, so no byte is lost to U+FFFD.
 func decodeText(data []byte, charset string) string {
-	switch strings.ToLower(strings.TrimSpace(charset)) {
-	case "iso-8859-1", "latin1", "latin-1":
-		runes := make([]rune, len(data))
-		for i, b := range data {
-			runes[i] = rune(b)
+	if enc := lookupCharset(charset); enc != nil {
+		if decoded, err := enc.NewDecoder().Bytes(data); err == nil {
+			return sanitizeText(string(decoded))
 		}
-		return sanitizeText(string(runes))
-	case "windows-1252", "cp1252":
-		return sanitizeText(decodeWindows1252(data))
-	default:
-		if utf8.Valid(data) {
-			return sanitizeText(string(data))
-		}
-		return sanitizeText(strings.ToValidUTF8(string(data), "�"))
 	}
-}
-
-func decodeWindows1252(data []byte) string {
-	var b strings.Builder
-	b.Grow(len(data))
-	for _, value := range data {
-		if value >= 0x80 && value <= 0x9f {
-			b.WriteRune(windows1252[value-0x80])
-			continue
-		}
-		b.WriteRune(rune(value))
+	if utf8.Valid(data) {
+		return sanitizeText(string(data))
 	}
-	return b.String()
-}
-
-var windows1252 = [32]rune{
-	'€', '�', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '�', 'Ž', '�',
-	'�', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '�', 'ž', 'Ÿ',
+	decoded, err := charmap.Windows1252.NewDecoder().Bytes(data)
+	if err != nil {
+		return sanitizeText(strings.ToValidUTF8(string(data), "\uFFFD"))
+	}
+	return sanitizeText(string(decoded))
 }
 
 func appendBody(existing, value string) string {

@@ -10,22 +10,19 @@ import (
 	"net/mail"
 	"regexp"
 	"strings"
+	"time"
 
 	"postlane/internal/application/mailbox"
 	appstorage "postlane/internal/application/storage"
 	"postlane/internal/application/submission"
 	"postlane/internal/domain/addressing"
+	domainmail "postlane/internal/domain/mail"
 )
 
 type composePageData struct {
-	Title              string
-	Domain             string
-	Username           string
-	DisplayName        string
-	IsAdmin            bool
-	CSRF               string
-	Folder             mailbox.Folder
-	Counts             mailbox.FolderCounts
+	chrome
+	// Signature is the account's signature, placed under new text.
+	Signature          string
 	Senders            []submission.SenderIdentity
 	From               string
 	To                 string
@@ -43,14 +40,13 @@ type composePageData struct {
 
 func (s *Server) handleComposePage(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	data, err := s.newComposePageData(r, session.Account.ID, session.Account.Username, session.Account.DisplayName)
+	data, err := s.newComposePageData(w, r)
 	if err != nil {
 		s.logger.Error("prepare compose page", "error", err, "account_id", session.Account.ID)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	data.IsAdmin = session.Account.Role == "admin"
-	data.CSRF = s.ensureCSRFCookie(w, r)
+	data.Body = withSignature(data.Signature, "")
 
 	if replyAllID := strings.TrimSpace(r.URL.Query().Get("reply_all")); replyAllID != "" {
 		message, err := s.mailbox.Open(r.Context(), session.Account.ID, replyAllID)
@@ -83,14 +79,12 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
 	}
-	data, err := s.newComposePageData(r, session.Account.ID, session.Account.Username, session.Account.DisplayName)
+	data, err := s.newComposePageData(w, r)
 	if err != nil {
 		s.logger.Error("prepare compose submission", "error", err, "account_id", session.Account.ID)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	data.IsAdmin = session.Account.Role == "admin"
-	data.CSRF = s.ensureCSRFCookie(w, r)
 	data.From = strings.TrimSpace(r.Form.Get("from"))
 	data.To = strings.TrimSpace(r.Form.Get("to"))
 	data.CC = strings.TrimSpace(r.Form.Get("cc"))
@@ -143,10 +137,13 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		status := http.StatusBadRequest
+		var rejected submission.RejectedRecipientError
 		switch {
+		case errors.As(err, &rejected):
+			data.Error = "There is no mailbox for " + rejected.Address + "."
 		case errors.Is(err, submission.ErrUnauthorizedSender):
 			data.Error = "That From address is not authorized for your account."
-		case errors.Is(err, submission.ErrNoRecipients), errors.Is(err, submission.ErrInvalidRecipient), errors.Is(err, submission.ErrRecipientRejected):
+		case errors.Is(err, submission.ErrNoRecipients), errors.Is(err, submission.ErrInvalidRecipient):
 			data.Error = "Enter at least one valid recipient address."
 		case errors.Is(err, submission.ErrTooManyRecipients):
 			data.Error = "This message has too many recipients."
@@ -180,19 +177,17 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/mail/sent", http.StatusSeeOther)
 }
 
-func (s *Server) newComposePageData(r *http.Request, accountID, username, displayName string) (composePageData, error) {
-	senders, err := s.submission.ListSenders(r.Context(), accountID)
+func (s *Server) newComposePageData(w http.ResponseWriter, r *http.Request) (composePageData, error) {
+	session := sessionFromContext(r.Context())
+	senders, err := s.submission.ListSenders(r.Context(), session.Account.ID)
 	if err != nil {
 		return composePageData{}, err
 	}
-	counts, err := s.mailbox.Counts(r.Context(), accountID)
+	page, err := s.pageChrome(w, r, "Compose", "")
 	if err != nil {
 		return composePageData{}, err
 	}
-	data := composePageData{
-		Title: "Compose", Domain: s.cfg.Domain, Username: username, DisplayName: displayName,
-		Counts: counts, Senders: senders,
-	}
+	data := composePageData{chrome: page, Senders: senders, Signature: session.Account.Signature}
 	key, err := newSubmissionKey()
 	if err != nil {
 		return composePageData{}, err
@@ -211,12 +206,41 @@ func (s *Server) newComposePageData(r *http.Request, accountID, username, displa
 
 func populateReply(data *composePageData, message mailbox.MessageDetail) {
 	data.Title = "Reply"
-	data.From = preferredReplySender(data.Senders, message.EnvelopeRecipient, data.From)
-	data.To = replyAddress(message)
+	if message.Folder == mailbox.FolderSent {
+		// Replying to one's own message continues it to the same people.
+		data.From = preferredReplySender(data.Senders, mailboxAddress(message.From), data.From)
+		data.To = strings.Join(recipientsOfType(message, "to"), ", ")
+	} else {
+		data.From = preferredReplySender(data.Senders, message.EnvelopeRecipient, data.From)
+		data.To = replyAddress(message)
+	}
 	data.Subject = prefixedSubject(message.Subject, "Re:")
 	data.InReplyTo = strings.TrimSpace(message.InternetMessageID)
-	data.References = strings.TrimSpace(message.InternetMessageID)
-	data.Body = "\n\n" + quoteMessage(message)
+	data.References = domainmail.ReplyReferences(message.References, message.InReplyTo, message.InternetMessageID)
+	data.Body = withSignature(data.Signature, quoteMessage(message, data.Zone))
+}
+
+func recipientsOfType(message mailbox.MessageDetail, kind string) []string {
+	var addresses []string
+	for _, recipient := range message.Recipients {
+		if recipient.Type == kind {
+			addresses = append(addresses, recipient.Address)
+		}
+	}
+	return addresses
+}
+
+// withSignature lays out a new body: room to write, the signature under the
+// standard "-- " separator, then any quoted text.
+func withSignature(signature, quoted string) string {
+	body := "\n\n"
+	if signature != "" {
+		body += "-- \n" + signature + "\n"
+	}
+	if quoted != "" {
+		body += "\n" + quoted
+	}
+	return body
 }
 
 func populateReplyAll(data *composePageData, message mailbox.MessageDetail) {
@@ -250,9 +274,9 @@ func populateForward(data *composePageData, message mailbox.MessageDetail) {
 	data.Subject = prefixedSubject(message.Subject, "Fwd:")
 	data.ForwardMessageID = message.MailboxID
 	data.ForwardAttachments = append([]mailbox.AttachmentMeta(nil), message.Attachments...)
-	data.Body = "\n\n---------- Forwarded message ----------\n" +
-		"From: " + nonemptyString(message.From, message.EnvelopeSender) + "\n" +
-		"Subject: " + nonemptyString(message.Subject, "(no subject)") + "\n\n" + message.TextBody
+	data.Body = withSignature(data.Signature, "---------- Forwarded message ----------\n"+
+		"From: "+nonemptyString(message.From, message.EnvelopeSender)+"\n"+
+		"Subject: "+nonemptyString(message.Subject, "(no subject)")+"\n\n"+message.ReadableText())
 }
 
 func preferredReplySender(senders []submission.SenderIdentity, envelopeRecipient, fallback string) string {
@@ -357,8 +381,8 @@ func prefixedSubject(subject, prefix string) string {
 	return prefix + " " + subject
 }
 
-func quoteMessage(message mailbox.MessageDetail) string {
-	body := message.TextBody
+func quoteMessage(message mailbox.MessageDetail, zone *time.Location) string {
+	body := message.ReadableText()
 	if strings.TrimSpace(body) == "" {
 		body = "(message has no plain-text body)"
 	}
@@ -366,7 +390,7 @@ func quoteMessage(message mailbox.MessageDetail) string {
 	for i := range lines {
 		lines[i] = "> " + lines[i]
 	}
-	return fmt.Sprintf("On %s, %s wrote:\n%s", message.ReceivedAt.Local().Format("02 Jan 2006 15:04"), nonemptyString(message.From, message.EnvelopeSender), strings.Join(lines, "\n"))
+	return fmt.Sprintf("On %s, %s wrote:\n%s", message.ReceivedAt.In(zone).Format("02 Jan 2006 15:04"), nonemptyString(message.From, message.EnvelopeSender), strings.Join(lines, "\n"))
 }
 
 func (s *Server) forwardedAttachments(r *http.Request, accountID, mailboxID string, maxBytes int64) ([]submission.AttachmentInput, []mailbox.AttachmentMeta, error) {

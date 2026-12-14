@@ -1,6 +1,7 @@
 package submission
 
 import (
+	stdmail "net/mail"
 	"time"
 
 	"postlane/internal/application/mailtrace"
@@ -9,10 +10,23 @@ import (
 	"postlane/internal/domain/mail"
 )
 
+// SenderIdentity is an address an account may send from.
 type SenderIdentity struct {
+	ID        string
 	Address   string
 	LocalPart string
 	Default   bool
+	// SenderName is the account's own name for this address, empty when it
+	// uses the account's display name.
+	SenderName string
+	// Name is what From shows: SenderName, else the account's display name.
+	Name string
+}
+
+// FromHeader renders the identity as an RFC 5322 mailbox, with the name
+// encoded as RFC 2047 when it is not ASCII.
+func (s SenderIdentity) FromHeader() string {
+	return (&stdmail.Address{Name: s.Name, Address: s.Address}).String()
 }
 
 type AttachmentInput struct {

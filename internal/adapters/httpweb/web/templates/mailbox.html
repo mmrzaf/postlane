@@ -4,55 +4,80 @@
 <head>{{template "head" .Title}}</head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-      {{template "topbar" .}}
-    <main id="main" tabindex="-1" class="main-panel">
-      <header class="page-header">
-        <h1>{{folderTitle .Folder}}</h1>
-        <div class="page-actions">
-          {{if and (eq .Folder "trash") (gt (count .Counts "trash") 0)}}<a class="btn danger" href="/mail/trash/empty">Empty trash</a>{{end}}
-          <form class="search" method="get" action="/mail/{{.Folder}}" role="search">
-            {{template "icon" "search"}}
-            <input type="search" name="q" value="{{.Query}}" placeholder="Search {{folderTitle .Folder}}" aria-label="Search mail">
-          </form>
-        </div>
-      </header>
+  {{template "topbar" .}}
+  <main id="main" tabindex="-1" class="main-panel">
+    <header class="page-header">
+      <h1>{{folderTitle .Folder}}</h1>
+      <div class="page-actions">
+        {{if and (eq .Folder "trash") (gt .Page.Total 0)}}<a class="btn danger" href="/mail/trash/empty">Empty trash</a>{{end}}
+        <form class="search" method="get" action="/mail/{{.Folder}}" role="search">
+          {{template "icon" "search"}}
+          <input type="search" name="q" value="{{.Query}}" placeholder="Search {{folderTitle .Folder}}" aria-label="Search {{folderTitle .Folder}}">
+        </form>
+      </div>
+    </header>
 
-      {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
+    {{template "flash" .}}
 
-      <section class="mail-list" aria-label="Messages">
-        {{if .Page.Messages}}
-          {{range .Page.Messages}}
-          <article class="mail-row {{if not .IsRead}}unread{{end}}">
-            <a class="mail-row-link" href="/messages/{{.MailboxID}}">
-              <span class="avatar tone-{{avatarTone .Correspondent}}" aria-hidden="true">{{avatarInitial (senderName .Correspondent)}}</span>
-              <span class="mail-row-main">
-                <span class="mail-row-top">
-                  <span class="sender">{{if .Correspondent}}{{senderName .Correspondent}}{{else}}Unknown correspondent{{end}}</span>
-                  <time datetime="{{.ReceivedAt.Format "2006-01-02T15:04:05Z07:00"}}" title="{{formatTime .ReceivedAt}}">{{shortTime .ReceivedAt}}</time>
-                </span>
-                <span class="mail-row-bottom">
-                  <span class="subject">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>
-                  {{if .Preview}}<span class="preview">{{.Preview}}</span>{{end}}
-                  {{if .HasAttachment}}<span class="attachment-flag">{{template "icon" "clip"}}<span class="visually-hidden">Has attachment</span></span>{{end}}
-                </span>
-              </span>
-              {{if not .IsRead}}<span class="visually-hidden">Unread</span>{{end}}
-            </a>
-          </article>
+    {{if .Page.Messages}}
+    <form class="mail-form" method="post" action="/mail/batch">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <input type="hidden" name="from" value="{{.Folder}}">
+      <input type="hidden" name="return_to" value="{{.SelfURL}}">
+      <div class="batch-bar" role="toolbar" aria-label="Actions for selected messages">
+        {{if .SelectAll}}<a class="select-toggle" href="{{.SelfURL}}">Clear selection</a>{{else}}<a class="select-toggle" href="{{.SelectAllURL}}">Select all</a>{{end}}
+        <div class="batch-actions">
+          {{if eq .Folder "trash"}}
+            <button class="btn" type="submit" name="action" value="restore">{{template "icon" "undo"}}<span>Restore</span></button>
+            <button class="btn danger" type="submit" name="action" value="delete">{{template "icon" "trash"}}<span>Delete forever</span></button>
+          {{else}}
+            {{if eq .Folder "archive" "spam"}}<button class="btn" type="submit" name="action" value="inbox">{{template "icon" "inbox"}}<span>{{if eq .Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
+            {{if eq .Folder "inbox"}}<button class="btn" type="submit" name="action" value="archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
+            {{if eq .Folder "inbox" "archive"}}<button class="btn" type="submit" name="action" value="spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
+            <button class="btn" type="submit" name="action" value="trash">{{template "icon" "trash"}}<span>Trash</span></button>
+            {{if ne .Folder "sent"}}
+            <button class="btn" type="submit" name="action" value="read">{{template "icon" "check"}}<span>Mark read</span></button>
+            <button class="btn" type="submit" name="action" value="unread">{{template "icon" "unread"}}<span>Mark unread</span></button>
+            {{end}}
           {{end}}
-        {{else}}
-          <div class="empty-state"><h2>{{if .Query}}No matches{{else}}Nothing here{{end}}</h2><p>{{if .Query}}Nothing matched “{{.Query}}”.{{else}}{{folderTitle .Folder}} is empty.{{end}}</p></div>
+        </div>
+      </div>
+      <ul class="mail-list" aria-label="Messages">
+        {{range .Page.Messages}}
+        <li class="mail-row{{if not .IsRead}} unread{{end}}">
+          <input class="row-select" type="checkbox" name="id" value="{{.MailboxID}}" {{if $.SelectAll}}checked{{end}} aria-label="Select {{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}">
+          <a class="mail-row-link" href="/messages/{{.MailboxID}}">
+            <span class="avatar tone-{{avatarTone .Correspondent}}" aria-hidden="true">{{avatarInitial (senderName .Correspondent)}}</span>
+            <span class="mail-row-main">
+              <span class="mail-row-top">
+                <span class="sender">{{if .Correspondent}}{{senderName .Correspondent}}{{else}}Unknown correspondent{{end}}</span>
+                <time datetime="{{isoTime .ReceivedAt}}" title="{{formatTime .ReceivedAt $.Zone}}">{{shortTime .ReceivedAt $.Zone}}</time>
+              </span>
+              <span class="mail-row-bottom">
+                <span class="subject" dir="auto">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>
+                {{if .Preview}}<span class="preview" dir="auto">{{.Preview}}</span>{{end}}
+                {{if .IsStarred}}<span class="row-flag starred">{{template "icon" "star"}}<span class="visually-hidden">Starred</span></span>{{end}}
+                {{if .HasAttachment}}<span class="row-flag">{{template "icon" "clip"}}<span class="visually-hidden">Has attachment</span></span>{{end}}
+              </span>
+            </span>
+            {{if not .IsRead}}<span class="visually-hidden">Unread</span>{{end}}
+          </a>
+        </li>
         {{end}}
-      </section>
+      </ul>
+    </form>
+    {{else}}
+      <div class="empty-state"><h2>{{if .Query}}No matches{{else}}Nothing here{{end}}</h2><p>{{if .Query}}Nothing in {{folderTitle .Folder}} matched “{{.Query}}”.{{else}}{{folderTitle .Folder}} is empty.{{end}}</p></div>
+    {{end}}
 
-      {{if or .PrevURL .NextURL}}
-      <nav class="pagination" aria-label="Pagination">
-        {{if .PrevURL}}<a class="btn" href="{{.PrevURL}}">Newer</a>{{else}}<span></span>{{end}}
-        <span class="muted">Page {{.PageNumber}}</span>
-        {{if .NextURL}}<a class="btn" href="{{.NextURL}}">Older</a>{{else}}<span></span>{{end}}
-      </nav>
-      {{end}}
-    </main>
+    {{if or .PrevURL .NextURL}}
+    <nav class="pagination" aria-label="Pages">
+      {{if .PrevURL}}<a class="btn" href="{{.PrevURL}}">Newer</a>{{else}}<span></span>{{end}}
+      <span class="muted">{{add .Page.Offset 1}}–{{add .Page.Offset (len .Page.Messages)}} of {{.Page.Total}}</span>
+      {{if .NextURL}}<a class="btn" href="{{.NextURL}}">Older</a>{{else}}<span></span>{{end}}
+    </nav>
+    {{end}}
+  </main>
 </body>
 </html>
 {{end}}

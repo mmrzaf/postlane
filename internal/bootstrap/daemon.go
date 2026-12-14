@@ -75,10 +75,11 @@ func NewDaemon(app *App) (*Daemon, error) {
 		ListenAddress: cfg.HTTP.ListenAddress, PublicOrigin: cfg.HTTP.PublicOrigin, Domain: cfg.Mail.Domain, AdminMFAOptional: !cfg.HTTP.AdminRequireMFA,
 		TrustedProxyCIDRs: cfg.HTTP.TrustedProxyCIDRs,
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout, ReadTimeout: cfg.HTTP.ReadTimeout,
-		WriteTimeout: cfg.HTTP.WriteTimeout, IdleTimeout: cfg.HTTP.IdleTimeout, MaxMessageBytes: cfg.Mail.MaxMessageBytes, MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
+		WriteTimeout: cfg.HTTP.WriteTimeout, TransferTimeout: cfg.HTTP.TransferTimeout, IdleTimeout: cfg.HTTP.IdleTimeout, MaxMessageBytes: cfg.Mail.MaxMessageBytes, MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
 		MetricsToken: cfg.Operations.MetricsToken, Hostname: cfg.Server.Hostname,
 		DKIMSelector: cfg.DKIM.Selector, CatchAllEnabled: cfg.Mail.CatchAll.Enabled,
 		CatchAllAccount: cfg.Mail.CatchAll.AccountUsername, MailboxQuotaBytes: cfg.Storage.MailboxQuotaBytes, Brand: webBrand(cfg.Brand),
+		DefaultZone: cfg.HTTP.DefaultTimeZone,
 	}, httpweb.Dependencies{
 		Auth: app.Auth, Mailbox: app.Mailbox, Submission: app.Submission, Identity: app.Identity, MFA: app.MFA,
 		Operations: app.Operations, Diagnostics: app.Diagnostics, Credentials: app.CredentialAbuse, Statuses: app.Statuses, Metrics: app.Metrics, Logger: app.Logger,
@@ -140,6 +141,7 @@ func webBrand(brand config.BrandConfig) httpweb.Brand {
 	}
 	return httpweb.Brand{
 		Name: brand.Name, LoginNotice: brand.LoginNotice, Accent: brand.Accent, AccentForeground: brand.AccentForeground,
+		DarkAccent: brand.DarkAccent, DarkAccentForeground: brand.DarkAccentForeground,
 		Logo: asset(brand.Logo), Favicon: asset(brand.Favicon),
 	}
 }

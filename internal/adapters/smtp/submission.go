@@ -42,41 +42,49 @@ type SubmissionConfig struct {
 	Memory *MemoryBudget
 }
 
+// SubmissionServer is the authenticated submission listener (RFC 6409):
+// STARTTLS first, then AUTH, then only the account's own sender identities.
 type SubmissionServer struct {
 	cfg         SubmissionConfig
 	auth        *appauth.Service
 	submission  *submission.Service
 	credentials *abuse.CredentialGate
-	traffic     ConnectionGate
-	logger      *slog.Logger
-	metrics     Counter
-	tlsConfig   *tls.Config
+	engine      *engine
 }
 
 func NewSubmissionServer(cfg SubmissionConfig, auth *appauth.Service, service *submission.Service, credentials *abuse.CredentialGate, logger *slog.Logger) (*SubmissionServer, error) {
 	if auth == nil || service == nil || credentials == nil || logger == nil {
 		return nil, errors.New("SMTP submission dependencies are required")
 	}
-	if strings.TrimSpace(cfg.Hostname) == "" || strings.TrimSpace(cfg.ListenAddress) == "" {
-		return nil, errors.New("SMTP submission hostname and listen address are required")
+	if strings.TrimSpace(cfg.ListenAddress) == "" {
+		return nil, errors.New("SMTP submission listen address is required")
 	}
-	if cfg.MaxConnections <= 0 || cfg.MaxRecipients <= 0 || cfg.MaxMessageBytes <= 0 || cfg.MaxCommandBytes <= 0 || cfg.MaxDataLineBytes <= 0 || cfg.MaxAuthAttempts <= 0 || cfg.Memory == nil {
+	if cfg.MaxConnections <= 0 || cfg.MaxAuthAttempts <= 0 {
 		return nil, errors.New("SMTP submission limits must be positive")
 	}
-	if cfg.IdleTimeout <= 0 || cfg.CommandTimeout <= 0 || cfg.DataTimeout <= 0 {
-		return nil, errors.New("SMTP submission timeouts must be positive")
+	limits := sessionLimits{
+		hostname: cfg.Hostname, maxRecipients: cfg.MaxRecipients, maxMessageBytes: cfg.MaxMessageBytes,
+		maxCommandBytes: cfg.MaxCommandBytes, maxDataLineBytes: cfg.MaxDataLineBytes,
+		idleTimeout: cfg.IdleTimeout, commandTimeout: cfg.CommandTimeout, dataTimeout: cfg.DataTimeout,
+		memory: cfg.Memory,
+	}
+	if err := limits.validate(); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(cfg.TLSCertFile) == "" || strings.TrimSpace(cfg.TLSKeyFile) == "" {
 		return nil, errors.New("SMTP submission requires a TLS certificate and key")
 	}
-	certificate, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+	files, err := newCertificateFiles(cfg.TLSCertFile, cfg.TLSKeyFile, logger)
 	if err != nil {
 		return nil, fmt.Errorf("load SMTP submission TLS certificate: %w", err)
 	}
-	return &SubmissionServer{
-		cfg: cfg, auth: auth, submission: service, credentials: credentials, traffic: cfg.TrafficGate, logger: logger, metrics: cfg.Metrics,
-		tlsConfig: &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12},
-	}, nil
+	server := &SubmissionServer{cfg: cfg, auth: auth, submission: service, credentials: credentials}
+	server.engine = &engine{
+		limits: limits, tls: files.serverConfig(tls.VersionTLS12), gate: cfg.TrafficGate, metrics: cfg.Metrics, logger: logger,
+		banner: "ESMTP submission", metric: "submission", component: "smtp_submission", handshakeLevel: slog.LevelWarn,
+		newPolicy: func() sessionPolicy { return &submissionPolicy{server: server} },
+	}
+	return server, nil
 }
 
 func (s *SubmissionServer) ListenAndServe(ctx context.Context) error {
@@ -84,450 +92,224 @@ func (s *SubmissionServer) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen SMTP submission on %s: %w", s.cfg.ListenAddress, err)
 	}
-	s.logger.Info("SMTP submission listening", "address", listener.Addr().String(), "hostname", s.cfg.Hostname)
+	s.engine.logger.Info("SMTP submission listening", "address", listener.Addr().String(), "hostname", s.cfg.Hostname)
 	return serveConnections(
-		ctx, listener, s.cfg.MaxConnections, s.logger,
+		ctx, listener, s.cfg.MaxConnections, s.engine.logger,
 		fmt.Sprintf("421 4.3.2 %s too many concurrent connections", s.cfg.Hostname),
 		s.handleConnection,
 	)
 }
 
-type submissionState struct {
-	greeted       bool
-	extended      bool
-	heloName      string
-	tlsActive     bool
+func (s *SubmissionServer) handleConnection(ctx context.Context, conn net.Conn) {
+	s.engine.handleConnection(ctx, conn)
+}
+
+// submissionPolicy holds one connection's authentication state.
+type submissionPolicy struct {
+	server        *SubmissionServer
 	authenticated bool
 	account       domainidentity.Account
 	credVersion   int64
 	appCredential string
-	mailFromSet   bool
-	mailFrom      string
-	declaredSize  int64
-	recipients    []string
-	recipientSet  map[string]struct{}
 	authAttempts  int
 }
 
-func (s *submissionState) resetTransaction() {
-	s.mailFromSet = false
-	s.mailFrom = ""
-	s.declaredSize = 0
-	s.recipients = nil
-	s.recipientSet = make(map[string]struct{})
+func (p *submissionPolicy) extensions(s *session) []string {
+	if s.tlsActive {
+		return []string{"AUTH PLAIN LOGIN"}
+	}
+	return nil
 }
 
-func (s *SubmissionServer) handleConnection(ctx context.Context, initialConn net.Conn) {
-	if s.metrics != nil {
-		s.metrics.Inc("submission_connections_total")
+// tlsStarted keeps the attempt count: a client must not reset its AUTH budget
+// by renegotiating.
+func (p *submissionPolicy) tlsStarted(*session) {}
+
+func (p *submissionPolicy) mailAllowed(*session) *reply {
+	if !p.authenticated {
+		return &reply{530, "5.7.0 Authentication required"}
 	}
-	conn := initialConn
-	reader := bufio.NewReaderSize(conn, 4096)
-	writer := bufio.NewWriterSize(conn, 4096)
-	logger := s.logger.With("component", "smtp_submission", "remote", conn.RemoteAddr().String())
+	return nil
+}
 
-	if s.traffic != nil {
-		release, err := s.traffic.AcquireConnection(remoteIP(conn.RemoteAddr()))
-		if err != nil {
-			if s.metrics != nil {
-				s.metrics.Inc("submission_connection_rejected_total")
-			}
-			_ = s.reply(conn, writer, 421, "4.7.0 Too many connections from this client")
-			return
-		}
-		defer release()
+func (p *submissionPolicy) mailFrom(s *session, path smtpPath) (string, *reply) {
+	if path.mailbox == "" {
+		// A null reverse-path is authorized against the visible From at DATA.
+		return "", nil
 	}
-
-	if s.reply(conn, writer, 220, fmt.Sprintf("%s ESMTP submission", s.cfg.Hostname)) != nil {
-		return
+	ctx, cancel := s.commandContext(s.engine.limits.commandTimeout)
+	defer cancel()
+	canonical, err := p.server.submission.CheckSender(ctx, p.account.ID, path.mailbox)
+	if err != nil {
+		return "", &reply{553, "5.7.1 Sender address not authorized"}
 	}
-	state := submissionState{}
-	state.resetTransaction()
+	return canonical, nil
+}
 
-	for {
-		_ = conn.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-		cmd, err := readCommand(reader, s.cfg.MaxCommandBytes)
-		if err != nil {
-			if errors.Is(err, errLineTooLong) {
-				if s.reply(conn, writer, 500, "5.5.2 Command line too long") != nil {
-					return
-				}
-				continue
-			}
-			return
-		}
-		switch cmd.verb {
-		case "EHLO":
-			if !validGreetingName(cmd.arg) {
-				if s.reply(conn, writer, 501, "5.5.2 Invalid EHLO argument") != nil {
-					return
-				}
-				continue
-			}
-			state.resetTransaction()
-			state.greeted, state.extended, state.heloName = true, true, cmd.arg
-			if s.replySubmissionEHLO(conn, writer, state.tlsActive) != nil {
-				return
-			}
-
-		case "HELO":
-			if !validGreetingName(cmd.arg) {
-				if s.reply(conn, writer, 501, "5.5.2 Invalid HELO argument") != nil {
-					return
-				}
-				continue
-			}
-			state.resetTransaction()
-			state.greeted, state.extended, state.heloName = true, false, cmd.arg
-			if s.reply(conn, writer, 250, s.cfg.Hostname) != nil {
-				return
-			}
-
-		case "STARTTLS":
-			if cmd.arg != "" || !state.greeted || !state.extended || state.tlsActive {
-				if s.reply(conn, writer, 503, "5.5.1 Send EHLO before STARTTLS") != nil {
-					return
-				}
-				continue
-			}
-			if reader.Buffered() != 0 {
-				_ = s.reply(conn, writer, 554, "5.5.0 STARTTLS must not be pipelined")
-				return
-			}
-			if s.reply(conn, writer, 220, "2.0.0 Ready to start TLS") != nil {
-				return
-			}
-			_ = conn.SetDeadline(time.Now().Add(s.cfg.CommandTimeout))
-			tlsConn := tls.Server(conn, s.tlsConfig.Clone())
-			if err := tlsConn.HandshakeContext(ctx); err != nil {
-				logger.Warn("SMTP submission TLS handshake failed", "error", err)
-				return
-			}
-			_ = tlsConn.SetDeadline(time.Time{})
-			conn = tlsConn
-			reader = bufio.NewReaderSize(conn, 4096)
-			writer = bufio.NewWriterSize(conn, 4096)
-			state = submissionState{tlsActive: true, authAttempts: state.authAttempts}
-			state.resetTransaction()
-
-		case "AUTH":
-			if !state.greeted || !state.extended {
-				if s.reply(conn, writer, 503, "5.5.1 Send EHLO first") != nil {
-					return
-				}
-				continue
-			}
-			if !state.tlsActive {
-				if s.reply(conn, writer, 538, "5.7.11 Encryption required for requested authentication mechanism") != nil {
-					return
-				}
-				continue
-			}
-			if state.authenticated {
-				if s.reply(conn, writer, 503, "5.5.1 Already authenticated") != nil {
-					return
-				}
-				continue
-			}
-			state.authAttempts++
-			if state.authAttempts > s.cfg.MaxAuthAttempts {
-				_ = s.reply(conn, writer, 421, "4.7.0 Too many authentication attempts")
-				return
-			}
-			username, password, err := s.readAuth(reader, conn, writer, cmd.arg)
-			if err != nil {
-				if s.reply(conn, writer, 501, "5.5.2 Invalid AUTH exchange") != nil {
-					return
-				}
-				continue
-			}
-			sourceKey := remoteIP(conn.RemoteAddr()).String()
-			credentialKey := submissionCredentialKey(conn.RemoteAddr(), username)
-			if gateErr := s.credentials.Allow(sourceKey, credentialKey); gateErr != nil {
-				if errors.Is(gateErr, abuse.ErrBlocked) {
-					_ = s.reply(conn, writer, 421, "4.7.0 Temporarily blocked after authentication failures")
-					return
-				}
-				if s.reply(conn, writer, 454, "4.7.0 Too many authentication attempts; try again later") != nil {
-					return
-				}
-				continue
-			}
-
-			callCtx, cancel := context.WithTimeout(ctx, s.cfg.CommandTimeout)
-			identity, authErr := s.auth.AuthenticateProtocol(callCtx, username, password)
-			cancel()
-			if authErr != nil {
-				if errors.Is(authErr, appauth.ErrSecondFactorRequired) {
-					if s.metrics != nil {
-						s.metrics.Inc("submission_auth_mfa_blocked_total")
-					}
-					if s.reply(conn, writer, 535, "5.7.8 SMTP AUTH is disabled for accounts protected by two-factor authentication") != nil {
-						return
-					}
-					continue
-				}
-				if errors.Is(authErr, appauth.ErrInvalidCredentials) {
-					blocked := s.credentials.RecordFailure(credentialKey)
-					if s.metrics != nil {
-						s.metrics.Inc("submission_auth_failure_total")
-					}
-					if blocked {
-						_ = s.reply(conn, writer, 421, "4.7.0 Temporarily blocked after authentication failures")
-						return
-					}
-					if s.reply(conn, writer, 535, "5.7.8 Authentication credentials invalid") != nil {
-						return
-					}
-					continue
-				}
-				logger.Error("SMTP submission authentication failed", "error", authErr)
-				if s.reply(conn, writer, 454, "4.7.0 Temporary authentication failure") != nil {
-					return
-				}
-				continue
-			}
-			s.credentials.RecordSuccess(credentialKey)
-			if s.metrics != nil {
-				s.metrics.Inc("submission_auth_success_total")
-			}
-			state.authenticated, state.account, state.credVersion, state.appCredential = true, identity.Account, identity.CredentialVersion, identity.AppCredentialID
-			if s.reply(conn, writer, 235, "2.7.0 Authentication successful") != nil {
-				return
-			}
-
-		case "MAIL":
-			if !state.authenticated {
-				if s.reply(conn, writer, 530, "5.7.0 Authentication required") != nil {
-					return
-				}
-				continue
-			}
-			state.resetTransaction()
-			path, err := parseSMTPPath(cmd.arg, "FROM:", true)
-			if err != nil || validateMailParameters(path.params) != nil {
-				if s.reply(conn, writer, 501, "5.5.2 Invalid MAIL FROM") != nil {
-					return
-				}
-				continue
-			}
-			declaredSize, hasSize, err := parseDeclaredSize(path.params)
-			if err != nil || (hasSize && declaredSize > s.cfg.MaxMessageBytes) {
-				if s.reply(conn, writer, 552, "5.3.4 Message size exceeds fixed maximum message size") != nil {
-					return
-				}
-				continue
-			}
-			canonical := ""
-			if path.mailbox != "" {
-				callCtx, cancel := context.WithTimeout(ctx, s.cfg.CommandTimeout)
-				canonical, err = s.submission.CheckSender(callCtx, state.account.ID, path.mailbox)
-				cancel()
-				if err != nil {
-					if s.reply(conn, writer, 553, "5.7.1 Sender address not authorized") != nil {
-						return
-					}
-					continue
-				}
-			}
-			state.mailFromSet, state.mailFrom = true, canonical
-			state.declaredSize = declaredSize
-			if s.reply(conn, writer, 250, "2.1.0 Sender OK") != nil {
-				return
-			}
-
-		case "RCPT":
-			if !state.mailFromSet {
-				if s.reply(conn, writer, 503, "5.5.1 Need MAIL FROM first") != nil {
-					return
-				}
-				continue
-			}
-			if len(state.recipients) >= s.cfg.MaxRecipients {
-				if s.reply(conn, writer, 452, "4.5.3 Too many recipients") != nil {
-					return
-				}
-				continue
-			}
-			path, err := parseSMTPPath(cmd.arg, "TO:", false)
-			if err != nil || len(path.params) != 0 {
-				if s.reply(conn, writer, 501, "5.5.2 Invalid RCPT TO") != nil {
-					return
-				}
-				continue
-			}
-			callCtx, cancel := context.WithTimeout(ctx, s.cfg.CommandTimeout)
-			canonical, recipientErr := s.submission.CheckRecipient(callCtx, path.mailbox)
-			cancel()
-			if recipientErr != nil {
-				if errors.Is(recipientErr, submission.ErrInvalidRecipient) {
-					if s.reply(conn, writer, 501, "5.1.3 Invalid recipient address") != nil {
-						return
-					}
-				} else if errors.Is(recipientErr, submission.ErrRecipientRejected) {
-					if s.reply(conn, writer, 550, "5.1.1 Recipient address rejected") != nil {
-						return
-					}
-				} else {
-					if s.reply(conn, writer, 451, "4.3.0 Temporary recipient lookup failure") != nil {
-						return
-					}
-				}
-				continue
-			}
-			if _, exists := state.recipientSet[strings.ToLower(canonical)]; !exists {
-				state.recipientSet[strings.ToLower(canonical)] = struct{}{}
-				state.recipients = append(state.recipients, canonical)
-			}
-			if s.reply(conn, writer, 250, "2.1.5 Recipient OK") != nil {
-				return
-			}
-
-		case "DATA":
-			if cmd.arg != "" || !state.mailFromSet || len(state.recipients) == 0 {
-				if s.reply(conn, writer, 503, "5.5.1 Need MAIL FROM and RCPT TO first") != nil {
-					return
-				}
-				continue
-			}
-			// The submission service charges the account budget. Checking it
-			// here lets an over-budget client be refused before it uploads a
-			// large body.
-			if !s.submission.MessageBudgetAvailable(state.account.Kind == domainidentity.KindApplication, state.account.ID) {
-				if s.metrics != nil {
-					s.metrics.Inc("submission_message_rate_limited_total")
-				}
-				if s.reply(conn, writer, 451, "4.7.0 Submission rate limit exceeded; try again later") != nil {
-					return
-				}
-				continue
-			}
-			// A declared SIZE is reserved in full before the client uploads
-			// anything. Growing reservations chunk by chunk lets many clients
-			// each hold part of the budget and starve one another.
-			lease := s.cfg.Memory.NewLease()
-			if state.declaredSize > 0 && !lease.Grow(state.declaredSize) {
-				state.resetTransaction()
-				if s.metrics != nil {
-					s.metrics.Inc("submission_data_memory_rejected_total")
-				}
-				if s.reply(conn, writer, 451, "4.3.1 Insufficient system resources; try again later") != nil {
-					return
-				}
-				continue
-			}
-			if s.reply(conn, writer, 354, "End data with <CRLF>.<CRLF>") != nil {
-				lease.Release()
-				return
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(s.cfg.DataTimeout))
-			raw, err := readData(reader, s.cfg.MaxMessageBytes, s.cfg.MaxDataLineBytes, lease.Grow)
-			if err != nil {
-				lease.Release()
-				state.resetTransaction()
-				if errors.Is(err, errDataNoMemory) {
-					if s.metrics != nil {
-						s.metrics.Inc("submission_data_memory_rejected_total")
-					}
-					if s.reply(conn, writer, 451, "4.3.1 Insufficient system resources; try again later") != nil {
-						return
-					}
-					continue
-				}
-				if errors.Is(err, errDataTooLarge) {
-					if s.reply(conn, writer, 552, "5.3.4 Message size exceeds fixed maximum message size") != nil {
-						return
-					}
-					continue
-				}
-				if errors.Is(err, errDataLineTooLong) {
-					if s.reply(conn, writer, 554, "5.6.0 Message contains an overlong line") != nil {
-						return
-					}
-					continue
-				}
-				return
-			}
-			traceID, traceErr := newSubmissionTraceID()
-			if traceErr != nil {
-				lease.Release()
-				state.resetTransaction()
-				logger.Error("generate SMTP submission trace id", "error", traceErr)
-				if s.reply(conn, writer, 451, "4.3.0 Temporary local problem") != nil {
-					return
-				}
-				continue
-			}
-			received := mailtrace.Received{
-				Hostname: s.cfg.Hostname, HeloName: state.heloName, RemoteIP: remoteIP(conn.RemoteAddr()),
-				Protocol: "ESMTPSA", TraceID: traceID, At: time.Now().UTC(),
-			}
-			input := submission.RawInput{
-				AccountID: state.account.ID, Application: state.account.Kind == domainidentity.KindApplication, MessageTTL: state.account.MessageTTL, CredentialVersion: &state.credVersion, AppCredentialID: state.appCredential, EnvelopeSender: state.mailFrom, Recipients: append([]string(nil), state.recipients...),
-				RawMessage: raw, TransportReceived: &received,
-			}
-			callCtx, cancel := context.WithTimeout(ctx, s.cfg.DataTimeout)
-			result, submitErr := s.submission.SubmitRaw(callCtx, input)
-			cancel()
-			lease.Release()
-			state.resetTransaction()
-			if submitErr != nil {
-				if errors.Is(submitErr, submission.ErrCredentialRevoked) {
-					// Close so the client re-authenticates and learns the real
-					// state, instead of seeing a permanent per-message failure.
-					_ = s.reply(conn, writer, 421, "4.7.0 Credentials changed; reconnect and authenticate again")
-					return
-				}
-				code, text := submissionErrorReply(submitErr)
-				logger.Warn("SMTP submission rejected after DATA", "error", submitErr, "reply_code", code)
-				if s.reply(conn, writer, code, text) != nil {
-					return
-				}
-				continue
-			}
-			if s.metrics != nil {
-				s.metrics.Inc("submission_messages_accepted_total")
-			}
-			logger.Info("SMTP message queued", "trace_id", result.TraceID, "message_id", result.MessageID, "account_id", state.account.ID, "duplicate", result.Duplicate)
-			if s.reply(conn, writer, 250, "2.0.0 Queued as "+result.TraceID) != nil {
-				return
-			}
-
-		case "RSET":
-			state.resetTransaction()
-			if s.reply(conn, writer, 250, "2.0.0 Reset state") != nil {
-				return
-			}
-		case "NOOP":
-			if s.reply(conn, writer, 250, "2.0.0 OK") != nil {
-				return
-			}
-		case "QUIT":
-			_ = s.reply(conn, writer, 221, "2.0.0 Bye")
-			return
-		default:
-			if s.reply(conn, writer, 500, "5.5.1 Command unrecognized") != nil {
-				return
-			}
-		}
+func (p *submissionPolicy) rcptTo(s *session, path smtpPath) (string, *reply, bool) {
+	ctx, cancel := s.commandContext(s.engine.limits.commandTimeout)
+	defer cancel()
+	canonical, err := p.server.submission.CheckRecipient(ctx, path.mailbox)
+	switch {
+	case err == nil:
+		return canonical, nil, false
+	case errors.Is(err, submission.ErrInvalidRecipient):
+		return "", &reply{501, "5.1.3 Invalid recipient address"}, false
+	case errors.Is(err, submission.ErrRecipientRejected):
+		return "", &reply{550, "5.1.1 Recipient address rejected"}, false
+	default:
+		return "", &reply{451, "4.3.0 Temporary recipient lookup failure"}, false
 	}
 }
 
-func (s *SubmissionServer) readAuth(reader *bufio.Reader, conn net.Conn, writer *bufio.Writer, arg string) (string, string, error) {
+// admitData checks the account budget without charging it, so an over-budget
+// client is refused before it uploads a large body. The submission service is
+// the single place that charges.
+func (p *submissionPolicy) admitData(s *session) (*reply, bool) {
+	if !p.server.submission.MessageBudgetAvailable(p.account.Kind == domainidentity.KindApplication, p.account.ID) {
+		s.engine.inc("message_rate_limited_total")
+		return &reply{451, "4.7.0 Submission rate limit exceeded; try again later"}, false
+	}
+	return nil, false
+}
+
+func (p *submissionPolicy) deliver(s *session, raw []byte) (reply, bool) {
+	traceID, err := newSubmissionTraceID()
+	if err != nil {
+		s.logger.Error("generate SMTP submission trace id", "error", err)
+		return reply{451, "4.3.0 Temporary local problem"}, false
+	}
+	received := mailtrace.Received{
+		Hostname: s.engine.limits.hostname, HeloName: s.heloName, RemoteIP: s.remoteIP,
+		Protocol: "ESMTPSA", TraceID: traceID, At: time.Now().UTC(),
+	}
+	input := submission.RawInput{
+		AccountID: p.account.ID, Application: p.account.Kind == domainidentity.KindApplication, MessageTTL: p.account.MessageTTL,
+		CredentialVersion: &p.credVersion, AppCredentialID: p.appCredential,
+		EnvelopeSender: s.tx.mailFrom, Recipients: append([]string(nil), s.tx.recipients...),
+		RawMessage: raw, TransportReceived: &received,
+	}
+	ctx, cancel := s.commandContext(s.engine.limits.dataTimeout)
+	result, err := p.server.submission.SubmitRaw(ctx, input)
+	cancel()
+	if err != nil {
+		if errors.Is(err, submission.ErrCredentialRevoked) {
+			// Close so the client re-authenticates and learns the real state,
+			// instead of seeing a permanent per-message failure.
+			return reply{421, "4.7.0 Credentials changed; reconnect and authenticate again"}, true
+		}
+		code, text := submissionErrorReply(err)
+		s.logger.Warn("SMTP submission rejected after DATA", "error", err, "reply_code", code)
+		return reply{code, text}, false
+	}
+	s.engine.inc("messages_accepted_total")
+	s.logger.Info("SMTP message queued", "trace_id", result.TraceID, "message_id", result.MessageID, "account_id", p.account.ID, "duplicate", result.Duplicate)
+	return reply{250, "2.0.0 Queued as " + result.TraceID}, false
+}
+
+func (p *submissionPolicy) command(s *session, cmd command) (bool, bool) {
+	if cmd.verb != "AUTH" {
+		return false, false
+	}
+	return true, p.authenticate(s, cmd.arg)
+}
+
+// authenticate runs AUTH and reports whether the connection must close.
+func (p *submissionPolicy) authenticate(s *session, arg string) bool {
+	failed := func(code int, text string) bool { return s.send(code, text) != nil }
+	switch {
+	case !s.greeted || !s.extended:
+		return failed(503, "5.5.1 Send EHLO first")
+	case !s.tlsActive:
+		return failed(538, "5.7.11 Encryption required for requested authentication mechanism")
+	case p.authenticated:
+		return failed(503, "5.5.1 Already authenticated")
+	case s.tx.active:
+		return failed(503, "5.5.1 AUTH is not permitted during a mail transaction")
+	}
+	p.authAttempts++
+	if p.authAttempts > p.server.cfg.MaxAuthAttempts {
+		_ = s.final(421, "4.7.0 Too many authentication attempts")
+		return true
+	}
+	username, password, err := p.readAuth(s, arg)
+	if err != nil {
+		if errors.Is(err, errAuthCancelled) {
+			return failed(501, "5.0.0 Authentication cancelled")
+		}
+		return failed(501, "5.5.2 Invalid AUTH exchange")
+	}
+	sourceKey := s.remoteIP.String()
+	credentialKey := submissionCredentialKey(s.conn.RemoteAddr(), username)
+	if gateErr := p.server.credentials.Allow(sourceKey, credentialKey); gateErr != nil {
+		if errors.Is(gateErr, abuse.ErrBlocked) {
+			_ = s.final(421, "4.7.0 Temporarily blocked after authentication failures")
+			return true
+		}
+		return failed(454, "4.7.0 Too many authentication attempts; try again later")
+	}
+
+	ctx, cancel := s.commandContext(s.engine.limits.commandTimeout)
+	identity, authErr := p.server.auth.AuthenticateProtocol(ctx, username, password)
+	cancel()
+	switch {
+	case authErr == nil:
+	case errors.Is(authErr, appauth.ErrSecondFactorRequired):
+		s.engine.inc("auth_mfa_blocked_total")
+		return failed(535, "5.7.8 SMTP AUTH is disabled for accounts protected by two-factor authentication")
+	case errors.Is(authErr, appauth.ErrInvalidCredentials):
+		blocked := p.server.credentials.RecordFailure(credentialKey)
+		s.engine.inc("auth_failure_total")
+		if blocked {
+			_ = s.final(421, "4.7.0 Temporarily blocked after authentication failures")
+			return true
+		}
+		return failed(535, "5.7.8 Authentication credentials invalid")
+	default:
+		s.logger.Error("SMTP submission authentication failed", "error", authErr)
+		return failed(454, "4.7.0 Temporary authentication failure")
+	}
+	p.server.credentials.RecordSuccess(credentialKey)
+	s.engine.inc("auth_success_total")
+	p.authenticated, p.account, p.credVersion, p.appCredential = true, identity.Account, identity.CredentialVersion, identity.AppCredentialID
+	return failed(235, "2.7.0 Authentication successful")
+}
+
+var errAuthCancelled = errors.New("authentication cancelled")
+
+// readAuth runs a PLAIN (RFC 4616) or LOGIN exchange. An initial response of
+// "=" is an empty one (RFC 4954 4) and "*" cancels.
+func (p *submissionPolicy) readAuth(s *session, arg string) (string, string, error) {
 	fields := strings.Fields(arg)
 	if len(fields) == 0 || len(fields) > 2 {
 		return "", "", errors.New("invalid AUTH arguments")
 	}
+	maxBytes := s.engine.limits.maxCommandBytes
+	challenge := func(prompt string) (string, error) {
+		if s.send(334, prompt) != nil {
+			return "", errors.New("write AUTH challenge")
+		}
+		line, err := readAuthLine(s.reader, maxBytes)
+		if err != nil {
+			return "", err
+		}
+		if line == "*" {
+			return "", errAuthCancelled
+		}
+		return line, nil
+	}
+	initial, hasInitial := "", len(fields) == 2
+	if hasInitial {
+		initial = fields[1]
+		if initial == "=" {
+			initial = ""
+		}
+	}
 	switch strings.ToUpper(fields[0]) {
 	case "PLAIN":
-		encoded := ""
-		if len(fields) == 2 {
-			encoded = fields[1]
-		} else {
-			if s.reply(conn, writer, 334, "") != nil {
-				return "", "", errors.New("write AUTH challenge")
-			}
-			line, err := readAuthLine(reader, s.cfg.MaxCommandBytes)
+		encoded := initial
+		if !hasInitial {
+			line, err := challenge("")
 			if err != nil {
 				return "", "", err
 			}
@@ -541,18 +323,17 @@ func (s *SubmissionServer) readAuth(reader *bufio.Reader, conn net.Conn, writer 
 		if len(parts) != 3 || parts[1] == "" {
 			return "", "", errors.New("invalid AUTH PLAIN fields")
 		}
+		// Acting as another identity is not supported, so an authorization
+		// identity is accepted only when it names the authenticating user.
+		if parts[0] != "" && !strings.EqualFold(parts[0], parts[1]) {
+			return "", "", errors.New("AUTH PLAIN authorization identity differs")
+		}
 		return parts[1], parts[2], nil
 
 	case "LOGIN":
-		usernameEncoded := ""
-		if len(fields) == 2 {
-			usernameEncoded = fields[1]
-		}
-		if usernameEncoded == "" {
-			if s.reply(conn, writer, 334, base64.StdEncoding.EncodeToString([]byte("Username:"))) != nil {
-				return "", "", errors.New("write login challenge")
-			}
-			line, err := readAuthLine(reader, s.cfg.MaxCommandBytes)
+		usernameEncoded := initial
+		if !hasInitial || usernameEncoded == "" {
+			line, err := challenge(base64.StdEncoding.EncodeToString([]byte("Username:")))
 			if err != nil {
 				return "", "", err
 			}
@@ -562,10 +343,7 @@ func (s *SubmissionServer) readAuth(reader *bufio.Reader, conn net.Conn, writer 
 		if err != nil {
 			return "", "", err
 		}
-		if s.reply(conn, writer, 334, base64.StdEncoding.EncodeToString([]byte("Password:"))) != nil {
-			return "", "", errors.New("write password challenge")
-		}
-		line, err := readAuthLine(reader, s.cfg.MaxCommandBytes)
+		line, err := challenge(base64.StdEncoding.EncodeToString([]byte("Password:")))
 		if err != nil {
 			return "", "", err
 		}
@@ -608,40 +386,6 @@ func submissionCredentialKey(address net.Addr, username string) string {
 		}
 	}
 	return peer + "|" + strings.ToLower(strings.TrimSpace(username))
-}
-
-func (s *SubmissionServer) reply(conn net.Conn, writer *bufio.Writer, code int, text string) error {
-	if err := conn.SetWriteDeadline(time.Now().Add(s.cfg.CommandTimeout)); err != nil {
-		return err
-	}
-	if text == "" {
-		_, _ = fmt.Fprintf(writer, "%d \r\n", code)
-	} else {
-		_, _ = fmt.Fprintf(writer, "%d %s\r\n", code, text)
-	}
-	return writer.Flush()
-}
-
-func (s *SubmissionServer) replySubmissionEHLO(conn net.Conn, writer *bufio.Writer, tlsActive bool) error {
-	capabilities := []string{s.cfg.Hostname, fmt.Sprintf("SIZE %d", s.cfg.MaxMessageBytes), "8BITMIME", "ENHANCEDSTATUSCODES"}
-	if !tlsActive {
-		capabilities = append(capabilities, "STARTTLS")
-	} else {
-		capabilities = append(capabilities, "AUTH PLAIN LOGIN")
-	}
-	if err := conn.SetWriteDeadline(time.Now().Add(s.cfg.CommandTimeout)); err != nil {
-		return err
-	}
-	for i, capability := range capabilities {
-		separator := "-"
-		if i == len(capabilities)-1 {
-			separator = " "
-		}
-		if _, err := fmt.Fprintf(writer, "250%s%s\r\n", separator, capability); err != nil {
-			return err
-		}
-	}
-	return writer.Flush()
 }
 
 func submissionErrorReply(err error) (int, string) {

@@ -16,6 +16,7 @@ import (
 	appstorage "postlane/internal/application/storage"
 	"postlane/internal/application/submission"
 	"postlane/internal/domain/addressing"
+	domainmail "postlane/internal/domain/mail"
 )
 
 var (
@@ -33,16 +34,21 @@ func NewSubmissionRepository(pool *pgxpool.Pool, domain string, limits appstorag
 	return &SubmissionRepository{pool: pool, domain: domain, limits: limits}
 }
 
-func (r *SubmissionRepository) ListSenders(ctx context.Context, accountID string) ([]submission.SenderIdentity, error) {
-	rows, err := r.pool.Query(ctx, `
-		SELECT a.local_part, aa.is_default_sender
+// senderIdentitySQL selects the addresses an active account may send from,
+// with the name From shows for each.
+const senderIdentitySQL = `
+		SELECT a.id::text, a.local_part, aa.is_default_sender, aa.sender_name,
+		       COALESCE(NULLIF(aa.sender_name, ''), ac.display_name)
 		FROM accounts ac
 		JOIN account_addresses aa ON aa.account_id = ac.id
 		JOIN addresses a ON a.id = aa.address_id
 		WHERE ac.id = $1::uuid
 		  AND ac.status = 'active'
 		  AND a.enabled = TRUE
-		  AND aa.can_send = TRUE
+		  AND aa.can_send = TRUE`
+
+func (r *SubmissionRepository) ListSenders(ctx context.Context, accountID string) ([]submission.SenderIdentity, error) {
+	rows, err := r.pool.Query(ctx, senderIdentitySQL+`
 		ORDER BY aa.is_default_sender DESC, a.local_part
 	`, accountID)
 	if err != nil {
@@ -52,11 +58,10 @@ func (r *SubmissionRepository) ListSenders(ctx context.Context, accountID string
 
 	var senders []submission.SenderIdentity
 	for rows.Next() {
-		var sender submission.SenderIdentity
-		if err := rows.Scan(&sender.LocalPart, &sender.Default); err != nil {
-			return nil, fmt.Errorf("scan sender identity: %w", err)
+		sender, err := r.scanSender(rows)
+		if err != nil {
+			return nil, err
 		}
-		sender.Address = sender.LocalPart + "@" + r.domain
 		senders = append(senders, sender)
 	}
 	if err := rows.Err(); err != nil {
@@ -65,30 +70,48 @@ func (r *SubmissionRepository) ListSenders(ctx context.Context, accountID string
 	return senders, nil
 }
 
-func (r *SubmissionRepository) AuthorizeSender(ctx context.Context, accountID, address string) (string, string, error) {
-	localPart, canonical, err := addressing.ParseOwnedAddress(address, r.domain)
+func (r *SubmissionRepository) AuthorizeSender(ctx context.Context, accountID, address string) (submission.SenderIdentity, error) {
+	localPart, _, err := addressing.ParseOwnedAddress(address, r.domain)
 	if err != nil {
-		return "", "", submission.ErrUnauthorizedSender
+		return submission.SenderIdentity{}, submission.ErrUnauthorizedSender
 	}
-	var addressID string
-	err = r.pool.QueryRow(ctx, `
-		SELECT a.id::text
-		FROM accounts ac
-		JOIN account_addresses aa ON aa.account_id = ac.id
-		JOIN addresses a ON a.id = aa.address_id
-		WHERE ac.id = $1::uuid
-		  AND ac.status = 'active'
-		  AND a.local_part = $2
-		  AND a.enabled = TRUE
-		  AND aa.can_send = TRUE
-	`, accountID, localPart).Scan(&addressID)
+	sender, err := r.scanSender(r.pool.QueryRow(ctx, senderIdentitySQL+` AND a.local_part = $2`, accountID, localPart))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", submission.ErrUnauthorizedSender
+		return submission.SenderIdentity{}, submission.ErrUnauthorizedSender
 	}
+	return sender, err
+}
+
+func (r *SubmissionRepository) SetSenderName(ctx context.Context, accountID, address, name string) error {
+	localPart, _, err := addressing.ParseOwnedAddress(address, r.domain)
 	if err != nil {
-		return "", "", fmt.Errorf("authorize sender: %w", err)
+		return submission.ErrUnauthorizedSender
 	}
-	return addressID, canonical, nil
+	tag, err := r.pool.Exec(ctx, `
+		UPDATE account_addresses aa
+		SET sender_name = $3, updated_at = now()
+		FROM addresses a
+		WHERE aa.address_id = a.id AND aa.account_id = $1::uuid AND a.local_part = $2 AND aa.can_send
+	`, accountID, localPart, name)
+	if err != nil {
+		return fmt.Errorf("update sender name: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return submission.ErrUnauthorizedSender
+	}
+	return nil
+}
+
+func (r *SubmissionRepository) scanSender(row pgx.Row) (submission.SenderIdentity, error) {
+	var sender submission.SenderIdentity
+	if err := row.Scan(&sender.ID, &sender.LocalPart, &sender.Default, &sender.SenderName, &sender.Name); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return submission.SenderIdentity{}, err
+		}
+		return submission.SenderIdentity{}, fmt.Errorf("scan sender identity: %w", err)
+	}
+	sender.Address = sender.LocalPart + "@" + r.domain
+	return sender, nil
 }
 
 func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submission.StoredMessage) (submission.SubmitResult, error) {
@@ -116,39 +139,48 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		attachmentBytes = append(attachmentBytes, len(attachment.Content))
 	}
 	storageBytes := appstorage.EstimateMessageBytes(
-		len(stored.RawMessage), 0, len(stored.Parsed.TextBody), len(stored.Parsed.HTMLBody), attachmentBytes,
+		len(stored.RawMessage), 0, len(stored.Parsed.TextBody)+len(stored.Parsed.DerivedText), len(stored.Parsed.HTMLBody), attachmentBytes,
 	)
 
 	var messageID string
+	threadKey, threadParent := domainmail.ThreadAnchor(stored.Parsed.References, stored.Parsed.InReplyTo, stored.Parsed.InternetMessageID)
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages (
-			trace_id, direction, internet_message_id, envelope_sender, from_header, reply_to_header,
-			subject, text_body, html_body, raw_message, size_bytes, storage_bytes, parse_error,
+			trace_id, direction, internet_message_id, in_reply_to, references_header, thread_key,
+			envelope_sender, from_header, reply_to_header, subject, text_body, html_body, derived_text,
+			raw_message, size_bytes, storage_bytes, parse_error,
 			message_date, received_at, sent_at, submitted_by_account_id, sender_address_id, submission_fingerprint
 		)
 		VALUES (
-			$1, 'outbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10, $11, '',
-			$12, $13, $13, $14::uuid, $15::uuid, $16
+			@trace_id, 'outbound', NULLIF(@message_id, ''), @in_reply_to, @references, `+threadKeySQL+`,
+			@envelope_sender, @from_header, @reply_to_header, @subject, @text_body, @html_body, @derived_text,
+			@raw_message, @size_bytes, @storage_bytes, '',
+			@message_date, @submitted_at, @submitted_at, @submitter::uuid, @sender_address::uuid, @fingerprint
 		)
 		RETURNING id::text
-	`,
-		stored.TraceID,
-		stored.Parsed.InternetMessageID,
-		stored.EnvelopeSender,
-		stored.Parsed.FromHeader,
-		stored.Parsed.ReplyToHeader,
-		stored.Parsed.Subject,
-		stored.Parsed.TextBody,
-		stored.Parsed.HTMLBody,
-		stored.RawMessage,
-		int64(len(stored.RawMessage)),
-		storageBytes,
-		messageDate,
-		stored.SubmittedAt,
-		stored.SubmitterAccountID,
-		stored.SenderAddressID,
-		nullableBytes(stored.Fingerprint),
-	).Scan(&messageID)
+	`, pgx.NamedArgs{
+		"trace_id":        stored.TraceID,
+		"message_id":      stored.Parsed.InternetMessageID,
+		"in_reply_to":     stored.Parsed.InReplyTo,
+		"references":      stored.Parsed.References,
+		"thread_key":      threadKey,
+		"thread_parent":   threadParent,
+		"envelope_sender": stored.EnvelopeSender,
+		"from_header":     stored.Parsed.FromHeader,
+		"reply_to_header": stored.Parsed.ReplyToHeader,
+		"subject":         stored.Parsed.Subject,
+		"text_body":       stored.Parsed.TextBody,
+		"html_body":       stored.Parsed.HTMLBody,
+		"derived_text":    stored.Parsed.DerivedText,
+		"raw_message":     stored.RawMessage,
+		"size_bytes":      int64(len(stored.RawMessage)),
+		"storage_bytes":   storageBytes,
+		"message_date":    messageDate,
+		"submitted_at":    stored.SubmittedAt,
+		"submitter":       stored.SubmitterAccountID,
+		"sender_address":  stored.SenderAddressID,
+		"fingerprint":     nullableBytes(stored.Fingerprint),
+	}).Scan(&messageID)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "messages_outbound_message_id_key" {

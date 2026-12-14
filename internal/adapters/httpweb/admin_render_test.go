@@ -15,7 +15,7 @@ import (
 // reaches (it takes an administrator session) are rendered directly.
 func TestAdminPagesRenderApplicationAccountsAndQueueHealth(t *testing.T) {
 	server, _ := newWebTestServer(t)
-	base := adminBaseData{Title: "t", Domain: "example.com", Username: "admin", CSRF: "x", Section: "accounts"}
+	base := adminBaseData{Title: "t", Domain: "example.com", Username: "admin", CSRF: "x", Zone: time.UTC, Section: "accounts"}
 
 	render := func(name string, data any) string {
 		t.Helper()

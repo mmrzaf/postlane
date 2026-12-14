@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	domainidentity "postlane/internal/domain/identity"
 	"strconv"
 	"strings"
 	"time"
@@ -211,8 +212,14 @@ type HTTPConfig struct {
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
-	IdleTimeout       time.Duration
-	MaxHeaderBytes    int
+	// TransferTimeout replaces the read or write deadline on the routes that
+	// move message-sized bodies: compose uploads and attachment downloads.
+	TransferTimeout time.Duration
+	IdleTimeout     time.Duration
+	MaxHeaderBytes  int
+	// DefaultTimeZone shows webmail times to accounts that have not chosen a
+	// zone of their own.
+	DefaultTimeZone *time.Location
 }
 
 type DatabaseConfig struct {
@@ -636,6 +643,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	cfg.HTTP.TransferTimeout, err = envDuration("POSTLANE_HTTP_TRANSFER_TIMEOUT", 10*time.Minute)
+	if err != nil {
+		return Config{}, err
+	}
 	cfg.HTTP.IdleTimeout, err = envDuration("POSTLANE_HTTP_IDLE_TIMEOUT", 2*time.Minute)
 	if err != nil {
 		return Config{}, err
@@ -644,6 +655,11 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	zoneName, err := domainidentity.NormalizeTimeZone(envOrDefault("POSTLANE_DEFAULT_TIMEZONE", "UTC"))
+	if err != nil || zoneName == "" {
+		return Config{}, errors.New("POSTLANE_DEFAULT_TIMEZONE must be an IANA time zone such as Europe/Berlin")
+	}
+	cfg.HTTP.DefaultTimeZone, _ = time.LoadLocation(zoneName)
 
 	cfg.Operations.MetricsToken = strings.TrimSpace(os.Getenv("POSTLANE_METRICS_TOKEN"))
 	if cfg.Operations.MetricsToken != "" && len(cfg.Operations.MetricsToken) < 24 {

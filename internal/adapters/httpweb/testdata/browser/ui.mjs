@@ -16,20 +16,22 @@ const pages = [
   ['inbox', '/mail/inbox', true],
   ['message', `/messages/${MESSAGE_ID}`, true],
   ['compose', '/compose', true],
-  ['security', '/settings/security', true],
+  ['settings', '/settings', true],
+  ['trash', '/mail/trash', true],
 ];
 const viewports = [['desktop', { width: 1280, height: 800 }], ['mobile', { width: 390, height: 844 }]];
+const schemes = ['light', 'dark'];
 
 const browser = await chromium.launch({ executablePath: CHROMIUM || undefined });
-for (const [vpName, viewport] of viewports) {
+for (const colorScheme of schemes) for (const [vpName, viewport] of viewports) {
   // bypassCSP only lets axe be injected; the pages themselves are unchanged.
-  const context = await browser.newContext({ viewport, bypassCSP: true });
+  const context = await browser.newContext({ viewport, colorScheme, bypassCSP: true });
   await context.addCookies([{ name: COOKIE_NAME, value: TOKEN, domain: new URL(BASE).hostname, path: '/', secure: true, httpOnly: true }]);
   for (const [name, path, authed] of pages) {
-    const ctx = authed ? context : await browser.newContext({ viewport, bypassCSP: true });
+    const ctx = authed ? context : await browser.newContext({ viewport, colorScheme, bypassCSP: true });
     const page = await ctx.newPage();
     await page.goto(BASE + path);
-    const label = `${name}/${vpName}`;
+    const label = `${name}/${vpName}/${colorScheme}`;
 
     await page.evaluate(axeSource);
     const result = await page.evaluate(() => axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa', 'best-practice'] } }));
@@ -52,7 +54,7 @@ for (const [vpName, viewport] of viewports) {
     const afterSkip = await page.evaluate(() => document.activeElement?.id);
     expect(afterSkip === 'main', `${label}: skip link left focus on "${afterSkip}"`);
 
-    if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}-${vpName}.png`, fullPage: true });
+    if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}-${vpName}-${colorScheme}.png`, fullPage: true });
     await page.close();
     if (!authed) await ctx.close();
   }

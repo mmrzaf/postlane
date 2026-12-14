@@ -180,6 +180,9 @@ func (c *smtpClient) startTLS() (response, error) {
 func tlsConfigForHost(host string, policy tlsPolicy) *tls.Config {
 	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	if policy == tlsOpportunistic {
+		// Any encryption beats the plaintext fallback (RFC 7435), so an
+		// unauthenticated session also accepts peers that stop at TLS 1.0.
+		cfg.MinVersion = tls.VersionTLS10
 		// Direct SMTP without an authenticated destination policy is
 		// opportunistic transport security. We still encrypt when STARTTLS is
 		// available, but do not misrepresent ordinary PKIX validation as proof
@@ -388,8 +391,9 @@ func (c *smtpClient) writeData(raw []byte) error {
 func parseExtensions(lines []string) map[string]string {
 	ext := make(map[string]string)
 	for i, line := range lines {
-		if i == 0 && !strings.Contains(line, " ") {
-			// Some servers put only their hostname on the first EHLO line.
+		if i == 0 {
+			// The first EHLO line is the server's domain and greeting, never a
+			// keyword (RFC 5321 4.1.1.1).
 			continue
 		}
 		name, value, _ := strings.Cut(strings.TrimSpace(line), " ")

@@ -28,6 +28,7 @@ type Repository interface {
 	) (domainidentity.Account, domainidentity.Address, error)
 
 	ListAccounts(ctx context.Context) ([]domainidentity.Account, error)
+	UpdatePreferences(ctx context.Context, accountID string, preferences Preferences) error
 	FindAccountByUsername(ctx context.Context, username string) (domainidentity.Account, error)
 	SetAccountStatus(ctx context.Context, username string, status domainidentity.Status) error
 	UpdatePasswordHash(ctx context.Context, username, passwordHash string) error

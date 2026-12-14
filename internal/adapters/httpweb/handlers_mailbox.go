@@ -1,45 +1,76 @@
 package httpweb
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	stdmime "mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
+	appdelivery "postlane/internal/application/delivery"
 	"postlane/internal/application/mailbox"
 )
 
 type mailboxPageData struct {
-	Title       string
-	Domain      string
-	Username    string
-	DisplayName string
-	IsAdmin     bool
-	CSRF        string
-	Folder      mailbox.Folder
-	Counts      mailbox.FolderCounts
-	Page        mailbox.Page
-	Query       string
-	PageNumber  int
-	PrevURL     string
-	NextURL     string
-	Notice      string
+	chrome
+	Page       mailbox.Page
+	Query      string
+	PageNumber int
+	PrevURL    string
+	NextURL    string
+	// SelfURL is this list without the selection, where actions return.
+	SelfURL      string
+	SelectAllURL string
+	SelectAll    bool
+	Flash        *flash
 }
 
 type messagePageData struct {
-	Title       string
-	Domain      string
-	Username    string
-	DisplayName string
-	IsAdmin     bool
-	CSRF        string
-	Folder      mailbox.Folder
-	Counts      mailbox.FolderCounts
-	Message     mailbox.MessageDetail
+	chrome
+	Message mailbox.MessageDetail
+	// Attachments omits inline images the HTML body already shows.
+	Attachments  []mailbox.AttachmentMeta
+	To, Cc, Bcc  []string
+	Conversation []mailbox.MessageSummary
+	// Delivery is the per-recipient state of a message this account sent.
+	Delivery []appdelivery.RecipientStatus
 }
+
+// addressees splits a message's header recipients for display. Bcc is shown
+// only on the sender's own Sent copy: a recipient must never learn who else
+// was blind-copied, even if storage handed the list over.
+func addressees(detail mailbox.MessageDetail) (to, cc, bcc []string) {
+	for _, recipient := range detail.Recipients {
+		switch recipient.Type {
+		case "to":
+			to = append(to, recipient.Address)
+		case "cc":
+			cc = append(cc, recipient.Address)
+		case "bcc":
+			if detail.Folder == mailbox.FolderSent {
+				bcc = append(bcc, recipient.Address)
+			}
+		}
+	}
+	return to, cc, bcc
+}
+
+// confirmPageData asks before an action that cannot be undone.
+type confirmPageData struct {
+	chrome
+	Heading   string
+	Body      string
+	Action    string
+	Button    string
+	CancelURL string
+	Fields    []hiddenField
+}
+
+type hiddenField struct{ Name, Value string }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
@@ -48,6 +79,8 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	}
 	http.Redirect(w, r, "/mail/inbox", http.StatusSeeOther)
 }
+
+const mailboxPageSize = 50
 
 func (s *Server) handleMailbox(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
@@ -58,33 +91,29 @@ func (s *Server) handleMailbox(w http.ResponseWriter, r *http.Request) {
 	}
 	pageNumber := parsePositiveInt(r.URL.Query().Get("page"), 1)
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	const pageSize = 50
 	page, err := s.mailbox.List(r.Context(), session.Account.ID, mailbox.ListOptions{
-		Folder: folder, Query: query, Limit: pageSize, Offset: (pageNumber - 1) * pageSize,
+		Folder: folder, Query: query, Limit: mailboxPageSize, Offset: (pageNumber - 1) * mailboxPageSize,
 	})
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	counts, err := s.mailbox.Counts(r.Context(), session.Account.ID)
+	view, err := s.pageChrome(w, r, folderTitle(folder), folder)
 	if err != nil {
-		s.logger.Error("folder counts failed", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.handleMailboxError(w, r, err)
 		return
 	}
-
 	data := mailboxPageData{
-		Title: folderTitle(folder), Domain: s.cfg.Domain, Username: session.Account.Username,
-		DisplayName: session.Account.DisplayName, IsAdmin: session.Account.Role == "admin", CSRF: s.ensureCSRFCookie(w, r), Folder: folder,
-		Counts: counts, Page: page, Query: query, PageNumber: pageNumber,
+		chrome: view, Page: page, Query: query, PageNumber: pageNumber,
+		SelfURL: mailboxURL(folder, query, pageNumber), SelectAll: r.URL.Query().Get("select") == "all",
 	}
-	if folder == mailbox.FolderTrash {
-		switch r.URL.Query().Get("emptied") {
-		case "1":
-			data.Notice = "Trash emptied."
-		case "partial":
-			data.Notice = "A large Trash folder was partially emptied. Run Empty trash again to continue."
-		}
+	if strings.Contains(data.SelfURL, "?") {
+		data.SelectAllURL = data.SelfURL + "&select=all"
+	} else {
+		data.SelectAllURL = data.SelfURL + "?select=all"
+	}
+	if f, ok := s.takeFlash(w, r); ok {
+		data.Flash = &f
 	}
 	if pageNumber > 1 {
 		data.PrevURL = mailboxURL(folder, query, pageNumber-1)
@@ -102,20 +131,33 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	counts, err := s.mailbox.Counts(r.Context(), session.Account.ID)
+	conversation, err := s.mailbox.Conversation(r.Context(), session.Account.ID, detail)
 	if err != nil {
-		s.logger.Error("folder counts failed", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.handleMailboxError(w, r, err)
 		return
 	}
 	title := detail.Subject
 	if title == "" {
 		title = "(no subject)"
 	}
-	s.render(w, http.StatusOK, "message", messagePageData{
-		Title: title, Domain: s.cfg.Domain, Username: session.Account.Username,
-		DisplayName: session.Account.DisplayName, IsAdmin: session.Account.Role == "admin", CSRF: s.ensureCSRFCookie(w, r), Folder: detail.Folder, Counts: counts, Message: detail,
-	})
+	page, err := s.pageChrome(w, r, title, detail.Folder)
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	data := messagePageData{chrome: page, Message: detail, Attachments: listedAttachments(detail), Conversation: conversation}
+	data.To, data.Cc, data.Bcc = addressees(detail)
+	if detail.Folder == mailbox.FolderSent {
+		status, err := s.statuses.MessageStatus(r.Context(), session.Account.ID, detail.TraceID)
+		switch {
+		case err == nil:
+			data.Delivery = status.Recipients
+		case !errors.Is(err, appdelivery.ErrMessageNotFound):
+			s.handleMailboxError(w, r, err)
+			return
+		}
+	}
+	s.render(w, http.StatusOK, "message", data)
 }
 
 func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
@@ -134,10 +176,70 @@ func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 	// webmail chrome. No scripts, network resources, forms, frames, objects or
 	// same-origin privileges are granted to message HTML.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Content-Security-Policy", "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
+	w.Header().Set("Content-Security-Policy", "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "private, no-store")
-	_, _ = fmt.Fprint(w, isolateMessageHTML(detail.HTMLBody))
+	s.extendTransfer(w, false)
+	_, _ = fmt.Fprint(w, isolateMessageHTML(detail.HTMLBody, s.inlineImages(r, session.Account.ID, detail.Attachments)))
+}
+
+func listedAttachments(detail mailbox.MessageDetail) []mailbox.AttachmentMeta {
+	inline := inlineContentIDs(detail.HTMLBody)
+	listed := make([]mailbox.AttachmentMeta, 0, len(detail.Attachments))
+	for _, attachment := range detail.Attachments {
+		shown := attachment.ContentID != "" && inline[strings.ToLower(attachment.ContentID)] &&
+			strings.HasPrefix(attachment.ContentType, "image/") && attachment.SizeBytes <= maxInlineImageBytes
+		if !shown {
+			listed = append(listed, attachment)
+		}
+	}
+	return listed
+}
+
+// Inline images are embedded as data: URLs rather than linked: the message
+// frame is an opaque-origin sandbox, so a linked image would load without the
+// session cookie, and embedding keeps every network image blocked by the CSP.
+const (
+	maxInlineImageBytes      = 5 << 20
+	maxInlineImageTotalBytes = 15 << 20
+)
+
+func (s *Server) inlineImages(r *http.Request, accountID string, attachments []mailbox.AttachmentMeta) inlineImageResolver {
+	byContentID := make(map[string]mailbox.AttachmentMeta)
+	for _, attachment := range attachments {
+		if attachment.ContentID != "" && attachment.SizeBytes <= maxInlineImageBytes {
+			byContentID[strings.ToLower(attachment.ContentID)] = attachment
+		}
+	}
+	budget := int64(maxInlineImageTotalBytes)
+	embedded := make(map[string]string)
+	return func(contentID string) (string, bool) {
+		meta, ok := byContentID[strings.ToLower(contentID)]
+		if !ok {
+			return "", false
+		}
+		if dataURL, done := embedded[meta.ID]; done {
+			return dataURL, dataURL != ""
+		}
+		embedded[meta.ID] = ""
+		if meta.SizeBytes > budget {
+			return "", false
+		}
+		attachment, err := s.mailbox.Attachment(r.Context(), accountID, meta.ID)
+		if err != nil {
+			s.logger.Warn("inline image unavailable", "error", err, "attachment_id", meta.ID)
+			return "", false
+		}
+		// The declared type is the sender's claim; the bytes decide.
+		mediaType := http.DetectContentType(attachment.Content)
+		if !slices.Contains(rasterImageTypes, mediaType) {
+			return "", false
+		}
+		budget -= int64(len(attachment.Content))
+		dataURL := "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString(attachment.Content)
+		embedded[meta.ID] = dataURL
+		return dataURL, true
+	}
 }
 
 func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request) {
@@ -157,19 +259,13 @@ func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", stdmime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	// Attachments are the sender's bytes. Should a client ever render one
+	// instead of saving it, it runs with no origin, scripts or network.
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
 	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(attachment.Content)), 10))
+	s.extendTransfer(w, false)
 	w.Header().Set("Cache-Control", "private, no-store")
 	_, _ = w.Write(attachment.Content)
-}
-
-func (s *Server) handleSetRead(w http.ResponseWriter, r *http.Request) {
-	session := sessionFromContext(r.Context())
-	read := r.Form.Get("read") != "false"
-	if err := s.mailbox.SetRead(r.Context(), session.Account.ID, r.PathValue("id"), read); err != nil {
-		s.handleMailboxError(w, r, err)
-		return
-	}
-	http.Redirect(w, r, safeRelative(r.Form.Get("return_to"), "/mail/inbox"), http.StatusSeeOther)
 }
 
 func (s *Server) handleSetStar(w http.ResponseWriter, r *http.Request) {
@@ -182,40 +278,113 @@ func (s *Server) handleSetStar(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, safeRelative(r.Form.Get("return_to"), "/mail/inbox"), http.StatusSeeOther)
 }
 
-func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
+// handleBatch applies one action to the selected messages, from the list or
+// from a single message, and returns where the action started. Moves leave a
+// notice with Undo; permanent deletion asks first.
+func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	folder := mailbox.Folder(strings.ToLower(r.Form.Get("folder")))
-	if err := s.mailbox.Move(r.Context(), session.Account.ID, r.PathValue("id"), folder); err != nil {
+	accountID := session.Account.ID
+	ids := r.Form["id"]
+	from := mailbox.Folder(r.Form.Get("from"))
+	if !from.Valid() {
+		from = mailbox.FolderInbox
+	}
+	returnTo := safeRelative(r.Form.Get("return_to"), "/mail/"+string(from))
+
+	var result flash
+	var err error
+	switch action := r.Form.Get("action"); action {
+	case "archive", "inbox", "spam", "trash":
+		var moved []mailbox.Moved
+		moved, err = s.mailbox.Move(r.Context(), accountID, ids, mailbox.Folder(action))
+		result = flash{Kind: flashMoved, Folder: mailbox.Folder(action), Count: len(moved), IDs: mailbox.MovedIDs(moved)}
+	case "read", "unread":
+		err = s.mailbox.SetRead(r.Context(), accountID, ids, action == "read")
+		result = flash{Kind: flashMarkedRead, Count: len(ids)}
+		if action == "unread" {
+			result.Kind = flashMarkedNew
+		}
+	case "restore":
+		var restored []mailbox.Moved
+		restored, err = s.mailbox.Restore(r.Context(), accountID, ids, from)
+		result = flash{Kind: flashRestored, Folder: mailbox.CommonFolder(restored), Count: len(restored)}
+	case "delete":
+		if r.Form.Get("confirm") != "yes" {
+			s.confirmDeleteForever(w, r, ids, returnTo)
+			return
+		}
+		var deleted int
+		deleted, err = s.mailbox.DeleteForever(r.Context(), accountID, ids)
+		result = flash{Kind: flashDeleted, Count: deleted}
+	default:
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	switch {
+	case errors.Is(err, mailbox.ErrNothingSelected):
+		result = flash{Kind: flashNoSelection}
+	case err != nil:
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, safeRelative(r.Form.Get("return_to"), "/mail/"+string(folder)), http.StatusSeeOther)
+	if result.Count > 0 || result.Kind == flashNoSelection {
+		s.setFlash(w, result)
+	}
+	http.Redirect(w, r, returnTo, http.StatusSeeOther)
 }
 
-func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
-	session := sessionFromContext(r.Context())
-	permanent, err := s.mailbox.Delete(r.Context(), session.Account.ID, r.PathValue("id"))
+func (s *Server) confirmDeleteForever(w http.ResponseWriter, r *http.Request, ids []string, returnTo string) {
+	if len(ids) == 0 {
+		s.setFlash(w, flash{Kind: flashNoSelection})
+		http.Redirect(w, r, returnTo, http.StatusSeeOther)
+		return
+	}
+	if len(ids) > mailbox.MaxSelection {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	page, err := s.pageChrome(w, r, "Delete forever", mailbox.FolderTrash)
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	fallback := "/mail/inbox"
-	if permanent {
-		fallback = "/mail/trash"
+	body := "The selected message will be deleted permanently. This cannot be undone."
+	if len(ids) > 1 {
+		body = "The " + strconv.Itoa(len(ids)) + " selected messages will be deleted permanently. This cannot be undone."
 	}
-	http.Redirect(w, r, safeRelative(r.Form.Get("return_to"), fallback), http.StatusSeeOther)
+	fields := []hiddenField{{"action", "delete"}, {"confirm", "yes"}, {"from", string(mailbox.FolderTrash)}, {"return_to", returnTo}}
+	for _, id := range ids {
+		fields = append(fields, hiddenField{"id", id})
+	}
+	s.render(w, http.StatusOK, "confirm", confirmPageData{
+		chrome: page, Heading: "Delete forever?", Body: body, Action: "/mail/batch",
+		Button: "Delete forever", CancelURL: returnTo, Fields: fields,
+	})
 }
 
 func (s *Server) handleEmptyTrashConfirm(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	counts, err := s.mailbox.Counts(r.Context(), session.Account.ID)
+	trash, err := s.mailbox.List(r.Context(), session.Account.ID, mailbox.ListOptions{Folder: mailbox.FolderTrash, Limit: 1})
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	s.render(w, http.StatusOK, "empty-trash", mailboxPageData{
-		Title: "Empty trash", Domain: s.cfg.Domain, Username: session.Account.Username, DisplayName: session.Account.DisplayName,
-		IsAdmin: session.Account.Role == "admin", CSRF: s.ensureCSRFCookie(w, r), Folder: mailbox.FolderTrash, Counts: counts,
+	if trash.Total == 0 {
+		http.Redirect(w, r, "/mail/trash", http.StatusSeeOther)
+		return
+	}
+	page, err := s.pageChrome(w, r, "Empty trash", mailbox.FolderTrash)
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	body := "The message in Trash will be deleted permanently. This cannot be undone."
+	if trash.Total > 1 {
+		body = "All " + strconv.Itoa(trash.Total) + " messages in Trash will be deleted permanently. This cannot be undone."
+	}
+	s.render(w, http.StatusOK, "confirm", confirmPageData{
+		chrome: page, Heading: "Empty trash?", Body: body, Action: "/mail/trash/empty",
+		Button: "Empty trash", CancelURL: "/mail/trash",
 	})
 }
 
@@ -240,18 +409,19 @@ func (s *Server) handleEmptyTrash(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	target := "/mail/trash?emptied=1"
+	result := flash{Kind: flashEmptied}
 	if more {
-		target = "/mail/trash?emptied=partial"
+		result.Kind = flashPartial
 	}
-	http.Redirect(w, r, target, http.StatusSeeOther)
+	s.setFlash(w, result)
+	http.Redirect(w, r, "/mail/trash", http.StatusSeeOther)
 }
 
 func (s *Server) handleMailboxError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, mailbox.ErrMessageNotFound), errors.Is(err, mailbox.ErrAttachmentNotFound):
 		http.NotFound(w, r)
-	case errors.Is(err, mailbox.ErrInvalidFolder), errors.Is(err, mailbox.ErrInvalidQuery):
+	case errors.Is(err, mailbox.ErrInvalidFolder), errors.Is(err, mailbox.ErrInvalidQuery), errors.Is(err, mailbox.ErrTooManySelected):
 		http.Error(w, "invalid request", http.StatusBadRequest)
 	default:
 		s.logger.Error("mailbox request failed", "error", err, "method", r.Method, "path", r.URL.Path)
@@ -268,17 +438,17 @@ func parsePositiveInt(value string, fallback int) int {
 }
 
 func mailboxURL(folder mailbox.Folder, query string, page int) string {
-	values := make([]string, 0, 2)
+	values := url.Values{}
 	if query != "" {
-		values = append(values, "q="+url.QueryEscape(query))
+		values.Set("q", query)
 	}
 	if page > 1 {
-		values = append(values, "page="+strconv.Itoa(page))
+		values.Set("page", strconv.Itoa(page))
 	}
 	if len(values) == 0 {
 		return "/mail/" + string(folder)
 	}
-	return "/mail/" + string(folder) + "?" + strings.Join(values, "&")
+	return "/mail/" + string(folder) + "?" + values.Encode()
 }
 
 func folderTitle(folder mailbox.Folder) string {

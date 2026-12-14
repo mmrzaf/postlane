@@ -4,88 +4,115 @@
 <head>{{template "head" .Title}}</head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
-      {{template "topbar" .}}
-    <main id="main" tabindex="-1" class="main-panel message-panel">
-      <header class="message-toolbar">
-        <a class="back-link" href="/mail/{{.Message.Folder}}">{{template "icon" "back"}}<span>{{folderTitle .Message.Folder}}</span></a>
-        </header>
+  {{template "topbar" .}}
+  <main id="main" tabindex="-1" class="main-panel message-panel">
+    <nav class="message-toolbar" aria-label="Back">
+      <a class="back-link" href="/mail/{{.Message.Folder}}">{{template "icon" "back"}}<span>{{folderTitle .Message.Folder}}</span></a>
+    </nav>
 
-      <article class="message-card">
-        <header class="message-head">
-          <h1>{{if .Message.Subject}}{{.Message.Subject}}{{else}}(no subject){{end}}</h1>
-          <div class="message-meta">
-            {{$from := .Message.From}}{{if not $from}}{{$from = .Message.EnvelopeSender}}{{end}}
-            <span class="avatar tone-{{avatarTone $from}}" aria-hidden="true">{{avatarInitial (senderName $from)}}</span>
-            <div class="message-people">
-              <p class="from"><strong>{{senderName $from}}</strong>{{if senderAddress $from}} <span class="muted">&lt;{{senderAddress $from}}&gt;</span>{{end}}</p>
-              <p class="to muted">{{if .Message.EnvelopeRecipient}}to {{.Message.EnvelopeRecipient}}{{else}}sent message{{end}}</p>
-            </div>
-            <time class="muted" datetime="{{.Message.ReceivedAt.Format "2006-01-02T15:04:05Z07:00"}}">{{formatTime .Message.ReceivedAt}}</time>
+    <article class="message-card">
+      <header class="message-head">
+        <h1 dir="auto">{{if .Message.Subject}}{{.Message.Subject}}{{else}}(no subject){{end}}</h1>
+        <div class="message-meta">
+          {{$from := .Message.From}}{{if not $from}}{{$from = .Message.EnvelopeSender}}{{end}}
+          <span class="avatar tone-{{avatarTone $from}}" aria-hidden="true">{{avatarInitial (senderName $from)}}</span>
+          <div class="message-people">
+            <p class="from"><strong dir="auto">{{senderName $from}}</strong>{{if senderAddress $from}} <span class="muted">&lt;{{senderAddress $from}}&gt;</span>{{end}}</p>
+            <dl class="addressees">
+              {{if .To}}<div><dt>To</dt><dd>{{range $i, $a := .To}}{{if $i}}, {{end}}<span title="{{$a}}">{{senderName $a}}</span>{{end}}</dd></div>
+              {{else if .Message.EnvelopeRecipient}}<div><dt>To</dt><dd><span>{{.Message.EnvelopeRecipient}}</span></dd></div>{{end}}
+              {{if .Cc}}<div><dt>Cc</dt><dd>{{range $i, $a := .Cc}}{{if $i}}, {{end}}<span title="{{$a}}">{{senderName $a}}</span>{{end}}</dd></div>{{end}}
+              {{if .Bcc}}<div><dt>Bcc</dt><dd>{{range $i, $a := .Bcc}}{{if $i}}, {{end}}<span title="{{$a}}">{{senderName $a}}</span>{{end}}</dd></div>{{end}}
+            </dl>
           </div>
-          {{if .Message.Recipients}}
-          <details class="recipient-details"><summary>Recipients</summary>
-            <ul>{{range .Message.Recipients}}<li><b>{{.Type}}</b> {{.Address}}</li>{{end}}</ul>
-          </details>
-          {{end}}
-        </header>
-
-        {{if .Message.HTMLBody}}
-        <div class="html-frame">
-          <p class="muted small">Remote images and scripts are blocked.</p>
-          <iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" src="/messages/{{.Message.MailboxID}}/html" title="HTML email"></iframe>
+          <time class="muted" datetime="{{isoTime .Message.ReceivedAt}}">{{formatTime .Message.ReceivedAt .Zone}}</time>
         </div>
-        {{if .Message.TextBody}}
-        <details class="text-version"><summary>Show plain-text version</summary>
-          <div class="message-body"><pre>{{.Message.TextBody}}</pre></div>
-        </details>
+      </header>
+
+      {{if .Message.HTMLBody}}
+      <div class="html-frame">
+        <p class="muted small">Remote images and scripts are blocked.</p>
+        <iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" src="/messages/{{.Message.MailboxID}}/html" title="Message content"></iframe>
+      </div>
+      {{if .Message.TextBody}}
+      <details class="text-version"><summary>Show plain-text version</summary>
+        <div class="message-body" dir="auto"><pre>{{linkify .Message.TextBody}}</pre></div>
+      </details>
+      {{end}}
+      {{else if .Message.TextBody}}
+      <div class="message-body" dir="auto"><pre>{{linkify .Message.TextBody}}</pre></div>
+      {{else}}
+      <div class="message-body muted">This message has no readable text.</div>
+      {{end}}
+
+      {{if .Attachments}}
+      <section class="attachments" aria-labelledby="attachments-title"><h2 id="attachments-title">Attachments <span class="muted">{{len .Attachments}}</span></h2>
+        <div class="attachment-list">{{range .Attachments}}
+          <a href="/attachments/{{.ID}}">{{template "icon" "clip"}}<span class="file-name">{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span><small>{{formatBytes .SizeBytes}}</small></a>
+        {{end}}</div>
+      </section>
+      {{end}}
+
+      {{if .Delivery}}
+      <section class="delivery" aria-labelledby="delivery-title"><h2 id="delivery-title">Delivery</h2>
+        <ul class="delivery-list">{{range .Delivery}}
+          <li>
+            <span class="delivery-address">{{.Address}}</span>
+            <span class="status {{statusClass .State}}">{{deliveryLabel .State}}</span>
+            {{if and .LastResponse (or (eq (printf "%s" .State) "deferred") (eq (printf "%s" .State) "failed"))}}<small class="delivery-detail">{{if .LastSMTPCode}}{{.LastSMTPCode}} {{end}}{{.LastResponse}}</small>{{end}}
+          </li>
+        {{end}}</ul>
+        <p class="muted small">Accepted means the recipient's mail server took the message; it does not show whether it was read.</p>
+      </section>
+      {{end}}
+    </article>
+
+    {{if .Conversation}}
+    <section class="conversation" aria-labelledby="conversation-title">
+      <h2 id="conversation-title">This conversation <span class="muted">{{len .Conversation}} messages</span></h2>
+      <ol class="conversation-list">
+        {{range .Conversation}}
+        <li class="{{if not .IsRead}}unread{{end}}{{if eq .MessageID $.Message.MessageID}} current{{end}}">
+          <a href="/messages/{{.MailboxID}}" {{if eq .MessageID $.Message.MessageID}}aria-current="page"{{end}}>
+            <span class="sender" dir="auto">{{senderName .Correspondent}}</span>
+            <span class="subject" dir="auto">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>
+            <time datetime="{{isoTime .ReceivedAt}}">{{shortTime .ReceivedAt $.Zone}}</time>
+          </a>
+        </li>
         {{end}}
-        {{else if .Message.TextBody}}
-        <div class="message-body"><pre>{{.Message.TextBody}}</pre></div>
+      </ol>
+    </section>
+    {{end}}
+
+    <div class="action-dock" role="toolbar" aria-label="Message actions">
+      {{if ne .Message.Folder "trash"}}
+      <a class="btn primary" href="/compose?reply={{.Message.MailboxID}}">{{template "icon" "reply"}}<span>Reply</span></a>
+      <a class="btn" href="/compose?reply_all={{.Message.MailboxID}}">{{template "icon" "reply"}}<span>Reply all</span></a>
+      <a class="btn" href="/compose?forward={{.Message.MailboxID}}">{{template "icon" "forward"}}<span>Forward</span></a>
+      <form method="post" action="/messages/{{.Message.MailboxID}}/star">
+        <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="/messages/{{.Message.MailboxID}}">
+        <input type="hidden" name="starred" value="{{if .Message.IsStarred}}false{{else}}true{{end}}">
+        <button class="btn{{if .Message.IsStarred}} starred{{end}}" type="submit" aria-pressed="{{if .Message.IsStarred}}true{{else}}false{{end}}">{{template "icon" "star"}}<span>Star</span></button>
+      </form>
+      {{end}}
+      <form method="post" action="/mail/batch">
+        <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+        <input type="hidden" name="id" value="{{.Message.MailboxID}}">
+        <input type="hidden" name="from" value="{{.Message.Folder}}">
+        <input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
+        {{if eq .Message.Folder "trash"}}
+          <button class="btn primary" type="submit" name="action" value="restore">{{template "icon" "undo"}}<span>Restore to {{folderTitle .Message.RestoreFolder}}</span></button>
+          <button class="btn danger" type="submit" name="action" value="delete">{{template "icon" "trash"}}<span>Delete forever</span></button>
         {{else}}
-        <div class="message-body muted">This message has no readable text body.</div>
+          {{if eq .Message.Folder "archive" "spam"}}<button class="btn" type="submit" name="action" value="inbox">{{template "icon" "inbox"}}<span>{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
+          {{if eq .Message.Folder "inbox"}}<button class="btn" type="submit" name="action" value="archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
+          {{if eq .Message.Folder "inbox" "archive"}}<button class="btn" type="submit" name="action" value="spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
+          <button class="btn danger" type="submit" name="action" value="trash">{{template "icon" "trash"}}<span>Trash</span></button>
+          {{if ne .Message.Folder "sent"}}<button class="btn" type="submit" name="action" value="unread">{{template "icon" "unread"}}<span>Mark unread</span></button>{{end}}
         {{end}}
-
-        {{if .Message.Attachments}}
-        <section class="attachments"><h2>Attachments <span class="muted">{{len .Message.Attachments}}</span></h2>
-          <div class="attachment-list">{{range .Message.Attachments}}
-            <a href="/attachments/{{.ID}}">{{template "icon" "clip"}}<span class="file-name">{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span><small>{{formatBytes .SizeBytes}}</small></a>
-          {{end}}</div>
-        </section>
-        {{end}}
-      </article>
-      <div class="action-dock" role="group" aria-label="Message actions">
-          <a class="btn primary" href="/compose?reply={{.Message.MailboxID}}">{{template "icon" "reply"}}<span>Reply</span></a>
-          <a class="btn" href="/compose?reply_all={{.Message.MailboxID}}">Reply all</a>
-          <a class="btn" href="/compose?forward={{.Message.MailboxID}}">{{template "icon" "forward"}}<span>Forward</span></a>
-          
-          <form method="post" action="/messages/{{.Message.MailboxID}}/star">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="/messages/{{.Message.MailboxID}}">
-            <input type="hidden" name="starred" value="{{if .Message.IsStarred}}false{{else}}true{{end}}">
-            <button class="btn" type="submit" {{if .Message.IsStarred}}aria-pressed="true"{{else}}aria-pressed="false"{{end}}>{{template "icon" "star"}}<span>{{if .Message.IsStarred}}Starred{{else}}Star{{end}}</span></button>
-          </form>
-          {{if ne .Message.Folder "archive"}}
-          <form method="post" action="/messages/{{.Message.MailboxID}}/move">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="folder" value="archive"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
-            <button class="btn" type="submit">{{template "icon" "archive"}}<span>Archive</span></button>
-          </form>
-          {{end}}
-          {{if eq .Message.Folder "spam"}}
-          <form method="post" action="/messages/{{.Message.MailboxID}}/move">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="folder" value="inbox"><input type="hidden" name="return_to" value="/mail/spam">
-            <button class="btn" type="submit">Not spam</button>
-          </form>
-          {{else}}
-          <form method="post" action="/messages/{{.Message.MailboxID}}/move">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="folder" value="spam"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
-            <button class="btn" type="submit">{{template "icon" "spam"}}<span>Spam</span></button>
-          </form>
-          {{end}}
-          <form method="post" action="/messages/{{.Message.MailboxID}}/delete">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
-            <button class="btn danger" type="submit">{{template "icon" "trash"}}<span>{{if eq .Message.Folder "trash"}}Delete permanently{{else}}Trash{{end}}</span></button>
-          </form>
-        </div>
-    </main>
+      </form>
+    </div>
+  </main>
 </body>
 </html>
 {{end}}

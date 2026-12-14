@@ -10,7 +10,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	appauth "postlane/internal/application/auth"
-	domainidentity "postlane/internal/domain/identity"
 )
 
 type SessionRepository struct{ pool *pgxpool.Pool }
@@ -101,7 +100,7 @@ func (r *SessionRepository) CreateSession(ctx context.Context, session appauth.S
 
 func (r *SessionRepository) FindSessionByTokenHash(ctx context.Context, tokenHash []byte, now time.Time) (appauth.SessionRecord, error) {
 	var result appauth.SessionRecord
-	var role, status string
+	var account accountRow
 	err := r.pool.QueryRow(ctx, `
         SELECT
             s.id::text,
@@ -111,42 +110,23 @@ func (r *SessionRepository) FindSessionByTokenHash(ctx context.Context, tokenHas
             s.created_at,
             s.last_seen_at,
             s.expires_at,
-            a.id::text,
-            a.username,
-            a.display_name,
-            a.role,
-            a.status,
-            a.created_at,
-            a.updated_at
+            `+accountColumns("a.")+`
         FROM web_sessions s
         JOIN accounts a ON a.id = s.account_id
         WHERE s.token_hash = $1
           AND s.revoked_at IS NULL
           AND s.expires_at > $2
-    `, tokenHash, now).Scan(
-		&result.ID,
-		&result.TokenHash,
-		&result.UserAgent,
-		&result.RemoteIP,
-		&result.CreatedAt,
-		&result.LastSeenAt,
-		&result.ExpiresAt,
-		&result.Account.ID,
-		&result.Account.Username,
-		&result.Account.DisplayName,
-		&role,
-		&status,
-		&result.Account.CreatedAt,
-		&result.Account.UpdatedAt,
-	)
+    `, tokenHash, now).Scan(append([]any{
+		&result.ID, &result.TokenHash, &result.UserAgent, &result.RemoteIP,
+		&result.CreatedAt, &result.LastSeenAt, &result.ExpiresAt,
+	}, account.targets()...)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return appauth.SessionRecord{}, appauth.ErrSessionNotFound
 	}
 	if err != nil {
 		return appauth.SessionRecord{}, fmt.Errorf("find web session: %w", err)
 	}
-	result.Account.Role = domainidentity.Role(role)
-	result.Account.Status = domainidentity.Status(status)
+	result.Account = account.value()
 	_, _ = r.pool.Exec(ctx, `UPDATE web_sessions SET last_seen_at = $2 WHERE id = $1::uuid AND last_seen_at < $2 - interval '5 minutes'`, result.ID, now)
 	return result, nil
 }

@@ -34,7 +34,11 @@ Quota failures are protocol-significant: account mailbox exhaustion and temporar
 
 The database retains the original received/generated message bytes and parsed display/search fields. Locally owned transport metadata is stored separately so receiver trace information can be presented without invalidating the exact bytes used for inbound cryptographic authentication evidence.
 
-Attachments are decoded for mailbox access but remain bounded by parser/message limits.
+Attachments are decoded for mailbox access but remain bounded by parser/message limits. Every non-body part is kept as an attachment, including forwarded messages and calendar invitations; inline `cid:` images referenced by the HTML are embedded into the isolated message view instead of being listed.
+
+Text in legacy charsets is decoded with the WHATWG charset table, in bodies and in encoded-word headers. HTML-only messages get a plain-text rendering (`derived_text`, from the HTML5 parse tree, at most 256 KiB) that feeds the list preview and search. The search index covers the sender, subject and text, cut at 250,000 characters so that no message can exceed PostgreSQL's 1 MiB tsvector limit and be refused for it.
+
+Each message stores In-Reply-To, References and a `thread_key`: the first References id, else the key of the message it replies to, else its own Message-ID. Replies carry the parent's References plus its Message-ID, keeping the root when the list is trimmed. The message view lists the other messages of the conversation; the mailbox list stays one row per message.
 
 ## Inbound policy
 
@@ -89,7 +93,7 @@ MTA-STS enforcement upgrades destinations that publish a valid enforcing policy:
 
 ## Deletion and retention
 
-Normal delete moves to Trash. Trash delete is permanent. Housekeeping purges expired Trash, terminal queue history, expired/revoked sessions, stale transport-security cache entries, and unreferenced physical messages in bounded batches.
+Normal delete moves to Trash. Moves remember the folder a message left, so every move offers Undo and Restore in Trash returns each message where it came from. Permanent deletion (one message or Empty trash) asks for confirmation first. Housekeeping purges expired Trash, terminal queue history, expired/revoked sessions, stale transport-security cache entries, and unreferenced physical messages in bounded batches.
 
 Logical storage accounting follows physical payload references rather than folder-projection count, preventing double charging/releasing for self-sent/shared mail.
 

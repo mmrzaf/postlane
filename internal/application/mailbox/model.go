@@ -73,6 +73,7 @@ type Attachment struct {
 
 type AttachmentMeta struct {
 	ID          string
+	ContentID   string
 	Filename    string
 	ContentType string
 	SizeBytes   int64
@@ -83,6 +84,8 @@ type MessageDetail struct {
 	MessageID         string
 	TraceID           string
 	InternetMessageID string
+	InReplyTo         string
+	References        string
 	EnvelopeSender    string
 	EnvelopeRecipient string
 	From              string
@@ -90,13 +93,67 @@ type MessageDetail struct {
 	Subject           string
 	TextBody          string
 	HTMLBody          string
-	Folder            Folder
-	IsRead            bool
-	IsStarred         bool
-	ReceivedAt        time.Time
-	MessageDate       *time.Time
-	Recipients        []Recipient
-	Attachments       []AttachmentMeta
+	DerivedText       string
+	// ThreadKey names the conversation; empty when the message carries no ids.
+	ThreadKey string
+	Folder    Folder
+	// PreviousFolder is the folder the message last left, where Restore
+	// returns it; empty when it never moved.
+	PreviousFolder Folder
+	IsRead         bool
+	IsStarred      bool
+	ReceivedAt     time.Time
+	MessageDate    *time.Time
+	Recipients     []Recipient
+	Attachments    []AttachmentMeta
 }
 
+// RestoreFolder is where Restore sends the message from Trash.
+func (d MessageDetail) RestoreFolder() Folder {
+	if d.PreviousFolder == "" || d.PreviousFolder == FolderTrash {
+		return FolderInbox
+	}
+	return d.PreviousFolder
+}
+
+// ReadableText is the message as plain text: the sender's text part, or text
+// derived from the HTML part when there is none.
+func (d MessageDetail) ReadableText() string {
+	if d.TextBody != "" {
+		return d.TextBody
+	}
+	return d.DerivedText
+}
+
+// FolderCounts holds the number of unread messages per folder.
 type FolderCounts map[Folder]int
+
+// Moved is a message after a move: the projection's id, which a merge can
+// change, and the folder it is now in.
+type Moved struct {
+	ID     string
+	Folder Folder
+}
+
+// MovedIDs lists the ids of moved messages, for Undo.
+func MovedIDs(moved []Moved) []string {
+	ids := make([]string, len(moved))
+	for i, m := range moved {
+		ids[i] = m.ID
+	}
+	return ids
+}
+
+// CommonFolder is the folder every moved message is now in, or "" when they
+// went to different folders or nothing moved.
+func CommonFolder(moved []Moved) Folder {
+	if len(moved) == 0 {
+		return ""
+	}
+	for _, m := range moved[1:] {
+		if m.Folder != moved[0].Folder {
+			return ""
+		}
+	}
+	return moved[0].Folder
+}

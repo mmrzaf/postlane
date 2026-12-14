@@ -56,6 +56,7 @@ func (r *fakeRepo) CreateAccountWithAddress(
 }
 
 func (r *fakeRepo) ListAccounts(context.Context) ([]domainidentity.Account, error) { return nil, nil }
+func (r *fakeRepo) UpdatePreferences(context.Context, string, Preferences) error   { return nil }
 func (r *fakeRepo) FindAccountByUsername(context.Context, string) (domainidentity.Account, error) {
 	return domainidentity.Account{}, domainidentity.ErrAccountNotFound
 }

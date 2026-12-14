@@ -67,7 +67,7 @@ func TestIsolationDropsForeignContentStyleSmuggling(t *testing.T) {
 		`<svg><svg></svg><style><meta http-equiv=refresh content="0;url=http://evil"></style></svg>`,
 		`<style><meta http-equiv=refresh content="0;url=http://evil"></style>`,
 	} {
-		out := isolateMessageHTML(input)
+		out := isolateMessageHTML(input, nil)
 		assertIsolated(t, out)
 		if strings.Contains(out, "<meta") || strings.Contains(out, "onerror") {
 			t.Fatalf("input %q kept %q", input, out)
@@ -89,9 +89,9 @@ func FuzzHTMLIsolation(f *testing.F) {
 		if len(input) > 256*1024 {
 			t.Skip()
 		}
-		out := isolateMessageHTML(input)
+		out := isolateMessageHTML(input, nil)
 		assertIsolated(t, out)
-		if again := isolateMessageHTML(out); again != out {
+		if again := isolateMessageHTML(out, nil); again != out {
 			t.Fatalf("not idempotent:\n first: %q\nsecond: %q", out, again)
 		}
 	})

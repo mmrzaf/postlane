@@ -121,7 +121,8 @@ Verify:
 ## Storage lifecycle
 
 - first delete moves to Trash;
-- delete from Trash permanently removes that mailbox projection;
+- moving messages offers Undo, which returns them to the folder they left; Restore in Trash does the same;
+- delete from Trash asks for confirmation, then permanently removes that mailbox projection;
 - Empty Trash processes bounded batches;
 - automatic Trash retention removes old projections;
 - self-sent/shared physical messages are not double-released from quota accounting;

@@ -12,6 +12,7 @@ import (
 	"postlane/internal/application/inbound"
 	"postlane/internal/application/routing"
 	appstorage "postlane/internal/application/storage"
+	domainmail "postlane/internal/domain/mail"
 )
 
 var (
@@ -160,43 +161,52 @@ func (r *InboundRepository) StoreInbound(ctx context.Context, stored inbound.Sto
 		attachmentBytes = append(attachmentBytes, len(attachment.Content))
 	}
 	storageBytes := appstorage.EstimateMessageBytes(
-		len(stored.RawMessage), len(stored.TransportHeaders), len(stored.Parsed.TextBody), len(stored.Parsed.HTMLBody), attachmentBytes,
+		len(stored.RawMessage), len(stored.TransportHeaders), len(stored.Parsed.TextBody)+len(stored.Parsed.DerivedText), len(stored.Parsed.HTMLBody), attachmentBytes,
 	)
 
 	var messageID string
+	threadKey, threadParent := domainmail.ThreadAnchor(stored.Parsed.References, stored.Parsed.InReplyTo, stored.Parsed.InternetMessageID)
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages (
-			trace_id, direction, internet_message_id, envelope_sender, from_header, reply_to_header,
-			subject, text_body, html_body, raw_message, transport_headers, size_bytes, storage_bytes,
+			trace_id, direction, internet_message_id, in_reply_to, references_header, thread_key,
+			envelope_sender, from_header, reply_to_header, subject, text_body, html_body, derived_text,
+			raw_message, transport_headers, size_bytes, storage_bytes,
 			remote_ip, helo_name, received_via_tls, tls_version, tls_cipher, parse_error, message_date, received_at
 		)
 		VALUES (
-			$1, 'inbound', NULLIF($2, ''), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-			$13::inet, $14, $15, $16, $17, $18, $19, $20
+			@trace_id, 'inbound', NULLIF(@message_id, ''), @in_reply_to, @references, `+threadKeySQL+`,
+			@envelope_sender, @from_header, @reply_to_header, @subject, @text_body, @html_body, @derived_text,
+			@raw_message, @transport_headers, @size_bytes, @storage_bytes,
+			@remote_ip::inet, @helo_name, @tls_enabled, @tls_version, @tls_cipher, @parse_error, @message_date, @received_at
 		)
 		RETURNING id::text
-	`,
-		stored.TraceID,
-		stored.Parsed.InternetMessageID,
-		stored.Envelope.Sender,
-		stored.Parsed.FromHeader,
-		stored.Parsed.ReplyToHeader,
-		stored.Parsed.Subject,
-		stored.Parsed.TextBody,
-		stored.Parsed.HTMLBody,
-		stored.RawMessage,
-		string(stored.TransportHeaders),
-		int64(len(stored.RawMessage)),
-		storageBytes,
-		remoteIP,
-		stored.Envelope.HeloName,
-		stored.Envelope.TLS.Enabled,
-		stored.Envelope.TLS.Version,
-		stored.Envelope.TLS.Cipher,
-		stored.ParseError,
-		messageDate,
-		stored.ReceivedAt,
-	).Scan(&messageID)
+	`, pgx.NamedArgs{
+		"trace_id":          stored.TraceID,
+		"message_id":        stored.Parsed.InternetMessageID,
+		"in_reply_to":       stored.Parsed.InReplyTo,
+		"references":        stored.Parsed.References,
+		"thread_key":        threadKey,
+		"thread_parent":     threadParent,
+		"envelope_sender":   stored.Envelope.Sender,
+		"from_header":       stored.Parsed.FromHeader,
+		"reply_to_header":   stored.Parsed.ReplyToHeader,
+		"subject":           stored.Parsed.Subject,
+		"text_body":         stored.Parsed.TextBody,
+		"html_body":         stored.Parsed.HTMLBody,
+		"derived_text":      stored.Parsed.DerivedText,
+		"raw_message":       stored.RawMessage,
+		"transport_headers": string(stored.TransportHeaders),
+		"size_bytes":        int64(len(stored.RawMessage)),
+		"storage_bytes":     storageBytes,
+		"remote_ip":         remoteIP,
+		"helo_name":         stored.Envelope.HeloName,
+		"tls_enabled":       stored.Envelope.TLS.Enabled,
+		"tls_version":       stored.Envelope.TLS.Version,
+		"tls_cipher":        stored.Envelope.TLS.Cipher,
+		"parse_error":       stored.ParseError,
+		"message_date":      messageDate,
+		"received_at":       stored.ReceivedAt,
+	}).Scan(&messageID)
 	if err != nil {
 		return inbound.AcceptResult{}, fmt.Errorf("insert inbound message: %w", err)
 	}

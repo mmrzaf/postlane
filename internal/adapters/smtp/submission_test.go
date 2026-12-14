@@ -76,18 +76,22 @@ type submissionStore struct{ stored submission.StoredMessage }
 func (s *submissionStore) ListSenders(context.Context, string) ([]submission.SenderIdentity, error) {
 	return []submission.SenderIdentity{{Address: "support@example.com", LocalPart: "support", Default: true}}, nil
 }
-func (s *submissionStore) AuthorizeSender(_ context.Context, accountID, address string) (string, string, error) {
+func (s *submissionStore) AuthorizeSender(_ context.Context, accountID, address string) (submission.SenderIdentity, error) {
 	if accountID != "account-1" || !strings.EqualFold(address, "support@example.com") {
-		return "", "", submission.ErrUnauthorizedSender
+		return submission.SenderIdentity{}, submission.ErrUnauthorizedSender
 	}
-	return "address-1", "support@example.com", nil
+	return submission.SenderIdentity{ID: "address-1", Address: "support@example.com", LocalPart: "support", Name: "Support"}, nil
 }
+func (s *submissionStore) SetSenderName(context.Context, string, string, string) error { return nil }
 func (s *submissionStore) StoreOutbound(_ context.Context, message submission.StoredMessage) (submission.SubmitResult, error) {
 	s.stored = message
 	return submission.SubmitResult{MessageID: "message-1", TraceID: message.TraceID, RecipientCount: len(message.EnvelopeRecipients)}, nil
 }
 
-func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
+// newTestSubmissionServer builds a submission listener for account alice
+// (password "secret") who may send as support@example.com.
+func newTestSubmissionServer(t *testing.T) (*SubmissionServer, *submissionStore) {
+	t.Helper()
 	certFile, keyFile := writeTestCertificate(t)
 	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
 	authRepo := submissionAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret"}}
@@ -116,7 +120,11 @@ func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return server, store
+}
 
+func TestSubmissionRequiresTLSThenAuthenticatesAndQueues(t *testing.T) {
+	server, store := newTestSubmissionServer(t)
 	serverConn, clientConn := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

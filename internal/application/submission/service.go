@@ -17,6 +17,7 @@ import (
 	"postlane/internal/application/routing"
 	"postlane/internal/domain/addressing"
 	domaindelivery "postlane/internal/domain/delivery"
+	domainidentity "postlane/internal/domain/identity"
 	domainmail "postlane/internal/domain/mail"
 )
 
@@ -116,11 +117,24 @@ func (s *Service) ListSenders(ctx context.Context, accountID string) ([]SenderId
 }
 
 func (s *Service) CheckSender(ctx context.Context, accountID, from string) (string, error) {
-	_, canonical, err := s.senders.AuthorizeSender(ctx, accountID, from)
+	sender, err := s.senders.AuthorizeSender(ctx, accountID, from)
 	if err != nil {
 		return "", ErrUnauthorizedSender
 	}
-	return canonical, nil
+	return sender.Address, nil
+}
+
+// SetSenderName sets the name From shows when the account sends from address;
+// an empty name falls back to the account's display name.
+func (s *Service) SetSenderName(ctx context.Context, accountID, address, name string) error {
+	name, err := domainidentity.NormalizeSenderName(name)
+	if err != nil {
+		return err
+	}
+	if _, err := s.senders.AuthorizeSender(ctx, accountID, address); err != nil {
+		return ErrUnauthorizedSender
+	}
+	return s.senders.SetSenderName(ctx, accountID, address, name)
 }
 
 func (s *Service) CheckRecipient(ctx context.Context, input string) (string, error) {
@@ -152,10 +166,11 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	if err := s.messageRate.Allow(input.AccountID); err != nil {
 		return SubmitResult{}, ErrRateLimited
 	}
-	senderID, from, err := s.senders.AuthorizeSender(ctx, input.AccountID, input.From)
+	sender, err := s.senders.AuthorizeSender(ctx, input.AccountID, input.From)
 	if err != nil {
 		return SubmitResult{}, ErrUnauthorizedSender
 	}
+	from := sender.Address
 
 	toHeaders, toEnvelope, err := normalizeAddressValues(input.To)
 	if err != nil {
@@ -197,7 +212,7 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 		buildAttachments = append(buildAttachments, domainmail.BuildAttachment{Filename: attachment.Filename, ContentType: attachment.ContentType, Content: attachment.Content})
 	}
 	raw, err := s.builder.Build(domainmail.BuildInput{
-		From: from, To: toHeaders, CC: ccHeaders, Subject: input.Subject, TextBody: input.TextBody,
+		From: sender.FromHeader(), To: toHeaders, CC: ccHeaders, Subject: input.Subject, TextBody: input.TextBody,
 		Attachments: buildAttachments, MessageID: messageID, DateHeader: now.Format(time.RFC1123Z),
 		InReplyTo: strings.TrimSpace(input.InReplyTo), References: strings.TrimSpace(input.References),
 	})
@@ -217,7 +232,7 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	}
 	result, err := s.signAndStore(ctx, StoredMessage{
 		SubmitterAccountID: input.AccountID,
-		SenderAddressID:    senderID,
+		SenderAddressID:    sender.ID,
 		EnvelopeSender:     from,
 		Parsed:             parsed,
 		RawMessage:         raw,
@@ -313,19 +328,20 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	var senderID, envelopeSender string
 	if strings.TrimSpace(input.EnvelopeSender) == "" {
 		from := headerInfo.From
-		senderID, _, err = s.senders.AuthorizeSender(ctx, input.AccountID, from)
+		sender, err := s.senders.AuthorizeSender(ctx, input.AccountID, from)
 		if err != nil {
 			return SubmitResult{}, ErrUnauthorizedSender
 		}
+		senderID = sender.ID
 		// Preserve the authenticated submission's null reverse-path. The From
 		// header still has to name exactly one address authorized for the account.
 		envelopeSender = ""
 	} else {
-		var err error
-		senderID, envelopeSender, err = s.senders.AuthorizeSender(ctx, input.AccountID, input.EnvelopeSender)
+		sender, err := s.senders.AuthorizeSender(ctx, input.AccountID, input.EnvelopeSender)
 		if err != nil {
 			return SubmitResult{}, ErrUnauthorizedSender
 		}
+		senderID, envelopeSender = sender.ID, sender.Address
 		if !strings.EqualFold(headerInfo.From, envelopeSender) {
 			return SubmitResult{}, fmt.Errorf("%w: From header must match authenticated envelope sender", ErrUnauthorizedSender)
 		}
@@ -382,7 +398,7 @@ func (s *Service) classifyRecipients(ctx context.Context, recipients []string) (
 		resolved, err := s.router.ResolveRecipient(ctx, recipient)
 		if err != nil {
 			if isRoutingRecipientError(err) {
-				return nil, nil, ErrRecipientRejected
+				return nil, nil, RejectedRecipientError{Address: recipient}
 			}
 			return nil, nil, fmt.Errorf("resolve local recipient %q: %w", recipient, err)
 		}

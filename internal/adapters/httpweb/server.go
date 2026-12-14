@@ -37,6 +37,7 @@ type Config struct {
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
+	TransferTimeout   time.Duration
 	IdleTimeout       time.Duration
 	MaxMessageBytes   int64
 	MaxHeaderBytes    int
@@ -48,6 +49,8 @@ type Config struct {
 	MailboxQuotaBytes int64
 	Brand             Brand
 	AdminMFAOptional  bool
+	// DefaultZone is where times are shown for accounts without a time zone.
+	DefaultZone *time.Location
 }
 
 type Counter interface{ Inc(string) }
@@ -84,6 +87,7 @@ type Server struct {
 	templates   *template.Template
 	static      http.Handler
 	brand       brandAssets
+	zones       zoneCache
 }
 
 func NewServer(cfg Config, deps Dependencies) (*Server, error) {
@@ -107,6 +111,9 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 	if cfg.MaxMessageBytes < 1024 {
 		return nil, errors.New("http max message bytes must be at least 1024")
 	}
+	if cfg.DefaultZone == nil {
+		return nil, errors.New("http default time zone is required")
+	}
 	if cfg.MaxHeaderBytes == 0 {
 		cfg.MaxHeaderBytes = 64 * 1024
 	}
@@ -114,7 +121,7 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, errors.New("http max header bytes must be between 8 KiB and 1 MiB")
 	}
 
-	if strings.TrimSpace(cfg.Brand.Name) == "" || cfg.Brand.Accent == "" || cfg.Brand.AccentForeground == "" {
+	if strings.TrimSpace(cfg.Brand.Name) == "" || cfg.Brand.Accent == "" || cfg.Brand.AccentForeground == "" || cfg.Brand.DarkAccent == "" || cfg.Brand.DarkAccentForeground == "" {
 		return nil, errors.New("http brand name and accent are required")
 	}
 	appCSS, err := webFiles.ReadFile("web/static/app.css")
@@ -134,8 +141,11 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		"avatarInitial": avatarInitial,
 		"avatarTone":    avatarTone,
 		"clientName":    clientName,
-		"shortTime":     func(v time.Time) string { return shortTimeAt(time.Now(), v) },
-		"formatTime":    func(v time.Time) string { return v.Local().Format("02 Jan 2006 15:04") },
+		"shortTime":     func(v time.Time, zone *time.Location) string { return shortTimeAt(time.Now(), v, zone) },
+		"formatTime":    func(v time.Time, zone *time.Location) string { return v.In(zone).Format("02 Jan 2006 15:04") },
+		"isoTime":       func(v time.Time) string { return v.UTC().Format(time.RFC3339) },
+		"linkify":       linkify,
+		"deliveryLabel": deliveryLabel,
 		"formatBytes":   formatBytes,
 		"seconds":       func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) },
 		"initial": func(value string) string {
@@ -148,8 +158,11 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 			}
 			return "U"
 		},
-		"count": func(v mailbox.FolderCounts, folder string) int { return v[mailbox.Folder(folder)] },
-		"slice": func(values ...string) []string { return values },
+		"count":      func(v mailbox.FolderCounts, folder string) int { return v[mailbox.Folder(folder)] },
+		"folder":     func(v string) mailbox.Folder { return mailbox.Folder(v) },
+		"add":        func(a, b int) int { return a + b },
+		"badgeCount": badgeCount,
+		"slice":      func(values ...string) []string { return values },
 		"formatDuration": func(v time.Duration) string {
 			if v < time.Minute {
 				return v.Round(time.Second).String()
@@ -162,11 +175,11 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		"statusClass": func(v any) string {
 			value := strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
 			switch value {
-			case "pass", "active", "enabled", "delivered", "info":
+			case "pass", "active", "enabled", "delivered", "info", "delivered_locally", "remotely_accepted":
 				return "good"
-			case "warn", "deferred", "processing", "pending":
+			case "warn", "deferred", "processing", "pending", "queued", "attempting":
 				return "warn"
-			case "fail", "failed", "disabled", "spam", "error":
+			case "fail", "failed", "disabled", "spam", "error", "expired":
 				return "bad"
 			default:
 				return "neutral"
@@ -277,13 +290,12 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /messages/{id}", s.requireSession(http.HandlerFunc(s.handleMessage)))
 	mux.Handle("GET /messages/{id}/html", s.requireSession(http.HandlerFunc(s.handleMessageHTML)))
 	mux.Handle("GET /attachments/{id}", s.requireSession(http.HandlerFunc(s.handleAttachment)))
-	mux.Handle("POST /messages/{id}/read", s.requireSession(s.csrf(http.HandlerFunc(s.handleSetRead))))
 	mux.Handle("POST /messages/{id}/star", s.requireSession(s.csrf(http.HandlerFunc(s.handleSetStar))))
-	mux.Handle("POST /messages/{id}/move", s.requireSession(s.csrf(http.HandlerFunc(s.handleMove))))
-	mux.Handle("POST /messages/{id}/delete", s.requireSession(s.csrf(http.HandlerFunc(s.handleDelete))))
+	mux.Handle("POST /mail/batch", s.requireSession(s.csrf(http.HandlerFunc(s.handleBatch))))
 	mux.Handle("GET /mail/trash/empty", s.requireSession(http.HandlerFunc(s.handleEmptyTrashConfirm)))
 	mux.Handle("POST /mail/trash/empty", s.requireSession(s.csrf(http.HandlerFunc(s.handleEmptyTrash))))
-	mux.Handle("GET /settings/security", s.requireSession(http.HandlerFunc(s.handleSecurity)))
+	mux.Handle("GET /settings", s.requireSession(http.HandlerFunc(s.handleSettings)))
+	mux.Handle("POST /settings/profile", s.requireSession(s.csrf(http.HandlerFunc(s.handleProfile))))
 	mux.Handle("POST /settings/password", s.requireSession(s.csrf(http.HandlerFunc(s.handleChangePassword))))
 	mux.Handle("POST /settings/mfa/setup", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFASetup))))
 	mux.Handle("POST /settings/mfa/confirm", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFAConfirm))))

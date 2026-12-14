@@ -35,6 +35,8 @@ type DirectTransport struct {
 	cfg      DirectConfig
 	resolver dnsResolver
 	mtaSTS   *mtaSTSStore
+	// port is the SMTP port of every MX, 25 outside tests.
+	port string
 }
 
 func NewDirectTransport(cfg DirectConfig, resolver dnsResolver, policyCache transportsecurity.MTASTSCache) (*DirectTransport, error) {
@@ -50,7 +52,7 @@ func NewDirectTransport(cfg DirectConfig, resolver dnsResolver, policyCache tran
 	if cfg.MTASTSCacheEntries <= 0 || cfg.MTASTSCacheEntries > 100000 {
 		return nil, errors.New("MTA-STS cache entries must be between 1 and 100000")
 	}
-	t := &DirectTransport{cfg: cfg, resolver: resolver}
+	t := &DirectTransport{cfg: cfg, resolver: resolver, port: "25"}
 	t.mtaSTS = newMTASTSStore(resolver, policyCache, cfg.MTASTSTimeout, cfg.MTASTSCacheEntries)
 	return t, nil
 }
@@ -158,41 +160,56 @@ func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipie
 }
 
 func (t *DirectTransport) deliverAddress(ctx context.Context, host string, ip net.IP, sender, recipient string, raw []byte, enforceMTASTS bool) domaindelivery.Result {
+	result, tlsFailed := t.deliverSession(ctx, host, ip, sender, recipient, raw, enforceMTASTS, true)
+	if tlsFailed && !enforceMTASTS && ctx.Err() == nil {
+		// Opportunistic TLS (RFC 7435): a peer whose STARTTLS is broken still
+		// gets the message in plaintext on a fresh connection, as an MTA with
+		// no TLS at all would, instead of deferring until the message expires.
+		result, _ = t.deliverSession(ctx, host, ip, sender, recipient, raw, false, false)
+	}
+	return result
+}
+
+// deliverSession runs one SMTP session. tlsFailed reports that STARTTLS was
+// offered but could not be completed, which leaves the connection unusable.
+func (t *DirectTransport) deliverSession(ctx context.Context, host string, ip net.IP, sender, recipient string, raw []byte, enforceMTASTS, useTLS bool) (result domaindelivery.Result, tlsFailed bool) {
 	cfg := t.clientConfig(enforceMTASTS)
-	client, banner, err := dial(ctx, net.JoinHostPort(ip.String(), "25"), host, cfg)
+	client, banner, err := dial(ctx, net.JoinHostPort(ip.String(), t.port), host, cfg)
 	if err != nil {
 		// Under an enforcing MTA-STS policy the peer is not authenticated until
 		// STARTTLS succeeds. Do not let an unauthenticated pre-TLS 5xx banner
 		// turn an active interception into a permanent bounce.
 		if banner.code >= 500 && !enforceMTASTS {
-			return permanent(host, banner.code, banner.text(), err)
+			return permanent(host, banner.code, banner.text(), err), false
 		}
-		return temporary(host, banner.code, nonempty(banner.text(), "SMTP connection failed"), err)
+		return temporary(host, banner.code, nonempty(banner.text(), "SMTP connection failed"), err), false
 	}
 	defer client.close()
 
 	ext, resp, err := client.hello()
 	if err != nil {
-		return classifyPreTLSHelloError(host, resp, err, enforceMTASTS)
+		return classifyPreTLSHelloError(host, resp, err, enforceMTASTS), false
 	}
-	if _, ok := ext["STARTTLS"]; ok {
+	_, offered := ext["STARTTLS"]
+	switch {
+	case offered && useTLS:
 		resp, err = client.startTLS()
 		if err != nil {
-			return temporary(host, resp.code, nonempty(resp.text(), "STARTTLS failed"), err)
+			return temporary(host, resp.code, nonempty(resp.text(), "STARTTLS failed"), err), true
 		}
 		if _, resp, err = client.hello(); err != nil {
-			return classifySMTPError(host, resp, err)
+			return classifySMTPError(host, resp, err), false
 		}
-	} else if enforceMTASTS {
-		return temporary(host, 0, "MTA-STS policy requires STARTTLS", errors.New("MTA-STS STARTTLS required"))
+	case enforceMTASTS:
+		return temporary(host, 0, "MTA-STS policy requires STARTTLS", errors.New("MTA-STS STARTTLS required")), false
 	}
 
 	resp, err = client.send(sender, recipient, raw)
 	if err != nil {
-		return classifySMTPError(host, resp, err)
+		return classifySMTPError(host, resp, err), false
 	}
 	client.quit()
-	return domaindelivery.Result{Outcome: domaindelivery.OutcomeDelivered, RemoteHost: host, SMTPCode: resp.code, Response: resp.text()}
+	return domaindelivery.Result{Outcome: domaindelivery.OutcomeDelivered, RemoteHost: host, SMTPCode: resp.code, Response: resp.text()}, false
 }
 
 func classifyPreTLSHelloError(host string, resp response, err error, enforceMTASTS bool) domaindelivery.Result {
