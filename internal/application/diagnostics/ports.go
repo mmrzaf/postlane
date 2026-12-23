@@ -17,6 +17,11 @@ type TLSProbe interface {
 	ProbeHTTPS(ctx context.Context, host string, port int) (TLSInfo, error)
 }
 
+// Recipients reports whether an address of the mail domain accepts mail.
+type Recipients interface {
+	CheckRecipient(ctx context.Context, address string) (string, error)
+}
+
 type DKIMInspector interface {
 	Inspect(path string) (DKIMKeyInfo, error)
 }
