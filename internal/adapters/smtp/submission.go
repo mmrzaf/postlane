@@ -3,10 +3,8 @@ package smtp
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -140,10 +138,15 @@ func (p *submissionPolicy) mailFrom(s *session, path smtpPath) (string, *reply) 
 	ctx, cancel := s.commandContext(s.engine.limits.commandTimeout)
 	defer cancel()
 	canonical, err := p.server.submission.CheckSender(ctx, p.account.ID, path.mailbox)
-	if err != nil {
+	switch {
+	case err == nil:
+		return canonical, nil
+	case errors.Is(err, submission.ErrUnauthorizedSender):
 		return "", &reply{553, "5.7.1 Sender address not authorized"}
+	default:
+		s.logger.Error("SMTP submission sender lookup failed", "error", err)
+		return "", &reply{451, "4.3.0 Temporary sender lookup failure"}
 	}
-	return canonical, nil
 }
 
 func (p *submissionPolicy) rcptTo(s *session, path smtpPath) (string, *reply, bool) {
@@ -174,14 +177,9 @@ func (p *submissionPolicy) admitData(s *session) (*reply, bool) {
 }
 
 func (p *submissionPolicy) deliver(s *session, raw []byte) (reply, bool) {
-	traceID, err := newSubmissionTraceID()
-	if err != nil {
-		s.logger.Error("generate SMTP submission trace id", "error", err)
-		return reply{451, "4.3.0 Temporary local problem"}, false
-	}
 	received := mailtrace.Received{
 		Hostname: s.engine.limits.hostname, HeloName: s.heloName, RemoteIP: s.remoteIP,
-		Protocol: "ESMTPSA", TraceID: traceID, At: time.Now().UTC(),
+		Protocol: "ESMTPSA", At: time.Now().UTC(),
 	}
 	input := submission.RawInput{
 		AccountID: p.account.ID, Application: p.account.Kind == domainidentity.KindApplication, MessageTTL: p.account.MessageTTL,
@@ -239,8 +237,11 @@ func (p *submissionPolicy) authenticate(s *session, arg string) bool {
 		}
 		return failed(501, "5.5.2 Invalid AUTH exchange")
 	}
-	sourceKey := s.remoteIP.String()
-	credentialKey := submissionCredentialKey(s.conn.RemoteAddr(), username)
+	sourceKey := abuse.SourceKey(s.remoteIP)
+	if sourceKey == "" {
+		sourceKey = "unknown"
+	}
+	credentialKey := sourceKey + "|" + strings.ToLower(strings.TrimSpace(username))
 	if gateErr := p.server.credentials.Allow(sourceKey, credentialKey); gateErr != nil {
 		if errors.Is(gateErr, abuse.ErrBlocked) {
 			_ = s.final(421, "4.7.0 Temporarily blocked after authentication failures")
@@ -256,10 +257,12 @@ func (p *submissionPolicy) authenticate(s *session, arg string) bool {
 	case authErr == nil:
 	case errors.Is(authErr, appauth.ErrSecondFactorRequired):
 		s.engine.inc("auth_mfa_blocked_total")
+		s.logger.Warn("SMTP sign-in refused: the account uses two-factor authentication", "account", p.server.auth.AccountName(s.ctx, username))
 		return failed(535, "5.7.8 SMTP AUTH is disabled for accounts protected by two-factor authentication")
 	case errors.Is(authErr, appauth.ErrInvalidCredentials):
 		blocked := p.server.credentials.RecordFailure(credentialKey)
 		s.engine.inc("auth_failure_total")
+		s.logger.Warn("SMTP sign-in refused", "account", p.server.auth.AccountName(s.ctx, username))
 		if blocked {
 			_ = s.final(421, "4.7.0 Temporarily blocked after authentication failures")
 			return true
@@ -284,12 +287,11 @@ func (p *submissionPolicy) readAuth(s *session, arg string) (string, string, err
 	if len(fields) == 0 || len(fields) > 2 {
 		return "", "", errors.New("invalid AUTH arguments")
 	}
-	maxBytes := s.engine.limits.maxCommandBytes
 	challenge := func(prompt string) (string, error) {
 		if s.send(334, prompt) != nil {
 			return "", errors.New("write AUTH challenge")
 		}
-		line, err := readAuthLine(s.reader, maxBytes)
+		line, err := readAuthLine(s.reader)
 		if err != nil {
 			return "", err
 		}
@@ -357,12 +359,16 @@ func (p *submissionPolicy) readAuth(s *session, arg string) (string, string, err
 	}
 }
 
-func readAuthLine(reader *bufio.Reader, maxBytes int) (string, error) {
-	line, tooLong, err := readLine(reader, maxBytes)
-	if err != nil || tooLong {
-		if err != nil {
-			return "", err
-		}
+// maxAuthLineBytes bounds a response to an AUTH challenge, which RFC 4954
+// section 4 exempts from the command line limit.
+const maxAuthLineBytes = 4096
+
+func readAuthLine(reader *bufio.Reader) (string, error) {
+	line, tooLong, err := readLine(reader, maxAuthLineBytes)
+	if err != nil {
+		return "", err
+	}
+	if tooLong {
 		return "", errLineTooLong
 	}
 	return strings.TrimSpace(string(line)), nil
@@ -374,18 +380,6 @@ func decodeAuthField(encoded string) (string, error) {
 		return "", errors.New("invalid authentication field")
 	}
 	return string(decoded), nil
-}
-
-func submissionCredentialKey(address net.Addr, username string) string {
-	peer := "unknown"
-	if address != nil {
-		if host, _, err := net.SplitHostPort(address.String()); err == nil {
-			peer = host
-		} else if value := strings.TrimSpace(address.String()); value != "" {
-			peer = value
-		}
-	}
-	return peer + "|" + strings.ToLower(strings.TrimSpace(username))
 }
 
 func submissionErrorReply(err error) (int, string) {
@@ -413,12 +407,4 @@ func submissionErrorReply(err error) (int, string) {
 	default:
 		return 451, "4.3.0 Message could not be queued safely"
 	}
-}
-
-func newSubmissionTraceID() (string, error) {
-	var raw [12]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return "sub_" + hex.EncodeToString(raw[:]), nil
 }
