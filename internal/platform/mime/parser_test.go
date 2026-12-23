@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	domainmail "postlane/internal/domain/mail"
 )
 
 func TestParserPlainMessage(t *testing.T) {
@@ -257,5 +259,65 @@ func TestParserReadsThreadingHeaders(t *testing.T) {
 	}
 	if got.References != "<root@example.net> <mid@example.net> <parent@example.net>" {
 		t.Fatalf("references = %q", got.References)
+	}
+}
+
+func parseTest(t *testing.T, raw string) (domainmail.Parsed, error) {
+	t.Helper()
+	parser, err := NewParser(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parser.Parse([]byte(raw))
+}
+
+// A damaged part costs only its damaged bytes; the reader still gets the text
+// and the rest of the message.
+func TestParserToleratesCommonDamage(t *testing.T) {
+	const head = "From: Doe, Jane <jane@example.net>\r\nSubject: hi\r\n"
+	const mixed = head + "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n"
+	cases := map[string]struct {
+		raw, text, filename, content string
+	}{
+		"truncated base64, no closing boundary": {mixed + "--b\r\nContent-Type: application/pdf; name=a.pdf\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8gd29ybGQ\r\n", "hello", "a.pdf", "hello world"},
+		"spaces and junk in base64":             {mixed + "--b\r\nContent-Disposition: attachment; filename=a.bin\r\nContent-Transfer-Encoding: base64\r\n\r\naGVs bG8=!\r\nIHdvcmxk\r\n--b--\r\n", "hello", "a.bin", "hello world"},
+		"unquoted file name":                    {mixed + "--b\r\nContent-Disposition: attachment; filename=annual report.txt; size=2\r\n\r\nok\r\n--b--\r\n", "hello", "annual report.txt", "ok"},
+		"extended name in a legacy charset":     {mixed + "--b\r\nContent-Disposition: attachment; filename*=iso-8859-1''caf%E9.txt\r\n\r\nok\r\n--b--\r\n", "hello", "café.txt", "ok"},
+		"stray equals sign in quoted-printable": {head + "Content-Transfer-Encoding: quoted-printable\r\n\r\na=3Db 100=% sure=\r\n, yes\r\n", "a=b 100=% sure, yes", "", ""},
+		"boundary parameter missing":            {head + "Content-Type: multipart/mixed\r\n\r\nplain words\r\n", "plain words", "", ""},
+		"boundary never occurs":                 {head + "Content-Type: multipart/mixed; boundary=zz\r\n\r\nplain words\r\n", "plain words", "", ""},
+	}
+	for name, tc := range cases {
+		parsed, err := parseTest(t, tc.raw)
+		if err != nil && name != "boundary parameter missing" {
+			t.Errorf("%s: %v", name, err)
+		}
+		if parsed.TextBody != tc.text || parsed.Subject != "hi" || parsed.FromHeader != `"Doe, Jane" <jane@example.net>` {
+			t.Errorf("%s: text=%q subject=%q from=%q", name, parsed.TextBody, parsed.Subject, parsed.FromHeader)
+		}
+		if tc.filename == "" {
+			continue
+		}
+		if len(parsed.Attachments) != 1 || parsed.Attachments[0].Filename != tc.filename || string(parsed.Attachments[0].Content) != tc.content {
+			t.Errorf("%s: attachments=%+v", name, parsed.Attachments)
+		}
+	}
+}
+
+func TestParserKeepsHeadersWhenTheStructureIsRefused(t *testing.T) {
+	parser, err := NewParser(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parser.Parse([]byte("From: a@example.net\r\nSubject: kept\r\n\r\nthis body is longer than sixteen bytes\r\n"))
+	if !errors.Is(err, ErrPartTooLarge) || parsed.Subject != "kept" || len(parsed.Authors) != 1 {
+		t.Fatalf("parsed=%+v err=%v", parsed, err)
+	}
+}
+
+func TestParserNamesNoAuthorWhenFromIsRepeated(t *testing.T) {
+	parsed, err := parseTest(t, "From: a@example.net\r\nFrom: b@example.com\r\n\r\nx\r\n")
+	if err != nil || len(parsed.Authors) != 0 || parsed.FromHeader != "a@example.net, b@example.com" {
+		t.Fatalf("parsed=%+v err=%v", parsed, err)
 	}
 }

@@ -10,8 +10,10 @@ import (
 
 func heuristicMessage(from, replyTo, text, html string, attachments []domainmail.Attachment) Input {
 	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
+	authors, _ := domainmail.ParseReceivedMailboxes(from)
 	return Input{Parsed: domainmail.Parsed{
 		InternetMessageID: "<m@sender.example>",
+		Authors:           authors,
 		FromHeader:        from,
 		ReplyToHeader:     replyTo,
 		Date:              &now,
@@ -52,5 +54,21 @@ func TestNativeSpamScoreTreatsParseFailureAsSuspiciousButBounded(t *testing.T) {
 	score, reasons := nativeSpamScore(Input{ParseFailed: true}, "example.com", authentication.DMARC{})
 	if score != 6 || len(reasons) != 1 {
 		t.Fatalf("score=%d reasons=%v", score, reasons)
+	}
+}
+
+// A forged local sender must not get past the check by writing the name in a
+// form that is hard to parse, or by naming no sender DMARC could judge.
+func TestNativeSpamScoreIsNotEscapedByUnusualFromHeaders(t *testing.T) {
+	for name, from := range map[string]string{
+		"comma in the name":      `Doe, Jane <jane@example.com>`,
+		"two domains":            `a@example.com, b@outside.example`,
+		"no readable address":    `Billing Department`,
+		"address without quotes": `billing@example.com <billing@example.com>`,
+	} {
+		in := heuristicMessage(from, "", "invoice", "", nil)
+		if score, reasons := nativeSpamScore(in, "example.com", authentication.DMARC{Result: authentication.ResultNone}); score < 6 {
+			t.Errorf("%s: score=%d reasons=%v", name, score, reasons)
+		}
 	}
 }

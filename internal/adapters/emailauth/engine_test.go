@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"postlane/internal/application/inboundpolicy"
 	"postlane/internal/domain/authentication"
@@ -271,5 +273,72 @@ func TestNullReversePathUsesMailFromIdentityForDMARC(t *testing.T) {
 	})
 	if got.Result != authentication.ResultPass || got.Identity != "mailfrom" || got.Domain != "mx.example.test" {
 		t.Fatalf("SPF=%+v", got)
+	}
+}
+
+// A From field DMARC cannot read escapes the domain's policy, so everything a
+// mail client would show as a sender has to be read.
+func TestFromDomainReadsWhatMailClientsShow(t *testing.T) {
+	for name, from := range map[string]string{
+		"legacy charset name": "=?windows-1256?B?48zj5g==?= <a@example.test>",
+		"unknown charset":     "=?x-none?Q?Bank?= <a@example.test>",
+		"unquoted comma":      "Bank, Inc. <a@example.test>",
+		"address as name":     "a@example.test <a@example.test>",
+		"raw 8-bit name":      "Caf\xe9 <a@example.test>",
+	} {
+		for _, prefix := range []string{"", "not a header line\r\n"} {
+			domain, err := fromDomain([]byte(prefix + "From: " + from + "\r\n\r\nbody\r\n"))
+			if err != nil || domain != "example.test" {
+				t.Errorf("%s (prefix %q): domain=%q err=%v", name, prefix, domain, err)
+			}
+		}
+	}
+}
+
+func TestReputationReadsListAnswers(t *testing.T) {
+	const reversed = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2."
+	resolver := newFakeResolver()
+	answer := func(name, ip string) { resolver.ips[name] = []net.IPAddr{{IP: net.ParseIP(ip)}} }
+	answer(reversed+"listed.test", "127.0.0.2")
+	answer(reversed+"refused.test", "127.255.255.254")
+	answer(reversed+"expired.test", "203.0.113.9")
+	answer("7.113.0.203.listed.test", "127.0.0.4")
+	checker, err := NewReputationChecker(resolver, []string{"clean.test", "listed.test", "refused.test", "expired.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := checker.Check(context.Background(), inboundpolicy.ReputationInput{RemoteIP: net.ParseIP("2001:db8::1")})
+	if err != nil || !reflect.DeepEqual(got.ListedZones, []string{"listed.test"}) || !reflect.DeepEqual(got.TempErrors, []string{"refused.test", "expired.test"}) {
+		t.Fatalf("IPv6 result = %+v, %v", got, err)
+	}
+	got, err = checker.Check(context.Background(), inboundpolicy.ReputationInput{RemoteIP: net.ParseIP("203.0.113.7")})
+	if err != nil || !reflect.DeepEqual(got.ListedZones, []string{"listed.test"}) || got.TempErrors != nil {
+		t.Fatalf("IPv4 result = %+v, %v", got, err)
+	}
+}
+
+func TestReasonsFromHostileSignaturesCanBeStored(t *testing.T) {
+	engine, err := NewEngine(newFakeResolver(), "mail.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The error text quotes the domain and is cut to a fixed length, which must
+	// not split a character: PostgreSQL would refuse the whole message.
+	for pad := range 4 {
+		domain := strings.Repeat("a", pad) + strings.Repeat("\u20ac", 400) + ".example"
+		raw := "DKIM-Signature: v=1; a=rsa-sha256; d=" + domain + "; i=\xff@" + domain + "; s=s; h=from; bh=AA==; b=AA==\r\nFrom: a@example.org\r\n\r\nhi\r\n"
+		results, err := engine.Evaluate(context.Background(), inboundpolicy.AuthInput{RemoteIP: net.ParseIP("192.0.2.1"), HeloName: "x.example.org", MailFrom: "a@example.org", RawMessage: []byte(raw)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(results.DKIM.Signatures) != 1 {
+			t.Fatalf("signatures = %#v", results.DKIM.Signatures)
+		}
+		signature := results.DKIM.Signatures[0]
+		for _, value := range []string{signature.Domain, signature.Identifier, signature.Reason} {
+			if !utf8.ValidString(value) {
+				t.Errorf("pad %d: %q is not valid UTF-8", pad, value)
+			}
+		}
 	}
 }

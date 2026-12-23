@@ -3,7 +3,6 @@
 package textutil
 
 import (
-	"strings"
 	"unicode/utf8"
 )
 
@@ -26,7 +25,5 @@ func TruncateUTF8(value string, max int) string {
 // UTF-8 and NUL bytes become U+FFFD, then the result is cut to max bytes on a
 // rune boundary.
 func StorableText(value string, max int) string {
-	value = strings.ToValidUTF8(value, "�")
-	value = strings.ReplaceAll(value, "\x00", "�")
-	return TruncateUTF8(value, max)
+	return TruncateUTF8(ValidText(value), max)
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	stdmail "net/mail"
 	"strings"
 
 	"blitiri.com.ar/go/spf"
@@ -15,6 +14,8 @@ import (
 
 	"postlane/internal/application/inboundpolicy"
 	"postlane/internal/domain/authentication"
+	domainmail "postlane/internal/domain/mail"
+	"postlane/internal/domain/textutil"
 )
 
 type Resolver interface {
@@ -93,7 +94,10 @@ func (e *Engine) checkDKIM(ctx context.Context, raw []byte) authentication.DKIM 
 	hasTemp := false
 	hasPerm := false
 	for _, verification := range verifications {
-		sig := authentication.DKIMSignature{Domain: normalizeDomain(verification.Domain), Identifier: strings.TrimSpace(verification.Identifier)}
+		sig := authentication.DKIMSignature{
+			Domain:     textutil.StorableText(normalizeDomain(verification.Domain), 253),
+			Identifier: textutil.StorableText(strings.TrimSpace(verification.Identifier), 512),
+		}
 		switch {
 		case verification.Err == nil:
 			sig.Result = authentication.ResultPass
@@ -128,39 +132,25 @@ func (e *Engine) checkDKIM(ctx context.Context, raw []byte) authentication.DKIM 
 	return out
 }
 
+// fromDomain returns the Author Domain in ASCII form.
 func fromDomain(raw []byte) (string, error) {
-	msg, err := stdmail.ReadMessage(bytes.NewReader(raw))
-	if err != nil {
+	header, _, err := domainmail.ReadMessage(raw)
+	if header == nil {
 		return "", fmt.Errorf("parse message for DMARC: %w", err)
 	}
-	fromFields := msg.Header["From"]
-	if len(fromFields) != 1 {
-		return "", fmt.Errorf("DMARC requires exactly one valid RFC5322 From field")
+	authors, err := domainmail.Authors(header)
+	if err != nil {
+		return "", err
 	}
-	addresses, err := stdmail.ParseAddressList(fromFields[0])
-	if err != nil || len(addresses) == 0 {
-		return "", fmt.Errorf("DMARC requires a valid RFC5322 From field")
+	domain := domainmail.AuthorDomain(authors)
+	if domain == "" {
+		return "", errors.New("RFC5322 From does not name one domain")
 	}
-	domains := make(map[string]struct{}, len(addresses))
-	for _, address := range addresses {
-		domain := senderDomain(address.Address)
-		if domain == "" {
-			return "", fmt.Errorf("RFC5322 From has no domain")
-		}
-		domain, err = idna.Lookup.ToASCII(domain)
-		if err != nil {
-			return "", fmt.Errorf("RFC5322 From domain is not a valid IDNA domain: %w", err)
-		}
-		domain = normalizeDomain(domain)
-		domains[domain] = struct{}{}
+	ascii, err := idna.Lookup.ToASCII(domain)
+	if err != nil {
+		return "", fmt.Errorf("RFC5322 From domain is not a valid IDNA domain: %w", err)
 	}
-	if len(domains) != 1 {
-		return "", fmt.Errorf("DMARC requires exactly one RFC5322 From domain")
-	}
-	for domain := range domains {
-		return domain, nil
-	}
-	return "", fmt.Errorf("RFC5322 From has no domain")
+	return normalizeDomain(ascii), nil
 }
 
 func mapSPFResult(result spf.Result) authentication.Result {
@@ -199,11 +189,7 @@ func safeReason(err error) string {
 	if err == nil {
 		return ""
 	}
-	s := strings.ReplaceAll(err.Error(), "\x00", "?")
-	if len(s) > 512 {
-		s = s[:512]
-	}
-	return s
+	return textutil.StorableText(err.Error(), 512)
 }
 
 func isTemporaryDNS(err error) bool {
