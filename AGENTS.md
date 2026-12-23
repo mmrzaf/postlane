@@ -14,4 +14,4 @@ Domain packages own stable concepts, application packages own use cases and port
 
 ## Pre-release
 
-Postlane 1.0.0 is live, but its mail is disposable: keep editing the `001` schema in place, with no shims, forward migrations or compatibility paths. Because migrations are checksum-verified, a release that edits `001` needs the production database reset (`deploy/README.md`), which only the owner triggers. Source and docs name no hosting providers or mirrors; those belong in deploy config. Branch flow: `develop`, releases via `/release`.
+Postlane 1.1.0 is live, but its mail is disposable: keep editing the `001` schema in place, with no shims, forward migrations or compatibility paths. Because migrations are checksum-verified, a release that edits `001` needs the production database reset (`deploy/README.md`), which only the owner triggers. Source and docs name no hosting providers or mirrors; those belong in deploy config. Branch flow: `develop`, releases via `/release`.
