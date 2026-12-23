@@ -89,7 +89,11 @@ Confirm scores/reasons and Inbox/Junk/reject/defer outcomes match policy. Tune o
 - a message from outside shows its sender check, and one in Spam lists the signals that put it there;
 - the downloaded `.eml` of a received message opens in another mail program;
 - a message written in webmail arrives with text and HTML forms, the signature and, when set, the brand line;
-- after sending, the notice links to the message and its delivery state.
+- after sending, the notice links to the message and its delivery state;
+- a message opened from a search returns to that search, and archiving it does too;
+- a reply written under a message appears in the conversation, and the full form keeps what was typed;
+- mail that arrives while a page is open is announced in the sidebar within a minute;
+- on a phone, the drawer opens and closes, a selection shows its actions at the bottom, and a newsletter needs no sideways scrolling.
 
 ## SMTP submission (only if enabled)
 
