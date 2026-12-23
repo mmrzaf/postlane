@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const ownedID = "550e8400-e29b-41d4-a716-446655440000"
@@ -51,6 +52,8 @@ func (r *fakeRepo) GetAttachment(context.Context, string, string) (Attachment, e
 func (r *fakeRepo) FolderCounts(context.Context, string) (FolderCounts, error) {
 	return FolderCounts{}, nil
 }
+func (r *fakeRepo) NewSince(context.Context, string, time.Time) (int, error) { return 0, nil }
+
 func (r *fakeRepo) SetRead(_ context.Context, _ string, ids []string, value bool) error {
 	r.ids, r.read = ids, &value
 	return nil
