@@ -2,6 +2,7 @@ package smtp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -11,8 +12,11 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"postlane/internal/application/inbound"
 )
 
 // startSession runs one server-side session on a pipe and returns the client
@@ -206,6 +210,33 @@ func TestCertificateFilesReloadAfterRenewal(t *testing.T) {
 	}
 }
 
+func TestExpiringCertificateIsLoggedOnceADay(t *testing.T) {
+	t.Parallel()
+	certFile, keyFile := writeTestCertificate(t)
+	var log bytes.Buffer
+	files, err := newCertificateFiles(certFile, keyFile, slog.New(slog.NewTextHandler(&log, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log.Reset()
+	expires := files.current.Leaf.NotAfter
+	notices := func(at time.Time) int {
+		files.now = func() time.Time { return at }
+		files.nextScan = time.Time{}
+		_, _ = files.certificate(nil)
+		return strings.Count(log.String(), "expires soon")
+	}
+	files.nextNotice = time.Time{}
+	for _, step := range []struct {
+		before time.Duration
+		want   int
+	}{{15 * 24 * time.Hour, 0}, {13 * 24 * time.Hour, 1}, {13*24*time.Hour - time.Hour, 1}, {11 * 24 * time.Hour, 2}} {
+		if got := notices(expires.Add(-step.before)); got != step.want {
+			t.Errorf("%s before the end: %d notices, want %d", step.before, got, step.want)
+		}
+	}
+}
+
 func TestBareLFIsRefusedWithAReplyBeforeClosing(t *testing.T) {
 	t.Parallel()
 	for name, input := range map[string]string{
@@ -234,4 +265,90 @@ func TestBareLFIsRefusedWithAReplyBeforeClosing(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOverlongCommandIsRefusedAndTheSessionContinues(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(t, &fakeHandler{})
+	conn, reader := startSession(t, server.handleConnection)
+	wantCode(t, reader, 220)
+	for _, length := range []int{600, 4094, 4095, 4096, 9000} {
+		writeAsync(t, conn, "NOOP "+strings.Repeat("x", length)+"\r\n")
+		wantCode(t, reader, 500)
+	}
+	writeLine(t, conn, "NOOP")
+	wantCode(t, reader, 250)
+}
+
+func TestSessionWithoutAMessageIsClosedAfterTooManyCommands(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(t, &fakeHandler{})
+	conn, reader := startSession(t, server.handleConnection)
+	wantCode(t, reader, 220)
+	for range server.cfg.MaxRecipients + spareCommands {
+		writeLine(t, conn, "NOOP")
+		wantCode(t, reader, 250)
+	}
+	writeLine(t, conn, "NOOP")
+	wantCode(t, reader, 421)
+}
+
+func TestShutdownTellsAnIdleClient(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(t, &fakeHandler{})
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); server.handleConnection(ctx, serverConn); _ = serverConn.Close() }()
+	reader := bufio.NewReader(clientConn)
+	wantCode(t, reader, 220)
+	stop()
+	wantCode(t, reader, 421)
+	<-done
+}
+
+// blockingHandler holds a message in Accept until released, and reports whether
+// its context was cancelled meanwhile.
+type blockingHandler struct {
+	fakeHandler
+	entered, release chan struct{}
+}
+
+func (h *blockingHandler) Accept(ctx context.Context, input inbound.AcceptInput) (inbound.AcceptResult, error) {
+	close(h.entered)
+	<-h.release
+	if err := ctx.Err(); err != nil {
+		return inbound.AcceptResult{}, err
+	}
+	return h.fakeHandler.Accept(ctx, input)
+}
+
+// A message being stored when the daemon stops must be confirmed: a sender that
+// gets no reply sends the message again.
+func TestShutdownConfirmsAMessageBeingStored(t *testing.T) {
+	t.Parallel()
+	handler := &blockingHandler{entered: make(chan struct{}), release: make(chan struct{})}
+	server := newTestServer(t, handler)
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); server.handleConnection(ctx, serverConn); _ = serverConn.Close() }()
+	reader := bufio.NewReader(clientConn)
+	wantCode(t, reader, 220)
+	for _, step := range []struct {
+		line string
+		code int
+	}{{"HELO sender.example", 250}, {"MAIL FROM:<a@example.net>", 250}, {"RCPT TO:<support@example.com>", 250}, {"DATA", 354}} {
+		writeLine(t, clientConn, step.line)
+		wantCode(t, reader, step.code)
+	}
+	writeAsync(t, clientConn, "Subject: x\r\n\r\nhello\r\n.\r\n")
+	<-handler.entered
+	stop()
+	close(handler.release)
+	wantCode(t, reader, 250)
+	wantCode(t, reader, 421)
+	<-done
 }

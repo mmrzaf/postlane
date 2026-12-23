@@ -101,11 +101,17 @@ func readData(reader *bufio.Reader, maxMessageBytes int64, maxLineBytes int, gro
 	return output.Bytes(), nil
 }
 
-// readLine returns a line without CRLF/LF. It drains the complete line even
-// when the configured limit is exceeded so the SMTP stream remains aligned.
+// readLine returns a line without its CRLF. It drains the complete line even
+// when the configured limit is exceeded, so the SMTP stream remains aligned.
+//
+// Commands and DATA lines are CRLF framed. Accepting a bare LF creates parser
+// differentials with downstream MTAs, the ingredient of SMTP smuggling, so it
+// fails the session instead of being normalized.
 func readLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	var line []byte
 	overLimit := false
+	// The CR may be the last byte of one fragment and the LF the next one.
+	var previous byte
 
 	for {
 		fragment, err := reader.ReadSlice('\n')
@@ -120,32 +126,21 @@ func readLine(reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 
 		switch {
 		case err == nil:
-			// SMTP commands and DATA lines are CRLF framed. Accepting bare LF
-			// creates parser differentials with downstream MTAs and has been a
-			// recurring ingredient in SMTP-smuggling attacks. Fail the session
-			// rather than normalizing an ambiguous wire representation.
-			if !bytes.HasSuffix(line, []byte("\r\n")) {
+			if len(fragment) > 1 {
+				previous = fragment[len(fragment)-2]
+			}
+			if previous != '\r' {
 				return nil, overLimit, errInvalidLineEnding
 			}
-			line = bytes.TrimSuffix(line, []byte("\r\n"))
-			return line, overLimit, nil
+			return bytes.TrimSuffix(line, []byte("\r\n")), overLimit, nil
 		case errors.Is(err, bufio.ErrBufferFull):
-			continue
-		case errors.Is(err, io.EOF) && len(fragment) > 0:
-			if overLimit {
-				return nil, true, io.ErrUnexpectedEOF
-			}
-			return trimLineEnding(line), false, io.ErrUnexpectedEOF
+			previous = fragment[len(fragment)-1]
+		case errors.Is(err, io.EOF) && (len(fragment) > 0 || previous != 0):
+			return nil, overLimit, io.ErrUnexpectedEOF
 		default:
 			return nil, overLimit, err
 		}
 	}
-}
-
-func trimLineEnding(line []byte) []byte {
-	line = bytes.TrimSuffix(line, []byte("\n"))
-	line = bytes.TrimSuffix(line, []byte("\r"))
-	return line
 }
 
 type smtpPath struct {

@@ -99,10 +99,24 @@ type transaction struct {
 	recipientSet    map[string]struct{}
 }
 
+const (
+	// shutdownGrace is how long a session may take to finish the message it is
+	// storing after the daemon was told to stop. A sender that never sees the
+	// reply to a stored message sends it again.
+	shutdownGrace = 15 * time.Second
+	// spareCommands is how many commands beyond a full recipient list a client
+	// may send without completing a message, before the session is closed. It
+	// keeps idle chatter from occupying the limited connection slots.
+	spareCommands = 100
+)
+
 // session is one SMTP connection.
 type session struct {
-	engine   *engine
+	engine *engine
+	// ctx bounds the work done for the client. It outlives stopping by at most
+	// shutdownGrace.
 	ctx      context.Context
+	stopping <-chan struct{}
 	conn     net.Conn
 	reader   *bufio.Reader
 	writer   *bufio.Writer
@@ -115,6 +129,8 @@ type session struct {
 	tlsActive bool
 	tlsInfo   inbound.TLSInfo
 	tx        transaction
+	// commands counts commands since the last accepted message.
+	commands int
 }
 
 func (e *engine) inc(name string) {
@@ -125,8 +141,23 @@ func (e *engine) inc(name string) {
 
 func (e *engine) handleConnection(ctx context.Context, conn net.Conn) {
 	e.inc("connections_total")
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	// Interrupt a read in progress on shutdown, so only a session that is busy
+	// storing a message holds it up.
+	defer context.AfterFunc(ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+		grace := time.NewTimer(shutdownGrace)
+		defer grace.Stop()
+		select {
+		case <-grace.C:
+			cancel()
+			_ = conn.Close()
+		case <-work.Done():
+		}
+	})()
 	s := &session{
-		engine: e, ctx: ctx, conn: conn,
+		engine: e, ctx: work, stopping: ctx.Done(), conn: conn,
 		reader:   bufio.NewReaderSize(conn, 4096),
 		writer:   bufio.NewWriterSize(conn, 4096),
 		logger:   e.logger.With("component", e.component, "remote", conn.RemoteAddr().String()),
@@ -146,10 +177,21 @@ func (e *engine) handleConnection(ctx context.Context, conn net.Conn) {
 	}
 	policy := e.newPolicy()
 	for {
+		// The deadline is set before looking at stopping: a shutdown that comes
+		// after the look replaces the deadline and interrupts the read.
 		if err := conn.SetReadDeadline(time.Now().Add(e.limits.idleTimeout)); err != nil {
 			return
 		}
+		if s.isStopping() {
+			s.refuseStopping()
+			return
+		}
 		cmd, err := readCommand(s.reader, e.limits.maxCommandBytes)
+		if s.commands++; s.commands > e.limits.maxRecipients+spareCommands {
+			e.inc("command_limit_total")
+			_ = s.final(421, "4.7.0 Too many commands without a message")
+			return
+		}
 		if err != nil {
 			if errors.Is(err, errLineTooLong) {
 				if s.send(500, "5.5.2 Command line too long") != nil {
@@ -157,8 +199,13 @@ func (e *engine) handleConnection(ctx context.Context, conn net.Conn) {
 				}
 				continue
 			}
-			if errors.Is(err, errInvalidLineEnding) {
+			switch {
+			case errors.Is(err, errInvalidLineEnding):
 				s.refuseBareLF()
+			case s.isStopping():
+				s.refuseStopping()
+			case isTimeout(err):
+				_ = s.final(421, "4.4.2 "+e.limits.hostname+" idle timeout, closing connection")
 			}
 			return
 		}
@@ -360,6 +407,10 @@ func (s *session) data(policy sessionPolicy, cmd command) bool {
 	if err := s.conn.SetReadDeadline(time.Now().Add(limits.dataTimeout)); err != nil {
 		return false
 	}
+	if s.isStopping() {
+		s.refuseStopping()
+		return false
+	}
 	raw, err := readData(s.reader, limits.maxMessageBytes, limits.maxDataLineBytes, lease.Grow)
 	if err != nil {
 		s.resetTransaction()
@@ -373,11 +424,18 @@ func (s *session) data(policy sessionPolicy, cmd command) bool {
 			return s.send(554, "5.6.0 Message contains an overlong line") == nil
 		case errors.Is(err, errInvalidLineEnding):
 			s.refuseBareLF()
+		case s.isStopping():
+			s.refuseStopping()
+		case isTimeout(err):
+			_ = s.final(421, "4.4.2 "+limits.hostname+" timeout while receiving the message")
 		}
 		return false
 	}
 	response, closeConn := policy.deliver(s, raw)
 	s.resetTransaction()
+	if response.code < 400 {
+		s.commands = 0
+	}
 	if closeConn {
 		_ = s.final(response.code, response.text)
 		return false
@@ -392,6 +450,26 @@ func (s *session) refuseBareLF() {
 	s.engine.inc("bare_lf_rejected_total")
 	s.logger.Info("SMTP session closed: bare LF line ending")
 	_ = s.final(521, "5.5.2 Bare LF received; SMTP lines must end with CRLF")
+}
+
+func (s *session) isStopping() bool {
+	select {
+	case <-s.stopping:
+		return true
+	default:
+		return false
+	}
+}
+
+// refuseStopping tells the client to come back, so it retries at once instead
+// of treating a dropped connection as an unknown outcome.
+func (s *session) refuseStopping() {
+	_ = s.final(421, "4.3.2 "+s.engine.limits.hostname+" shutting down, try again later")
+}
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func (s *session) resetTransaction() {
