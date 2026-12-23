@@ -12,7 +12,6 @@ import (
 	"postlane/internal/application/inboundpolicy"
 	"postlane/internal/application/mailtrace"
 	"postlane/internal/application/routing"
-	domainmail "postlane/internal/domain/mail"
 	"postlane/internal/domain/textutil"
 )
 
@@ -103,8 +102,7 @@ func (s *Service) Accept(ctx context.Context, input AcceptInput) (AcceptResult, 
 	parseErrorText := ""
 	if parseErr != nil {
 		parseErrorText = truncateError(parseErr, 2048)
-		parsed = domainmail.Parsed{}
-		s.logger.Warn("accepted message has unparseable MIME/RFC content", "error", parseErr, "remote_ip", input.Envelope.RemoteIP.String())
+		s.logger.Warn("accepted message is damaged", "error", parseErr, "remote_ip", input.Envelope.RemoteIP.String())
 	}
 
 	assessment, err := s.policy.Evaluate(ctx, inboundpolicy.Input{

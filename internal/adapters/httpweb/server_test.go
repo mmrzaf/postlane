@@ -163,6 +163,10 @@ func (r *webAuthRepo) DeleteExpiredSessions(context.Context, time.Time) error { 
 
 type webRecipientRouter struct{}
 
+func (webRecipientRouter) CheckRecipient(_ context.Context, address string) (string, error) {
+	return address, nil
+}
+
 func (webRecipientRouter) ResolveRecipient(_ context.Context, address string) (routing.ResolvedRecipient, error) {
 	return routing.ResolvedRecipient{}, routing.ErrRecipientNotFound
 }
@@ -180,7 +184,7 @@ func (webSubmissionRepo) AuthorizeSender(_ context.Context, accountID, address s
 }
 func (webSubmissionRepo) SetSenderName(context.Context, string, string, string) error { return nil }
 func (webSubmissionRepo) StoreOutbound(context.Context, submission.StoredMessage) (submission.SubmitResult, error) {
-	return submission.SubmitResult{MessageID: "message-out", TraceID: "trace-out", RecipientCount: 1}, nil
+	return submission.SubmitResult{MessageID: "message-out", SentCopyID: "44444444-4444-4444-8444-444444444444", TraceID: "trace-out", RecipientCount: 1}, nil
 }
 
 type webMessageBuilder struct{}
@@ -201,13 +205,26 @@ func (webMailboxRepo) ListMessages(_ context.Context, accountID string, opts mai
 	if accountID != "account-1" {
 		return mailbox.Page{}, mailbox.ErrMessageNotFound
 	}
-	return mailbox.Page{Messages: []mailbox.MessageSummary{{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", Correspondent: "Alice <alice@example.net>", Subject: "Hello", Preview: "Test message", Folder: opts.Folder, ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}}, Total: 1, Limit: opts.Limit, Offset: opts.Offset}, nil
+	return mailbox.Page{Messages: []mailbox.MessageSummary{{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", Correspondent: "Alice <alice@example.net>", Subject: "Hello", Preview: "Test message", Folder: listedFolder(opts.View), ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)},
+		{MailboxID: "22222222-2222-4222-8222-222222222222", MessageID: "message-2", Correspondent: "News <news@example.net>", Subject: strings.Repeat("A subject far too long for one line ", 6), Folder: listedFolder(opts.View), ReceivedAt: time.Date(2026, 8, 14, 11, 0, 0, 0, time.UTC), HasAttachment: true}}, Total: 2, Limit: opts.Limit, Offset: opts.Offset}, nil
 }
 func (webMailboxRepo) GetMessage(_ context.Context, accountID, mailboxID string) (mailbox.MessageDetail, error) {
 	if accountID != "account-1" || mailboxID != "11111111-1111-4111-8111-111111111111" {
 		return mailbox.MessageDetail{}, mailbox.ErrMessageNotFound
 	}
-	return mailbox.MessageDetail{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", From: "Alice <alice@example.net>", Subject: "Hello", TextBody: "Plain body", HTMLBody: webMessageHTML, Folder: mailbox.FolderInbox, EnvelopeRecipient: "support@example.com", ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}, nil
+	return mailbox.MessageDetail{MailboxID: "11111111-1111-4111-8111-111111111111", MessageID: "message-1", From: "Alice <alice@example.net>", Subject: "Hello", TextBody: "Plain body", HTMLBody: webMessageHTML, Folder: mailbox.FolderInbox, EnvelopeRecipient: "support@example.com", Check: &mailbox.SenderCheck{Domain: "example.net", SPF: "pass", DKIM: "pass", DMARC: "pass"}, Attachments: []mailbox.AttachmentMeta{{ID: "33333333-3333-4333-8333-333333333333", Filename: strings.Repeat("a long file name ", 8) + ".pdf", SizeBytes: 2048}}, ReceivedAt: time.Date(2026, 8, 14, 12, 0, 0, 0, time.UTC)}, nil
+}
+func listedFolder(view mailbox.View) mailbox.Folder {
+	if folder := view.Folder(); folder != "" {
+		return folder
+	}
+	return mailbox.FolderArchive
+}
+func (webMailboxRepo) Original(context.Context, string, string, int) ([]byte, error) {
+	return []byte("Received: from mx.example.net\r\nFrom: Alice <alice@example.net>\r\nSubject: <b>Hello</b>\r\nList-Unsubscribe: <mailto:leave@example.net?subject=leave>\r\n\r\nPlain body\r\n"), nil
+}
+func (webMailboxRepo) Correspondents(context.Context, string, int) ([]string, error) {
+	return []string{`"Doe, Jane" <jane@example.net>`}, nil
 }
 func (webMailboxRepo) GetAttachment(context.Context, string, string) (mailbox.Attachment, error) {
 	return mailbox.Attachment{}, mailbox.ErrAttachmentNotFound
@@ -265,7 +282,6 @@ func (r *webIdentityRepo) FindAccountByUsername(_ context.Context, username stri
 func (r *webIdentityRepo) SetAccountStatus(context.Context, string, domainidentity.Status) error {
 	return nil
 }
-func (r *webIdentityRepo) UpdatePasswordHash(context.Context, string, string) error { return nil }
 func (r *webIdentityRepo) UpdatePasswordHashAndRevokeSessions(context.Context, string, string) error {
 	return nil
 }
@@ -343,7 +359,13 @@ func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 
 func newWebTestServerBranded(t *testing.T, brand Brand) (*Server, http.Handler) {
 	t.Helper()
-	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Status: domainidentity.StatusActive}
+	return newWebTestServerFor(t, brand, domainidentity.RoleUser)
+}
+
+// newWebTestServerFor serves one account, alice, in the given role.
+func newWebTestServerFor(t *testing.T, brand Brand, role domainidentity.Role) (*Server, http.Handler) {
+	t.Helper()
+	account := domainidentity.Account{ID: "account-1", Username: "alice", DisplayName: "Alice", Role: role, Status: domainidentity.StatusActive}
 	authRepo := &webAuthRepo{credentials: domainidentity.Credentials{Account: account, PasswordHash: "hash:secret-password"}, sessions: map[string]appauth.SessionRecord{}}
 	authService, err := appauth.NewService(authRepo, authRepo, webPasswordVerifier{}, nil, 24*time.Hour)
 	if err != nil {
@@ -365,7 +387,7 @@ func newWebTestServerBranded(t *testing.T, brand Brand) (*Server, http.Handler) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	mfaService, err := appmfa.NewService(&webMFARepo{}, webMFAProtector{}, "Postlane")
+	mfaService, err := appmfa.NewService(&webMFARepo{}, webMFAProtector{}, credentialGate, "Postlane")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -374,7 +396,7 @@ func newWebTestServerBranded(t *testing.T, brand Brand) (*Server, http.Handler) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	diagnosticsService, err := appdiag.NewService(webDiagResolver{}, webTLSProbe{}, webDKIMInspector{}, appdiag.Options{Domain: "example.com", Hostname: "mail.example.com", DKIMSelector: "mail", DKIMPrivateKeyFile: "/test/dkim.pem", SMTPPort: 25, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true})
+	diagnosticsService, err := appdiag.NewService(webDiagResolver{}, webTLSProbe{}, webDKIMInspector{}, webRecipientRouter{}, appdiag.Options{Domain: "example.com", Hostname: "mail.example.com", DKIMSelector: "mail", DKIMPrivateKeyFile: "/test/dkim.pem", SMTPPort: 25, HTTPSHost: "mail.example.com", HTTPSPort: 443, HTTPSIsTLS: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,6 +426,17 @@ func TestClientIPTrustsOnlyConfiguredProxyAndWalksTrustedChain(t *testing.T) {
 	req.Header.Set("X-Forwarded-For", "198.51.100.99, 127.0.0.2")
 	if got := server.clientIP(req); got != "198.51.100.99" {
 		t.Fatalf("multi-proxy clientIP=%q", got)
+	}
+
+	// A proxy that adds its own header line leaves the client's in front.
+	req.Header["X-Forwarded-For"] = []string{"198.51.100.99", "203.0.113.7"}
+	if got := server.clientIP(req); got != "203.0.113.7" {
+		t.Fatalf("separate header lines: clientIP=%q", got)
+	}
+	// What the client wrote before an unreadable hop is not evidence.
+	req.Header.Set("X-Forwarded-For", "198.51.100.99, unknown, 127.0.0.2")
+	if got := server.clientIP(req); got != "127.0.0.2" {
+		t.Fatalf("beyond an unreadable hop: clientIP=%q", got)
 	}
 
 	req.RemoteAddr = "198.51.100.10:12345"
@@ -552,7 +585,7 @@ func TestReplyAddressPrefersReplyTo(t *testing.T) {
 		From:           "Sender <sender@example.net>",
 		EnvelopeSender: "bounce@example.net",
 	}
-	if got := replyAddress(message); got != "\"Help Desk\" <replies@example.net>" {
+	if got := replyAddress(message); got != "Help Desk <replies@example.net>" {
 		t.Fatalf("replyAddress()=%q", got)
 	}
 }
@@ -584,7 +617,7 @@ func TestPopulateReplyAllUsesReplyToAndExcludesOwnAddresses(t *testing.T) {
 	if data.From != "support@example.com" {
 		t.Fatalf("From=%q", data.From)
 	}
-	if data.To != "\"Team\" <reply@example.net>" {
+	if data.To != "Team <reply@example.net>" {
 		t.Fatalf("To=%q", data.To)
 	}
 	if data.CC != "other@example.net" {

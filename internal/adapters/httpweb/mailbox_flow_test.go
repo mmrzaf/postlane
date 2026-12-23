@@ -4,16 +4,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
+
+	domainidentity "postlane/internal/domain/identity"
 )
 
 const testMessageID = "11111111-1111-4111-8111-111111111111"
 
-// webClient is a signed-in browser for one test: it carries the session and
-// CSRF cookies and keeps the cookies the server sets, as a browser would.
+// webClient is a signed-in browser for one test: it carries the session
+// cookie and the form token and keeps the cookies the server sets, as a browser would.
 type webClient struct {
 	t       *testing.T
+	server  *Server
 	handler http.Handler
 	csrf    string
 	cookies map[string]*http.Cookie
@@ -21,14 +25,33 @@ type webClient struct {
 
 func signIn(t *testing.T) *webClient {
 	t.Helper()
-	_, handler := newWebTestServer(t)
-	c := &webClient{t: t, handler: handler, cookies: map[string]*http.Cookie{}}
+	return signInAs(t, domainidentity.RoleUser)
+}
+
+func signInAs(t *testing.T, role domainidentity.Role) *webClient {
+	t.Helper()
+	server, handler := newWebTestServerFor(t, testBrand, role)
+	server.cfg.AdminMFAOptional = true
+	c := &webClient{t: t, server: server, handler: handler, cookies: map[string]*http.Cookie{}}
 	c.get("/login")
 	c.csrf = c.cookies[csrfCookieName].Value
 	if response := c.post("/login", url.Values{"username": {"alice"}, "password": {"secret-password"}}); response.Code != http.StatusSeeOther {
 		t.Fatalf("login status=%d", response.Code)
 	}
+	c.csrf = formToken(t, c.get("/settings").Body.String())
 	return c
+}
+
+var formTokenPattern = regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
+
+// formToken reads the token a page puts in its forms.
+func formToken(t *testing.T, page string) string {
+	t.Helper()
+	match := formTokenPattern.FindStringSubmatch(page)
+	if match == nil {
+		t.Fatal("page has no form token")
+	}
+	return match[1]
 }
 
 func (c *webClient) do(req *http.Request) *httptest.ResponseRecorder {

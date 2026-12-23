@@ -12,7 +12,10 @@ import (
 // Brand is how an installation presents itself. The zero value is not usable;
 // the composition root fills the name and all four accent colours.
 type Brand struct {
-	Name                 string
+	Name string
+	// Named is set when the operator chose Name; only then does outgoing mail
+	// carry it.
+	Named                bool
 	LoginNotice          string
 	Accent               string
 	AccentForeground     string

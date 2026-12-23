@@ -16,6 +16,7 @@ import (
 
 	domaindelivery "postlane/internal/domain/delivery"
 	domainmail "postlane/internal/domain/mail"
+	"postlane/internal/domain/textutil"
 )
 
 type Builder struct {
@@ -91,17 +92,20 @@ func (b *Builder) Build(input domainmail.BuildInput) ([]byte, error) {
 		return nil, err
 	}
 
+	contentHeader, content, err := buildContent(input.TextBody, input.HTMLBody)
+	if err != nil {
+		return nil, err
+	}
 	if len(input.Attachments) == 0 {
-		if err := writeHeader(&out, "Content-Type", `text/plain; charset="utf-8"`); err != nil {
-			return nil, err
-		}
-		if err := writeHeader(&out, "Content-Transfer-Encoding", "quoted-printable"); err != nil {
-			return nil, err
+		for _, name := range contentHeaderNames {
+			if value := contentHeader.Get(name); value != "" {
+				if err := writeHeader(&out, name, value); err != nil {
+					return nil, err
+				}
+			}
 		}
 		out.WriteString("\r\n")
-		if err := writeQuotedPrintable(&out, input.TextBody); err != nil {
-			return nil, err
-		}
+		out.Write(content)
 		return ensureFinalCRLF(out.Bytes()), nil
 	}
 
@@ -112,21 +116,15 @@ func (b *Builder) Build(input domainmail.BuildInput) ([]byte, error) {
 	}
 	out.WriteString("\r\n")
 
-	textHeader := make(textproto.MIMEHeader)
-	textHeader.Set("Content-Type", `text/plain; charset="utf-8"`)
-	textHeader.Set("Content-Transfer-Encoding", "quoted-printable")
-	part, err := mw.CreatePart(textHeader)
+	part, err := mw.CreatePart(contentHeader)
 	if err != nil {
-		return nil, fmt.Errorf("create text mime part: %w", err)
+		return nil, fmt.Errorf("create body mime part: %w", err)
 	}
-	if err := writeQuotedPrintable(part, input.TextBody); err != nil {
+	if _, err := part.Write(content); err != nil {
 		return nil, err
 	}
 
 	for _, attachment := range input.Attachments {
-		if len(attachment.Content) == 0 {
-			continue
-		}
 		filename := sanitizeAttachmentFilename(attachment.Filename)
 		contentType := strings.TrimSpace(attachment.ContentType)
 		if _, _, err := stdmime.ParseMediaType(contentType); err != nil {
@@ -148,6 +146,40 @@ func (b *Builder) Build(input domainmail.BuildInput) ([]byte, error) {
 		return nil, fmt.Errorf("close multipart message: %w", err)
 	}
 	return ensureFinalCRLF(out.Bytes()), nil
+}
+
+var contentHeaderNames = []string{"Content-Type", "Content-Transfer-Encoding"}
+
+// buildContent encodes what the message says: plain text, or plain text and
+// its HTML form as alternatives, the preferred one last (RFC 2046 5.1.4).
+func buildContent(text, html string) (textproto.MIMEHeader, []byte, error) {
+	header := func(contentType string) textproto.MIMEHeader {
+		return textproto.MIMEHeader{
+			"Content-Type":              {contentType + `; charset="utf-8"`},
+			"Content-Transfer-Encoding": {"quoted-printable"},
+		}
+	}
+	var out bytes.Buffer
+	if html == "" {
+		if err := writeQuotedPrintable(&out, text); err != nil {
+			return nil, nil, err
+		}
+		return header("text/plain"), out.Bytes(), nil
+	}
+	alternatives := multipart.NewWriter(&out)
+	for _, form := range []struct{ contentType, body string }{{"text/plain", text}, {"text/html", html}} {
+		part, err := alternatives.CreatePart(header(form.contentType))
+		if err != nil {
+			return nil, nil, fmt.Errorf("create %s mime part: %w", form.contentType, err)
+		}
+		if err := writeQuotedPrintable(part, form.body); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err := alternatives.Close(); err != nil {
+		return nil, nil, fmt.Errorf("close alternative bodies: %w", err)
+	}
+	return textproto.MIMEHeader{"Content-Type": {`multipart/alternative; boundary="` + alternatives.Boundary() + `"`}}, out.Bytes(), nil
 }
 
 func (b *Builder) BuildFailure(input domaindelivery.BounceInput) (domaindelivery.BuiltBounce, error) {
@@ -292,10 +324,7 @@ func sanitizeAttachmentFilename(name string) string {
 	if name == "." || name == "" || name == "/" {
 		return "attachment"
 	}
-	if len(name) > 255 {
-		name = name[:255]
-	}
-	return name
+	return textutil.TruncateUTF8(name, 255)
 }
 
 func normalizeToLF(value string) string {

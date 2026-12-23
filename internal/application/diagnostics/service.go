@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"postlane/internal/application/routing"
 )
 
 type Options struct {
@@ -25,15 +27,16 @@ type Options struct {
 }
 
 type Service struct {
-	resolver Resolver
-	tls      TLSProbe
-	dkim     DKIMInspector
-	opts     Options
-	now      func() time.Time
+	resolver   Resolver
+	tls        TLSProbe
+	dkim       DKIMInspector
+	recipients Recipients
+	opts       Options
+	now        func() time.Time
 }
 
-func NewService(resolver Resolver, tls TLSProbe, dkim DKIMInspector, opts Options) (*Service, error) {
-	if resolver == nil || tls == nil || dkim == nil {
+func NewService(resolver Resolver, tls TLSProbe, dkim DKIMInspector, recipients Recipients, opts Options) (*Service, error) {
+	if resolver == nil || tls == nil || dkim == nil || recipients == nil {
 		return nil, errors.New("diagnostic dependencies are required")
 	}
 	opts.Domain = normalizeDomain(opts.Domain)
@@ -59,7 +62,7 @@ func NewService(resolver Resolver, tls TLSProbe, dkim DKIMInspector, opts Option
 	if opts.Timeout <= 0 {
 		opts.Timeout = 5 * time.Second
 	}
-	return &Service{resolver: resolver, tls: tls, dkim: dkim, opts: opts, now: func() time.Time { return time.Now().UTC() }}, nil
+	return &Service{resolver: resolver, tls: tls, dkim: dkim, recipients: recipients, opts: opts, now: func() time.Time { return time.Now().UTC() }}, nil
 }
 
 func (s *Service) Run(ctx context.Context) Report {
@@ -72,6 +75,7 @@ func (s *Service) Run(ctx context.Context) Report {
 		s.checkSPF,
 		s.checkDKIM,
 		s.checkDMARC,
+		s.checkPostmaster,
 		s.checkSMTP,
 	}
 	if s.opts.SubmissionEnabled {
@@ -98,7 +102,7 @@ func (s *Service) Run(ctx context.Context) Report {
 	for value := range out {
 		report.Checks = append(report.Checks, value.check)
 	}
-	order := map[string]int{"dns-address": 0, "dns-mx": 1, "dns-ptr": 2, "dns-spf": 3, "dns-dkim": 4, "dns-dmarc": 5, "smtp-tls": 6, "submission-tls": 7, "https-tls": 8}
+	order := map[string]int{"dns-address": 0, "dns-mx": 1, "dns-ptr": 2, "dns-spf": 3, "dns-dkim": 4, "dns-dmarc": 5, "postmaster": 6, "smtp-tls": 7, "submission-tls": 8, "https-tls": 9}
 	sort.SliceStable(report.Checks, func(i, j int) bool { return order[report.Checks[i].Key] < order[report.Checks[j].Key] })
 	return report
 }
@@ -247,13 +251,28 @@ func (s *Service) checkDMARC(ctx context.Context) Check {
 	})
 }
 
+func (s *Service) checkPostmaster(ctx context.Context) Check {
+	return s.timed("postmaster", "Postmaster address", func() (Status, string, string) {
+		address := "postmaster@" + s.opts.Domain
+		_, err := s.recipients.CheckRecipient(ctx, address)
+		switch {
+		case err == nil:
+			return StatusPass, address, "Other mail operators can reach you at the address RFC 5321 reserves for them."
+		case errors.Is(err, routing.ErrRecipientNotFound), errors.Is(err, routing.ErrRecipientDisabled), errors.Is(err, routing.ErrRecipientUnavailable):
+			return StatusWarn, address + " does not accept mail", "Every mail domain must accept this address (RFC 5321). Add it under Addresses and deliver it to an account somebody reads."
+		default:
+			return StatusFail, "cannot look up the postmaster address", errorDetail(err)
+		}
+	})
+}
+
 func (s *Service) checkSMTP(ctx context.Context) Check {
 	return s.timed("smtp-tls", "SMTP STARTTLS", func() (Status, string, string) {
 		info, err := s.tls.ProbeSMTP(ctx, s.opts.Hostname, s.opts.SMTPPort)
 		if err != nil {
 			return StatusFail, "SMTP STARTTLS probe failed", errorDetail(err)
 		}
-		return StatusPass, tlsSummary(info), "The configured public SMTP endpoint negotiated verified TLS."
+		return s.tlsVerdict(info, "The configured public SMTP endpoint negotiated verified TLS.")
 	})
 }
 
@@ -263,7 +282,7 @@ func (s *Service) checkSubmission(ctx context.Context) Check {
 		if err != nil {
 			return StatusFail, "submission STARTTLS probe failed", errorDetail(err)
 		}
-		return StatusPass, tlsSummary(info), "The configured submission endpoint negotiated verified TLS."
+		return s.tlsVerdict(info, "The configured submission endpoint negotiated verified TLS.")
 	})
 }
 
@@ -276,8 +295,18 @@ func (s *Service) checkHTTPS(ctx context.Context) Check {
 		if err != nil {
 			return StatusFail, "HTTPS TLS probe failed", errorDetail(err)
 		}
-		return StatusPass, tlsSummary(info), "The configured public webmail endpoint presents a valid TLS certificate."
+		return s.tlsVerdict(info, "The configured public webmail endpoint presents a valid TLS certificate.")
 	})
+}
+
+// certificateNotice is how close to its end a certificate counts as not renewed.
+const certificateNotice = 14 * 24 * time.Hour
+
+func (s *Service) tlsVerdict(info TLSInfo, detail string) (Status, string, string) {
+	if !info.NotAfter.IsZero() && info.NotAfter.Sub(s.now()) < certificateNotice {
+		return StatusWarn, tlsSummary(info), "The certificate ends soon. Check that it is being renewed and that the new files reach this server."
+	}
+	return StatusPass, tlsSummary(info), detail
 }
 
 func tlsSummary(info TLSInfo) string {

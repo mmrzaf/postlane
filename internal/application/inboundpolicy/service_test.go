@@ -26,6 +26,7 @@ func ordinaryParsed() domainmail.Parsed {
 	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
 	return domainmail.Parsed{
 		InternetMessageID: "<message@sender.example>",
+		Authors:           []domainmail.Mailbox{{Name: "Sender", Address: "sender@sender.example"}},
 		FromHeader:        "Sender <sender@sender.example>",
 		Date:              &now,
 		TextBody:          "hello",

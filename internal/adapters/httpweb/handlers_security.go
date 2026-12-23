@@ -3,9 +3,8 @@ package httpweb
 import (
 	"errors"
 	"net/http"
-	"strings"
-
 	"slices"
+	"strings"
 
 	appauth "postlane/internal/application/auth"
 	appidentity "postlane/internal/application/identity"
@@ -19,6 +18,7 @@ type settingsPageData struct {
 	// Profile holds the account's preferences, or what was just submitted when
 	// it was refused, so nothing typed is lost.
 	Profile          appidentity.Preferences
+	BrandLine        string // what outgoing mail adds under the signature
 	Senders          []submission.SenderIdentity
 	ZoneSuggestions  []string
 	DefaultZone      string
@@ -33,13 +33,13 @@ type settingsPageData struct {
 	MFARecoveryCodes []string
 	Error            string
 	Notice           string
+	Required         string // what the account still has to do before it may continue
 }
 
-// loadSettingsPage gathers everything the settings page shows. It takes the
-// writer because a first visit sets the CSRF cookie.
-func (s *Server) loadSettingsPage(w http.ResponseWriter, r *http.Request) (settingsPageData, error) {
+// loadSettingsPage gathers everything the settings page shows.
+func (s *Server) loadSettingsPage(r *http.Request) (settingsPageData, error) {
 	session := sessionFromContext(r.Context())
-	page, err := s.pageChrome(w, r, "Settings", "")
+	page, err := s.pageChrome(r, "Settings", "")
 	if err != nil {
 		return settingsPageData{}, err
 	}
@@ -60,7 +60,8 @@ func (s *Server) loadSettingsPage(w http.ResponseWriter, r *http.Request) (setti
 		return settingsPageData{}, err
 	}
 	return settingsPageData{
-		chrome: page,
+		chrome:    page,
+		BrandLine: s.brandLine(),
 		Profile: appidentity.Preferences{
 			DisplayName: session.Account.DisplayName, TimeZone: session.Account.TimeZone, Signature: session.Account.Signature,
 		},
@@ -72,10 +73,10 @@ func (s *Server) loadSettingsPage(w http.ResponseWriter, r *http.Request) (setti
 }
 
 func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
-	data, err := s.loadSettingsPage(w, r)
+	data, err := s.loadSettingsPage(r)
 	if err != nil {
 		s.logger.Error("prepare settings page", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	switch {
@@ -86,7 +87,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Query().Get("mfa_disabled") == "1":
 		data.Notice = "Two-factor authentication disabled."
 	case r.URL.Query().Get("mfa_required") == "1":
-		data.Notice = "Administrators must enable two-factor authentication before using administration tools."
+		data.Required = "Administrators must enable two-factor authentication before using administration tools."
 	}
 	s.render(w, http.StatusOK, "settings", data)
 }
@@ -102,10 +103,10 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	addresses, names := r.Form["sender_address"], r.Form["sender_name"]
 	refuse := func(message string) {
-		data, err := s.loadSettingsPage(w, r)
+		data, err := s.loadSettingsPage(r)
 		if err != nil {
 			s.logger.Error("prepare settings page", "error", err)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			s.errorPage(w, r, http.StatusInternalServerError, "")
 			return
 		}
 		data.Profile, data.Error = profile, message
@@ -117,7 +118,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusBadRequest, "settings", data)
 	}
 	if len(addresses) != len(names) || len(addresses) > maxSenderAddresses {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, "")
 		return
 	}
 	// Check every part before saving any, so a refusal leaves nothing half saved.
@@ -137,7 +138,7 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 			refuse("Keep the signature to 2000 characters of plain text.")
 		default:
 			s.logger.Error("update preferences", "error", err, "account_id", session.Account.ID)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			s.errorPage(w, r, http.StatusInternalServerError, "")
 		}
 		return
 	}
@@ -147,10 +148,10 @@ func (s *Server) handleProfile(w http.ResponseWriter, r *http.Request) {
 			case errors.Is(err, domainidentity.ErrInvalidSenderName):
 				refuse("Keep each sender name to 200 characters on one line.")
 			case errors.Is(err, submission.ErrUnauthorizedSender):
-				http.Error(w, "invalid request", http.StatusBadRequest)
+				s.errorPage(w, r, http.StatusBadRequest, "")
 			default:
 				s.logger.Error("update sender name", "error", err, "account_id", session.Account.ID)
-				http.Error(w, "internal server error", http.StatusInternalServerError)
+				s.errorPage(w, r, http.StatusInternalServerError, "")
 			}
 			return
 		}
@@ -182,14 +183,13 @@ var zoneSuggestions = []string{
 
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	current := r.Form.Get("current_password")
 	newPassword := r.Form.Get("new_password")
 	confirm := r.Form.Get("confirm_password")
 
-	data, dataErr := s.loadSettingsPage(w, r)
+	data, dataErr := s.loadSettingsPage(r)
 	if dataErr != nil {
 		s.logger.Error("prepare password change page", "error", dataErr)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	if newPassword != confirm {
@@ -197,44 +197,9 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusBadRequest, "settings", data)
 		return
 	}
-	clientIP := s.clientIP(r)
-	sourceKey := clientIP
-	credentialKey := sourceKey + "|" + strings.ToLower(session.Account.Username)
-	if err := s.credentials.Allow(sourceKey, credentialKey); err != nil {
-		s.metric("password_verify_rate_limited_total")
-		data.Error = "Too many password verification attempts. Try again later."
-		s.render(w, http.StatusTooManyRequests, "settings", data)
+	if !s.verifyOwner(w, r, &data, false) {
 		return
 	}
-	account, _, err := s.auth.Authenticate(r.Context(), session.Account.Username, current)
-	if err != nil {
-		if errors.Is(err, appauth.ErrAuthenticationBusy) {
-			w.Header().Set("Retry-After", "5")
-			data.Error = "Password verification is temporarily busy. Try again in a few seconds."
-			s.render(w, http.StatusServiceUnavailable, "settings", data)
-			return
-		}
-		if errors.Is(err, appauth.ErrInvalidCredentials) {
-			s.metric("password_verify_failure_total")
-			blocked := s.credentials.RecordFailure(credentialKey)
-			if blocked {
-				data.Error = "Too many password verification attempts. Try again later."
-				s.render(w, http.StatusTooManyRequests, "settings", data)
-				return
-			}
-			data.Error = "Current password is incorrect."
-			s.render(w, http.StatusUnauthorized, "settings", data)
-			return
-		}
-		s.logger.Error("verify current password", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if account.ID != session.Account.ID {
-		http.Error(w, "account changed during password update", http.StatusConflict)
-		return
-	}
-	s.credentials.RecordSuccess(credentialKey)
 	if err := s.identity.SetPassword(r.Context(), session.Account.Username, newPassword); err != nil {
 		if errors.Is(err, domainidentity.ErrInvalidPassword) {
 			data.Error = "Use a password between 12 and 1024 characters."
@@ -248,7 +213,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logger.Error("change password", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	s.clearSessionCookie(w)
@@ -260,7 +225,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 	sessionID := strings.TrimSpace(r.PathValue("id"))
 	if err := s.auth.RevokeAccountSession(r.Context(), session.Account.ID, sessionID); err != nil && !errors.Is(err, appauth.ErrInvalidSession) {
 		s.logger.Error("revoke session", "error", err, "account_id", session.Account.ID, "session_id", sessionID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	if sessionID == session.ID {
@@ -275,7 +240,7 @@ func (s *Server) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request)
 	session := sessionFromContext(r.Context())
 	if err := s.auth.RevokeAccountSessions(r.Context(), session.Account.ID); err != nil {
 		s.logger.Error("revoke all sessions", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	s.clearSessionCookie(w)
@@ -284,10 +249,10 @@ func (s *Server) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleMFASetup(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	data, err := s.loadSettingsPage(w, r)
+	data, err := s.loadSettingsPage(r)
 	if err != nil {
 		s.logger.Error("prepare MFA setup page", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	if data.MFAEnabled {
@@ -295,7 +260,7 @@ func (s *Server) handleMFASetup(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusConflict, "settings", data)
 		return
 	}
-	if !s.verifySecurityPassword(w, r, &data, r.Form.Get("current_password")) {
+	if !s.verifyOwner(w, r, &data, false) {
 		return
 	}
 	setup, err := s.mfa.BeginSetup(r.Context(), session.Account.ID, session.Account.Username+"@"+s.cfg.Domain)
@@ -306,7 +271,7 @@ func (s *Server) handleMFASetup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logger.Error("begin MFA setup", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	data.MFASetup = &setup
@@ -316,10 +281,10 @@ func (s *Server) handleMFASetup(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	data, err := s.loadSettingsPage(w, r)
+	data, err := s.loadSettingsPage(r)
 	if err != nil {
 		s.logger.Error("prepare MFA confirmation page", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	if data.MFAEnabled {
@@ -350,7 +315,7 @@ func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.logger.Error("confirm MFA setup", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	data.MFAEnabled = true
@@ -366,10 +331,10 @@ func (s *Server) handleMFAConfirm(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	data, err := s.loadSettingsPage(w, r)
+	data, err := s.loadSettingsPage(r)
 	if err != nil {
 		s.logger.Error("prepare MFA disable page", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	if !data.MFAEnabled {
@@ -377,23 +342,12 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusBadRequest, "settings", data)
 		return
 	}
-	if !s.verifySecurityPassword(w, r, &data, r.Form.Get("current_password")) {
-		return
-	}
-	ok, err := s.mfa.Verify(r.Context(), session.Account.ID, r.Form.Get("code"))
-	if err != nil {
-		s.logger.Error("verify MFA before disable", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if !ok {
-		data.Error = "Authenticator or recovery code is not valid."
-		s.render(w, http.StatusUnauthorized, "settings", data)
+	if !s.verifyOwner(w, r, &data, true) {
 		return
 	}
 	if err := s.mfa.Disable(r.Context(), session.Account.ID); err != nil {
 		s.logger.Error("disable MFA", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	s.clearSessionCookie(w)
@@ -402,10 +356,10 @@ func (s *Server) handleMFADisable(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleMFARecoveryRegenerate(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	data, err := s.loadSettingsPage(w, r)
+	data, err := s.loadSettingsPage(r)
 	if err != nil {
 		s.logger.Error("prepare recovery regenerate page", "error", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	if !data.MFAEnabled {
@@ -413,24 +367,13 @@ func (s *Server) handleMFARecoveryRegenerate(w http.ResponseWriter, r *http.Requ
 		s.render(w, http.StatusBadRequest, "settings", data)
 		return
 	}
-	if !s.verifySecurityPassword(w, r, &data, r.Form.Get("current_password")) {
-		return
-	}
-	ok, err := s.mfa.Verify(r.Context(), session.Account.ID, r.Form.Get("code"))
-	if err != nil {
-		s.logger.Error("verify MFA before recovery regenerate", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
-		return
-	}
-	if !ok {
-		data.Error = "Authenticator or recovery code is not valid."
-		s.render(w, http.StatusUnauthorized, "settings", data)
+	if !s.verifyOwner(w, r, &data, true) {
 		return
 	}
 	codes, err := s.mfa.RegenerateRecoveryCodes(r.Context(), session.Account.ID)
 	if err != nil {
 		s.logger.Error("regenerate recovery codes", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	data.MFARecoveryLeft = len(codes)
@@ -439,43 +382,65 @@ func (s *Server) handleMFARecoveryRegenerate(w http.ResponseWriter, r *http.Requ
 	s.render(w, http.StatusOK, "settings", data)
 }
 
-func (s *Server) verifySecurityPassword(w http.ResponseWriter, r *http.Request, data *settingsPageData, password string) bool {
+// verifyOwner checks the current password, and with needCode also a second
+// factor, before a security change. A wrong password or code counts toward the
+// same limit as failed sign-ins. When it returns false the response is written.
+func (s *Server) verifyOwner(w http.ResponseWriter, r *http.Request, data *settingsPageData, needCode bool) bool {
 	session := sessionFromContext(r.Context())
-	clientIP := s.clientIP(r)
-	credentialKey := clientIP + "|" + strings.ToLower(session.Account.Username)
-	if err := s.credentials.Allow(clientIP, credentialKey); err != nil {
-		s.metric("password_verify_rate_limited_total")
-		data.Error = "Too many password verification attempts. Try again later."
-		s.render(w, http.StatusTooManyRequests, "settings", *data)
+	refuse := func(status int, message string) bool {
+		data.Error = message
+		s.render(w, status, "settings", *data)
 		return false
 	}
-	account, _, err := s.auth.Authenticate(r.Context(), session.Account.Username, password)
-	if err != nil {
-		if errors.Is(err, appauth.ErrAuthenticationBusy) {
-			w.Header().Set("Retry-After", "5")
-			data.Error = "Password verification is temporarily busy. Try again in a few seconds."
-			s.render(w, http.StatusServiceUnavailable, "settings", *data)
-			return false
-		}
-		if errors.Is(err, appauth.ErrInvalidCredentials) {
-			s.metric("password_verify_failure_total")
-			blocked := s.credentials.RecordFailure(credentialKey)
-			if blocked {
-				data.Error = "Too many password verification attempts. Try again later."
-				s.render(w, http.StatusTooManyRequests, "settings", *data)
-				return false
-			}
-			data.Error = "Current password is incorrect."
-			s.render(w, http.StatusUnauthorized, "settings", *data)
-			return false
-		}
-		s.logger.Error("verify current password", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+	fail := func(what string, err error) bool {
+		s.logger.Error(what, "error", err, "account_id", session.Account.ID)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return false
+	}
+	const tooMany = "Too many password verification attempts. Try again later."
+
+	clientKey := s.clientKey(r)
+	credentialKey := clientKey + "|" + strings.ToLower(session.Account.Username)
+	if err := s.credentials.Allow(clientKey, credentialKey); err != nil {
+		s.metric("password_verify_rate_limited_total")
+		return refuse(http.StatusTooManyRequests, tooMany)
+	}
+	wrong := func(message string) bool {
+		s.metric("password_verify_failure_total")
+		s.logger.Warn("security change refused", "account", session.Account.Username, "remote_ip", s.clientIP(r), "reason", message)
+		if s.credentials.RecordFailure(credentialKey) {
+			return refuse(http.StatusTooManyRequests, tooMany)
+		}
+		return refuse(http.StatusUnauthorized, message)
+	}
+
+	account, _, err := s.auth.Authenticate(r.Context(), session.Account.Username, r.Form.Get("current_password"))
+	switch {
+	case err == nil:
+	case errors.Is(err, appauth.ErrAuthenticationBusy):
+		w.Header().Set("Retry-After", "5")
+		return refuse(http.StatusServiceUnavailable, "Password verification is temporarily busy. Try again in a few seconds.")
+	case errors.Is(err, appauth.ErrInvalidCredentials):
+		return wrong("Current password is incorrect.")
+	default:
+		return fail("verify current password", err)
 	}
 	if account.ID != session.Account.ID {
-		http.Error(w, "account changed during security update", http.StatusConflict)
+		s.errorPage(w, r, http.StatusConflict, "")
 		return false
+	}
+	if needCode {
+		ok, err := s.mfa.Verify(r.Context(), session.Account.ID, "settings", r.Form.Get("code"))
+		if errors.Is(err, appmfa.ErrTooManyCodes) {
+			s.logger.Warn("security change blocked after wrong authenticator codes", "account", session.Account.Username, "remote_ip", s.clientIP(r))
+			return refuse(http.StatusTooManyRequests, "Too many wrong authenticator codes. Try again in an hour.")
+		}
+		if err != nil {
+			return fail("verify second factor", err)
+		}
+		if !ok {
+			return wrong("Authenticator or recovery code is not valid.")
+		}
 	}
 	s.credentials.RecordSuccess(credentialKey)
 	return true

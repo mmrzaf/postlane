@@ -2,7 +2,9 @@ package httpweb
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
@@ -10,22 +12,52 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"time"
 
+	"postlane/internal/application/abuse"
 	appauth "postlane/internal/application/auth"
 )
 
 const (
 	sessionCookieName = "__Host-postlane_session"
-	csrfCookieName    = "__Host-postlane_csrf"
+	// csrfCookieName protects only the login form; signed-in forms use a token
+	// derived from the session.
+	csrfCookieName = "__Host-postlane_csrf"
 )
 
-type sessionContextKey struct{}
+type (
+	sessionContextKey   struct{}
+	csrfContextKey      struct{}
+	staleFormContextKey struct{}
+)
 
 func sessionFromContext(ctx context.Context) appauth.SessionRecord {
 	value, _ := ctx.Value(sessionContextKey{}).(appauth.SessionRecord)
 	return value
+}
+
+// csrfFromContext is the token every form of the signed-in request carries.
+func csrfFromContext(ctx context.Context) string {
+	value, _ := ctx.Value(csrfContextKey{}).(string)
+	return value
+}
+
+// staleForm reports a form that was opened under an earlier sign-in. Its action
+// must not run, but what the user typed can be shown again.
+func staleForm(ctx context.Context) bool {
+	value, _ := ctx.Value(staleFormContextKey{}).(bool)
+	return value
+}
+
+// sessionCSRF derives the form token from the session, so it needs no cookie of
+// its own that could expire or be replaced while a form is open. The session
+// token cannot be recovered from it.
+func sessionCSRF(sessionToken string) string {
+	mac := hmac.New(sha256.New, []byte(sessionToken))
+	mac.Write([]byte("postlane form token"))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func (s *Server) requireSession(next http.Handler) http.Handler {
@@ -36,16 +68,31 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 			return
 		}
 		session, err := s.auth.Session(r.Context(), cookie.Value)
-		if err != nil {
+		if errors.Is(err, appauth.ErrInvalidSession) {
 			s.clearSessionCookie(w)
 			s.redirectLogin(w, r)
 			return
 		}
-		s.ensureCSRFCookie(w, r)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionContextKey{}, session)))
+		if err != nil {
+			// The session may well be valid: a database outage must not sign
+			// everybody out.
+			s.sessionUnavailable(w, r, err)
+			return
+		}
+		ctx := context.WithValue(r.Context(), sessionContextKey{}, session)
+		ctx = context.WithValue(ctx, csrfContextKey{}, sessionCSRF(cookie.Value))
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
+func (s *Server) sessionUnavailable(w http.ResponseWriter, r *http.Request, err error) {
+	s.logger.Error("look up session", "error", err)
+	w.Header().Set("Retry-After", "5")
+	s.errorPage(w, r, http.StatusServiceUnavailable, "")
+}
+
+// csrf admits only requests from Postlane's own forms: the token of the session,
+// or before sign-in the token in the login cookie.
 func (s *Server) csrf(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limit := int64(1 << 20)
@@ -55,12 +102,17 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if !s.sameOrigin(r) {
-			http.Error(w, "cross-site request rejected", http.StatusForbidden)
+			s.errorPage(w, r, http.StatusForbidden, "The request came from another site, so nothing was done.")
 			return
 		}
-		cookie, err := r.Cookie(csrfCookieName)
-		if err != nil || cookie.Value == "" {
-			http.Error(w, "invalid csrf token", http.StatusForbidden)
+		expected := csrfFromContext(r.Context())
+		if expected == "" {
+			if cookie, err := r.Cookie(csrfCookieName); err == nil {
+				expected = cookie.Value
+			}
+		}
+		if expected == "" {
+			s.errorPage(w, r, http.StatusForbidden, expiredForm)
 			return
 		}
 		var parseErr error
@@ -70,15 +122,21 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 			parseErr = r.ParseForm()
 		}
 		if parseErr != nil {
-			http.Error(w, "invalid or oversized request", http.StatusBadRequest)
+			s.errorPage(w, r, http.StatusBadRequest, "The form could not be read, or it is larger than this server accepts.")
 			return
 		}
 		token := r.Form.Get("csrf_token")
 		if token == "" {
 			token = r.Header.Get("X-CSRF-Token")
 		}
-		if len(token) != len(cookie.Value) || subtle.ConstantTimeCompare([]byte(token), []byte(cookie.Value)) != 1 {
-			http.Error(w, "invalid csrf token", http.StatusForbidden)
+		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) != 1 {
+			if r.URL.Path == "/compose" && r.Header.Get("Origin") != "" {
+				// Same origin, checked above: the user signed in again while
+				// this message was open. Give it back instead of losing it.
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), staleFormContextKey{}, true)))
+				return
+			}
+			s.errorPage(w, r, http.StatusForbidden, expiredForm)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -101,7 +159,8 @@ func (s *Server) sameOrigin(r *http.Request) bool {
 	return strings.EqualFold(actual.Scheme, expected.Scheme) && strings.EqualFold(actual.Host, expected.Host)
 }
 
-func (s *Server) ensureCSRFCookie(w http.ResponseWriter, r *http.Request) string {
+// loginCSRF returns the login form's token and sets its cookie when needed.
+func (s *Server) loginCSRF(w http.ResponseWriter, r *http.Request) string {
 	if cookie, err := r.Cookie(csrfCookieName); err == nil && validOpaqueToken(cookie.Value) {
 		return cookie.Value
 	}
@@ -126,9 +185,12 @@ func validOpaqueToken(value string) bool {
 }
 
 func (s *Server) redirectLogin(w http.ResponseWriter, r *http.Request) {
-	next := r.URL.RequestURI()
-	if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") {
-		next = "/mail/inbox"
+	next := "/mail/inbox"
+	// Only a page can be returned to; the URL of a form action cannot be opened.
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		next = safeRelative(r.URL.RequestURI(), next)
+	} else if r.URL.Path == "/compose" {
+		next = "/compose"
 	}
 	http.Redirect(w, r, "/login?next="+url.QueryEscape(next), http.StatusSeeOther)
 }
@@ -146,7 +208,7 @@ func (s *Server) clearSessionCookie(w http.ResponseWriter) {
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self' data:; script-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; img-src 'self' data:; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-src 'self'; frame-ancestors 'none'")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
@@ -199,12 +261,25 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				s.logger.Error("http handler panic", "panic", recovered, "method", r.Method, "path", r.URL.Path)
-				http.Error(w, "internal server error", http.StatusInternalServerError)
+				if recovered == http.ErrAbortHandler {
+					panic(recovered)
+				}
+				s.logger.Error("http handler panic", "panic", recovered, "method", r.Method, "path", r.URL.Path, "stack", string(debug.Stack()))
+				s.errorPage(w, r, http.StatusInternalServerError, "")
 			}
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// clientKey identifies the client for rate limits; clientIP is what a session
+// records and shows.
+func (s *Server) clientKey(r *http.Request) string {
+	client := s.clientIP(r)
+	if key := abuse.SourceKey(net.ParseIP(client)); key != "" {
+		return key
+	}
+	return client
 }
 
 func (s *Server) clientIP(r *http.Request) string {
@@ -213,36 +288,27 @@ func (s *Server) clientIP(r *http.Request) string {
 	if err != nil {
 		return peer
 	}
-	peerAddr = peerAddr.Unmap()
-	trusted := false
-	for _, prefix := range s.cfg.TrustedProxyCIDRs {
-		if prefix.Contains(peerAddr) {
-			trusted = true
+	client := peerAddr.Unmap()
+	if !trustedByAnyPrefix(client, s.cfg.TrustedProxyCIDRs) {
+		return client.String()
+	}
+
+	// Walk the proxy chain from the immediate peer toward the client. The first
+	// hop that is not a trusted proxy is the client. A proxy may add its own
+	// header line instead of extending the last one, so all lines count, and
+	// whatever lies beyond an unreadable hop is the client's own claim.
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0; i-- {
+		addr, err := netip.ParseAddr(strings.TrimSpace(hops[i]))
+		if err != nil {
+			break
+		}
+		client = addr.Unmap()
+		if !trustedByAnyPrefix(client, s.cfg.TrustedProxyCIDRs) {
 			break
 		}
 	}
-	if !trusted {
-		return peerAddr.String()
-	}
-
-	// Walk the proxy chain from the immediate peer toward the client. Every
-	// trusted proxy is skipped; the first untrusted valid hop is the client
-	// identity we can safely use for authentication throttling. This supports
-	// multiple explicitly trusted proxies without trusting a client-supplied
-	// left-most value.
-	parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	for i := len(parts) - 1; i >= 0; i-- {
-		addr, err := netip.ParseAddr(strings.TrimSpace(parts[i]))
-		if err != nil {
-			continue
-		}
-		addr = addr.Unmap()
-		if trustedByAnyPrefix(addr, s.cfg.TrustedProxyCIDRs) {
-			continue
-		}
-		return addr.String()
-	}
-	return peerAddr.String()
+	return client.String()
 }
 
 func trustedByAnyPrefix(addr netip.Addr, prefixes []netip.Prefix) bool {
@@ -255,23 +321,18 @@ func trustedByAnyPrefix(addr netip.Addr, prefixes []netip.Prefix) bool {
 }
 
 func remoteAddress(value string) string {
-	host, _, err := netSplitHostPort(value)
+	host, _, err := net.SplitHostPort(value)
 	if err == nil {
 		return host
 	}
 	return strings.TrimSpace(value)
 }
 
-var netSplitHostPort = func(value string) (string, string, error) {
-	host, port, err := net.SplitHostPort(value)
-	return host, port, err
-}
-
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		session := sessionFromContext(r.Context())
 		if session.Account.Role != "admin" {
-			http.Error(w, "administrator access required", http.StatusForbidden)
+			s.errorPage(w, r, http.StatusForbidden, "Only administrators can open this page.")
 			return
 		}
 		if s.cfg.AdminMFAOptional {
@@ -281,7 +342,7 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		enabled, err := s.mfa.Enabled(r.Context(), session.Account.ID)
 		if err != nil {
 			s.logger.Error("check administrator MFA", "error", err, "account_id", session.Account.ID)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			s.errorPage(w, r, http.StatusInternalServerError, "")
 			return
 		}
 		if !enabled {

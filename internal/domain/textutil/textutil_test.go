@@ -29,3 +29,17 @@ func TestStorableTextRepairsRemoteInput(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeHeaderReadsUnencoded8BitText(t *testing.T) {
+	t.Parallel()
+	for raw, want := range map[string]string{
+		"Factura n\xba 7":                    "Factura nº 7",
+		"Grüße":                              "Grüße",
+		"=?iso-8859-1?Q?Caf=E9?= de Ni\xf1o": "Café de Niño",
+		"":                                   "",
+	} {
+		if got := DecodeHeader(raw); got != want {
+			t.Errorf("DecodeHeader(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

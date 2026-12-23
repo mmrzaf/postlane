@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -29,6 +30,8 @@ func transientAcceptError(err error) bool {
 
 type connectionHandler func(context.Context, net.Conn)
 
+// serveConnections accepts until ctx ends, then waits for the open sessions.
+// The handler ends its session by itself once ctx is done.
 func serveConnections(ctx context.Context, listener net.Listener, maxConnections int, logger *slog.Logger, overloadReply string, handle connectionHandler) error {
 	if listener == nil {
 		return errors.New("SMTP listener is required")
@@ -38,7 +41,6 @@ func serveConnections(ctx context.Context, listener net.Listener, maxConnections
 	}
 
 	var wg sync.WaitGroup
-	var active sync.Map
 	semaphore := make(chan struct{}, maxConnections)
 	shutdownDone := make(chan struct{})
 
@@ -46,10 +48,6 @@ func serveConnections(ctx context.Context, listener net.Listener, maxConnections
 		select {
 		case <-ctx.Done():
 			_ = listener.Close()
-			active.Range(func(key, _ any) bool {
-				_ = key.(net.Conn).Close()
-				return true
-			})
 		case <-shutdownDone:
 		}
 	}()
@@ -88,16 +86,14 @@ func serveConnections(ctx context.Context, listener net.Listener, maxConnections
 
 		select {
 		case semaphore <- struct{}{}:
-			active.Store(conn, struct{}{})
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer func() { <-semaphore }()
-				defer active.Delete(conn)
 				defer conn.Close()
 				defer func() {
 					if recovered := recover(); recovered != nil {
-						logger.Error("panic in SMTP session", "panic", recovered, "remote", conn.RemoteAddr().String())
+						logger.Error("panic in SMTP session", "panic", recovered, "remote", conn.RemoteAddr().String(), "stack", string(debug.Stack()))
 					}
 				}()
 				handle(ctx, conn)

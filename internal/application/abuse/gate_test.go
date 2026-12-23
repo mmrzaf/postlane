@@ -66,3 +66,38 @@ func TestGateTrackedStateHasHardBound(t *testing.T) {
 		t.Fatalf("tracked states=%d limit=%d", got, maxTrackedIPStates)
 	}
 }
+
+// One IPv6 client controls a whole /64, so changing the address inside it must
+// not start a new budget.
+func TestSourceKeyGroupsAnIPv6Network(t *testing.T) {
+	key := func(ip string) string { return SourceKey(net.ParseIP(ip)) }
+	if key("2001:db8:1:2::1") != key("2001:db8:1:2:ffff::9") {
+		t.Error("two addresses of one /64 have different keys")
+	}
+	if key("2001:db8:1:2::1") == key("2001:db8:1:3::1") {
+		t.Error("two /64 networks share a key")
+	}
+	if key("192.0.2.1") == key("192.0.2.2") || key("::ffff:192.0.2.1") != "192.0.2.1" {
+		t.Error("IPv4 addresses must be kept apart, in one form")
+	}
+	if SourceKey(nil) != "" {
+		t.Error("a missing address has a key")
+	}
+}
+
+func TestEvictionKeepsBlockedSources(t *testing.T) {
+	now := time.Now()
+	gate := &Gate{states: map[string]*ipState{
+		"blocked": {lastSeen: now.Add(-time.Hour), blockedTil: now.Add(time.Hour)},
+		"recent":  {lastSeen: now},
+		"busy":    {lastSeen: now.Add(-2 * time.Hour), concurrent: 1},
+	}}
+	for _, want := range []string{"recent", "blocked"} {
+		if !gate.evictOldestIdleLocked(now) || gate.states[want] != nil {
+			t.Fatalf("%s was not the one evicted: %v", want, gate.states)
+		}
+	}
+	if gate.evictOldestIdleLocked(now) {
+		t.Fatal("evicted a source with an open connection")
+	}
+}

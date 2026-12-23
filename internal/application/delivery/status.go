@@ -7,6 +7,7 @@ import (
 	"time"
 
 	domaindelivery "postlane/internal/domain/delivery"
+	"postlane/internal/domain/textutil"
 )
 
 // RecipientState is what a backend is told about one recipient. The names
@@ -81,6 +82,9 @@ func NewStatusService(repo StatusRepository) (*StatusService, error) {
 }
 
 func (s *StatusService) MessageStatus(ctx context.Context, accountID, traceID string) (MessageStatus, error) {
+	if textutil.ValidText(traceID) != traceID {
+		return MessageStatus{}, ErrMessageNotFound
+	}
 	return s.repo.MessageStatus(ctx, accountID, traceID)
 }
 
@@ -89,7 +93,7 @@ func (s *StatusService) MessageStatus(ctx context.Context, accountID, traceID st
 // brackets are optional.
 func (s *StatusService) MessageStatusByMessageID(ctx context.Context, accountID, messageID string) (MessageStatus, error) {
 	messageID = strings.TrimSpace(messageID)
-	if messageID == "" {
+	if messageID == "" || textutil.ValidText(messageID) != messageID {
 		return MessageStatus{}, ErrMessageNotFound
 	}
 	if !strings.HasPrefix(messageID, "<") {

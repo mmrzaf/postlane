@@ -9,6 +9,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -132,11 +133,24 @@ func (h *PasswordHasher) NeedsRehash(encoded string) bool {
 		uint32(len(key)) != h.params.KeyLength
 }
 
+// acquireTimeout is how long a hash waits for a free slot. One takes a fraction
+// of a second, so a few people signing in together are served in turn, while a
+// flood is still refused instead of piling up.
+const acquireTimeout = 2 * time.Second
+
 func (h *PasswordHasher) acquire() (func(), error) {
+	release := func() { <-h.sem }
 	select {
 	case h.sem <- struct{}{}:
-		return func() { <-h.sem }, nil
+		return release, nil
 	default:
+	}
+	timer := time.NewTimer(acquireTimeout)
+	defer timer.Stop()
+	select {
+	case h.sem <- struct{}{}:
+		return release, nil
+	case <-timer.C:
 		return nil, ErrPasswordBusy
 	}
 }

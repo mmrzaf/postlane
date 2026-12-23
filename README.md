@@ -13,9 +13,9 @@ Postlane is intentionally narrow: webmail is the mailbox client; IMAP, POP3, JMA
 - inbound SPF, DKIM, DMARC, optional DNSBL checks, and native deterministic junk scoring for authentication failures, local-domain impersonation, suspicious links, malformed mail, and risky attachments;
 - original message preservation plus trusted local `Received`, `Return-Path`, and `Authentication-Results` metadata;
 - MIME decoding for the charsets browsers know (windows-1256, ISO-2022-JP, KOI8-R, GB18030 and the rest of the WHATWG table) in bodies and encoded-word headers; forwarded messages, calendar invitations and unnamed parts are kept as attachments;
-- PostgreSQL mailboxes with folders, flags, search, attachments, per-account quotas, installation-wide storage limits, Trash retention, and physical orphan cleanup;
-- private webmail with compose/reply/forward (RFC 5322 threading headers), bulk selection, Undo after every move, confirmation before permanent deletion, unread counts, conversation context, per-recipient delivery state for sent mail, sender names and a signature, a per-account time zone, light and dark themes, attachment download isolation, sandboxed HTML mail with inline images, password management, active-session management, and TOTP two-factor authentication with one-time recovery codes;
-- on-premise branding: product name, accent colour, logo, favicon and sign-in notice;
+- PostgreSQL mailboxes with folders, flags, search over one folder or all mail (`from:`, `to:`, `subject:`, `has:attachment`), attachments, per-account quotas, installation-wide storage limits, Trash retention, and physical orphan cleanup;
+- private webmail with compose/reply/forward (RFC 5322 threading headers), bulk selection, Undo after every move, confirmation before permanent deletion, unread counts, conversation context, per-recipient delivery state for sent mail, sender names and a signature, a per-account time zone, recipient suggestions from earlier mail, a sender check on received mail (SPF, DKIM, DMARC and what sent it to Spam), leaving mailing lists by email, the original message with full headers, light and dark themes, attachment download isolation, sandboxed HTML mail with inline images, password management, active-session management, and TOTP two-factor authentication with one-time recovery codes;
+- on-premise branding: product name, accent colour, logo, favicon, sign-in notice and a line under outgoing signatures;
 - optional TLS-only authenticated SMTP submission with strict raw-message header validation and sender authorization;
 - one shared per-account outbound budget covering both webmail and SMTP submission;
 - durable direct-MX delivery with leases, crash recovery, fast jittered retries, DKIM signing, MTA-STS enforcement, non-public-destination blocking, and local DSNs;
@@ -43,7 +43,7 @@ The production Compose file contains only Postlane. PostgreSQL and the HTTPS rev
 - an external PostgreSQL database; PostgreSQL 17 is the CI/runtime reference version;
 - TLS certificates for SMTP and the external HTTPS reverse proxy;
 - correct MX, SPF, DKIM, and DMARC DNS records;
-- Go 1.27+ when building from source, or the supplied container build;
+- Go 1.27.5+ when building from source, or the supplied container build;
 - durable encrypted backups outside the Postlane host.
 
 ## First production setup
@@ -133,6 +133,8 @@ postlane init
 postlane admin create
 postlane account add|list|enable|disable|password|mfa-reset
 postlane address add|assign|unassign|list|enable|disable|remove
+postlane app create
+postlane app credential create|list|revoke
 
 postlane status
 postlane diagnostics
@@ -165,7 +167,7 @@ go test -race -tags=integration ./...
 go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
 ```
 
-The GitHub Actions workflow also performs formatting, minimum-Go compatibility, fuzz smoke runs, a production-shaped binary build, PostgreSQL integration tests, and a final runtime container build.
+The GitHub Actions workflow also performs formatting, a vulnerability scan, fuzz smoke runs, a production-shaped binary build, PostgreSQL integration tests, and a final runtime container build.
 
 ## Source layout
 

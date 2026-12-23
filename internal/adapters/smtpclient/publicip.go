@@ -16,6 +16,7 @@ var blockedDeliveryPrefixes = mustPrefixes(
 	"172.16.0.0/12",
 	"192.0.0.0/24",
 	"192.0.2.0/24",
+	"192.88.99.0/24",
 	"192.168.0.0/16",
 	"198.18.0.0/15",
 	"198.51.100.0/24",
@@ -24,10 +25,13 @@ var blockedDeliveryPrefixes = mustPrefixes(
 	"240.0.0.0/4",
 	"::/128",
 	"::1/128",
+	"64:ff9b:1::/48",
 	"100::/64",
+	"2001::/32",
 	"2001:db8::/32",
 	"fc00::/7",
 	"fe80::/10",
+	"fec0::/10",
 	"ff00::/8",
 )
 
@@ -65,7 +69,7 @@ func isPublicDeliveryIP(ip net.IP) bool {
 	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
+	addr = embeddedIPv4(addr.Unmap())
 	if !addr.IsGlobalUnicast() {
 		return false
 	}
@@ -75,6 +79,28 @@ func isPublicDeliveryIP(ip net.IP) bool {
 		}
 	}
 	return true
+}
+
+var (
+	nat64Prefix  = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFourNet = netip.MustParsePrefix("2002::/16")
+)
+
+// embeddedIPv4 returns the IPv4 address a translated IPv6 address leads to, so
+// the rules for IPv4 also hold for it. An IPv6-only host reaches every IPv4 mail
+// server through NAT64 (RFC 6052), so these addresses cannot just be refused.
+func embeddedIPv4(addr netip.Addr) netip.Addr {
+	if !addr.Is6() {
+		return addr
+	}
+	raw := addr.As16()
+	switch {
+	case nat64Prefix.Contains(addr):
+		return netip.AddrFrom4([4]byte(raw[12:16]))
+	case sixToFourNet.Contains(addr):
+		return netip.AddrFrom4([4]byte(raw[2:6]))
+	}
+	return addr
 }
 
 func mustPrefixes(values ...string) []netip.Prefix {

@@ -140,7 +140,7 @@ func webBrand(brand config.BrandConfig) httpweb.Brand {
 		return &httpweb.BrandAsset{Data: a.Data, ContentType: a.ContentType}
 	}
 	return httpweb.Brand{
-		Name: brand.Name, LoginNotice: brand.LoginNotice, Accent: brand.Accent, AccentForeground: brand.AccentForeground,
+		Name: brand.Name, Named: brand.Named, LoginNotice: brand.LoginNotice, Accent: brand.Accent, AccentForeground: brand.AccentForeground,
 		DarkAccent: brand.DarkAccent, DarkAccentForeground: brand.DarkAccentForeground,
 		Logo: asset(brand.Logo), Favicon: asset(brand.Favicon),
 	}

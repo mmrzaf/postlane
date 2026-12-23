@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/mail"
 	"sort"
 	"strings"
 	"time"
@@ -119,7 +118,7 @@ func (s *Service) ListSenders(ctx context.Context, accountID string) ([]SenderId
 func (s *Service) CheckSender(ctx context.Context, accountID, from string) (string, error) {
 	sender, err := s.senders.AuthorizeSender(ctx, accountID, from)
 	if err != nil {
-		return "", ErrUnauthorizedSender
+		return "", err
 	}
 	return sender.Address, nil
 }
@@ -132,7 +131,7 @@ func (s *Service) SetSenderName(ctx context.Context, accountID, address, name st
 		return err
 	}
 	if _, err := s.senders.AuthorizeSender(ctx, accountID, address); err != nil {
-		return ErrUnauthorizedSender
+		return err
 	}
 	return s.senders.SetSenderName(ctx, accountID, address, name)
 }
@@ -168,7 +167,7 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	}
 	sender, err := s.senders.AuthorizeSender(ctx, input.AccountID, input.From)
 	if err != nil {
-		return SubmitResult{}, ErrUnauthorizedSender
+		return SubmitResult{}, err
 	}
 	from := sender.Address
 
@@ -212,7 +211,7 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 		buildAttachments = append(buildAttachments, domainmail.BuildAttachment{Filename: attachment.Filename, ContentType: attachment.ContentType, Content: attachment.Content})
 	}
 	raw, err := s.builder.Build(domainmail.BuildInput{
-		From: sender.FromHeader(), To: toHeaders, CC: ccHeaders, Subject: input.Subject, TextBody: input.TextBody,
+		From: sender.FromHeader(), To: toHeaders, CC: ccHeaders, Subject: input.Subject, TextBody: input.TextBody, HTMLBody: input.HTMLBody,
 		Attachments: buildAttachments, MessageID: messageID, DateHeader: now.Format(time.RFC1123Z),
 		InReplyTo: strings.TrimSpace(input.InReplyTo), References: strings.TrimSpace(input.References),
 	})
@@ -226,11 +225,19 @@ func (s *Service) SubmitCompose(ctx context.Context, input ComposeInput) (Submit
 	if err != nil {
 		return SubmitResult{}, fmt.Errorf("parse generated outbound message: %w", err)
 	}
+	if input.HTMLBody != "" {
+		parsed.HTMLBody = ""
+	}
 	external, local, err := s.classifyRecipients(ctx, recipients)
 	if err != nil {
 		return SubmitResult{}, err
 	}
+	traceID, err := newTraceID()
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("generate trace id: %w", err)
+	}
 	result, err := s.signAndStore(ctx, StoredMessage{
+		TraceID:            traceID,
 		SubmitterAccountID: input.AccountID,
 		SenderAddressID:    sender.ID,
 		EnvelopeSender:     from,
@@ -314,8 +321,14 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	if err != nil {
 		return SubmitResult{}, err
 	}
+	traceID, err := newTraceID()
+	if err != nil {
+		return SubmitResult{}, fmt.Errorf("generate trace id: %w", err)
+	}
 	if input.TransportReceived != nil {
-		raw = mailtrace.PrependSubmission(raw, *input.TransportReceived)
+		received := *input.TransportReceived
+		received.TraceID = traceID
+		raw = mailtrace.PrependSubmission(raw, received)
 	}
 	if int64(len(raw)) > s.maxBytes {
 		return SubmitResult{}, ErrMessageTooLarge
@@ -330,7 +343,7 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 		from := headerInfo.From
 		sender, err := s.senders.AuthorizeSender(ctx, input.AccountID, from)
 		if err != nil {
-			return SubmitResult{}, ErrUnauthorizedSender
+			return SubmitResult{}, err
 		}
 		senderID = sender.ID
 		// Preserve the authenticated submission's null reverse-path. The From
@@ -339,7 +352,7 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	} else {
 		sender, err := s.senders.AuthorizeSender(ctx, input.AccountID, input.EnvelopeSender)
 		if err != nil {
-			return SubmitResult{}, ErrUnauthorizedSender
+			return SubmitResult{}, err
 		}
 		senderID, envelopeSender = sender.ID, sender.Address
 		if !strings.EqualFold(headerInfo.From, envelopeSender) {
@@ -353,6 +366,7 @@ func (s *Service) SubmitRaw(ctx context.Context, input RawInput) (SubmitResult, 
 	}
 	priority, expiry := queuePolicy(input, now)
 	result, err := s.signAndStore(ctx, StoredMessage{
+		TraceID:                    traceID,
 		SubmitterAccountID:         input.AccountID,
 		SubmitterCredentialVersion: input.CredentialVersion,
 		SubmitterAppCredentialID:   input.AppCredentialID,
@@ -415,12 +429,8 @@ func isRoutingRecipientError(err error) bool {
 }
 
 func (s *Service) signAndStore(ctx context.Context, stored StoredMessage) (SubmitResult, error) {
-	traceID, err := newTraceID()
-	if err != nil {
-		return SubmitResult{}, fmt.Errorf("generate trace id: %w", err)
-	}
-	stored.TraceID = traceID
 	if s.signer != nil {
+		var err error
 		stored.RawMessage, err = s.signer.Sign(stored.RawMessage)
 		if err != nil {
 			return SubmitResult{}, fmt.Errorf("sign outbound message: %w", err)
@@ -444,17 +454,17 @@ func normalizeAddressValues(values []string) ([]string, []string, error) {
 		if value == "" {
 			continue
 		}
-		parsed, err := mail.ParseAddressList(value)
+		mailboxes, err := domainmail.ParseMailboxes(value)
 		if err != nil {
 			return nil, nil, err
 		}
-		for _, addr := range parsed {
-			canonical, err := addressing.NormalizeMailbox(addr.Address)
+		for _, mailbox := range mailboxes {
+			canonical, err := addressing.NormalizeMailbox(mailbox.Address)
 			if err != nil {
 				return nil, nil, err
 			}
-			addr.Address = canonical
-			headers = append(headers, addr.String())
+			mailbox.Address = canonical
+			headers = append(headers, mailbox.Header())
 			envelope = append(envelope, canonical)
 		}
 	}
@@ -476,7 +486,7 @@ func uniqueAddresses(values []string) []string {
 }
 
 func singleFromMailbox(fromHeader string) (string, error) {
-	addresses, err := mail.ParseAddressList(fromHeader)
+	addresses, err := domainmail.ParseMailboxes(fromHeader)
 	if err != nil || len(addresses) != 1 {
 		return "", fmt.Errorf("%w: From header must contain exactly one mailbox", ErrInvalidSender)
 	}

@@ -1,11 +1,9 @@
 package submission
 
 import (
-	stdmail "net/mail"
 	"time"
 
 	"postlane/internal/application/mailtrace"
-
 	"postlane/internal/application/routing"
 	"postlane/internal/domain/mail"
 )
@@ -26,7 +24,7 @@ type SenderIdentity struct {
 // FromHeader renders the identity as an RFC 5322 mailbox, with the name
 // encoded as RFC 2047 when it is not ASCII.
 func (s SenderIdentity) FromHeader() string {
-	return (&stdmail.Address{Name: s.Name, Address: s.Address}).String()
+	return mail.Mailbox{Name: s.Name, Address: s.Address}.Header()
 }
 
 type AttachmentInput struct {
@@ -36,13 +34,16 @@ type AttachmentInput struct {
 }
 
 type ComposeInput struct {
-	AccountID   string
-	From        string
-	To          []string
-	CC          []string
-	BCC         []string
-	Subject     string
-	TextBody    string
+	AccountID string
+	From      string
+	To        []string
+	CC        []string
+	BCC       []string
+	Subject   string
+	TextBody  string
+	// HTMLBody, when set, is TextBody laid out for mail clients that show HTML.
+	// It must say the same: the sender's and local copies show the text.
+	HTMLBody    string
 	Attachments []AttachmentInput
 	InReplyTo   string
 	References  string
@@ -65,10 +66,12 @@ type RawInput struct {
 	CredentialVersion *int64
 	// AppCredentialID, when set, is the application credential that must still
 	// be active; CredentialVersion is then ignored.
-	AppCredentialID   string
-	EnvelopeSender    string
-	Recipients        []string
-	RawMessage        []byte
+	AppCredentialID string
+	EnvelopeSender  string
+	Recipients      []string
+	RawMessage      []byte
+	// TransportReceived describes the SMTP session for the Received header. The
+	// service fills in the trace id, so the header names the queued message.
 	TransportReceived *mailtrace.Received
 }
 
@@ -98,7 +101,9 @@ type StoredMessage struct {
 }
 
 type SubmitResult struct {
-	MessageID      string
+	MessageID string
+	// SentCopyID is the submitter's own copy in Sent; empty when there is none.
+	SentCopyID     string
 	TraceID        string
 	RecipientCount int
 	// Duplicate is true when the submitting account had already submitted a

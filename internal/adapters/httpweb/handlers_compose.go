@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/mail"
 	"regexp"
 	"strings"
 	"time"
@@ -21,8 +20,10 @@ import (
 
 type composePageData struct {
 	chrome
-	// Signature is the account's signature, placed under new text.
-	Signature          string
+	// SignOff is the signature block placed under new text.
+	SignOff string
+	// People are suggested while typing a recipient.
+	People             []domainmail.Mailbox
 	Senders            []submission.SenderIdentity
 	From               string
 	To                 string
@@ -40,13 +41,13 @@ type composePageData struct {
 
 func (s *Server) handleComposePage(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	data, err := s.newComposePageData(w, r)
+	data, err := s.newComposePageData(r)
 	if err != nil {
 		s.logger.Error("prepare compose page", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
-	data.Body = withSignature(data.Signature, "")
+	data.Body = withSignature(data.SignOff, "")
 
 	if replyAllID := strings.TrimSpace(r.URL.Query().Get("reply_all")); replyAllID != "" {
 		message, err := s.mailbox.Open(r.Context(), session.Account.ID, replyAllID)
@@ -71,6 +72,23 @@ func (s *Server) handleComposePage(w http.ResponseWriter, r *http.Request) {
 		}
 		populateForward(&data, message)
 	}
+	if listID := strings.TrimSpace(r.URL.Query().Get("unsubscribe")); listID != "" {
+		message, err := s.mailbox.Open(r.Context(), session.Account.ID, listID)
+		if err != nil {
+			s.handleMailboxError(w, r, err)
+			return
+		}
+		leave, err := s.mailbox.Unsubscribe(r.Context(), session.Account.ID, message)
+		if err != nil {
+			s.handleMailboxError(w, r, err)
+			return
+		}
+		if leave.Address == "" {
+			s.errorPage(w, r, http.StatusNotFound, "")
+			return
+		}
+		populateUnsubscribe(&data, message, leave)
+	}
 	s.render(w, http.StatusOK, "compose", data)
 }
 
@@ -79,10 +97,10 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	if r.MultipartForm != nil {
 		defer r.MultipartForm.RemoveAll()
 	}
-	data, err := s.newComposePageData(w, r)
+	data, err := s.newComposePageData(r)
 	if err != nil {
 		s.logger.Error("prepare compose submission", "error", err, "account_id", session.Account.ID)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 		return
 	}
 	data.From = strings.TrimSpace(r.Form.Get("from"))
@@ -96,6 +114,12 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	data.ForwardMessageID = strings.TrimSpace(r.Form.Get("forward_message_id"))
 	if key := strings.TrimSpace(r.Form.Get("submission_key")); submissionKeyPattern.MatchString(key) {
 		data.SubmissionKey = key
+	}
+
+	if staleForm(r.Context()) {
+		data.Error = "You signed in again after opening this form, so nothing was sent. Check the message, add any attachments again, and send it."
+		s.render(w, http.StatusConflict, "compose", data)
+		return
 	}
 
 	attachments, err := readComposeAttachments(r, s.cfg.MaxMessageBytes)
@@ -122,7 +146,11 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 		attachments = append(forwarded, attachments...)
 	}
 
-	_, err = s.submission.SubmitCompose(r.Context(), submission.ComposeInput{
+	html := ""
+	if strings.TrimSpace(data.Body) != "" {
+		html = messageHTML(data.Body, data.SignOff, s.cfg.Brand.Accent)
+	}
+	result, err := s.submission.SubmitCompose(r.Context(), submission.ComposeInput{
 		AccountID:     session.Account.ID,
 		From:          data.From,
 		To:            []string{data.To},
@@ -130,6 +158,7 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 		BCC:           []string{data.BCC},
 		Subject:       data.Subject,
 		TextBody:      data.Body,
+		HTMLBody:      html,
 		Attachments:   attachments,
 		InReplyTo:     data.InReplyTo,
 		References:    data.References,
@@ -167,27 +196,37 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 			data.Error = "Mail storage is temporarily full. Try again later."
 		default:
 			s.logger.Error("queue composed message", "error", err, "account_id", session.Account.ID)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
+			s.errorPage(w, r, http.StatusInternalServerError, "")
 			return
 		}
 		s.render(w, status, "compose", data)
 		return
 	}
 	s.metric("webmail_messages_submitted_total")
+	sent := flash{Kind: flashSent, Count: 1}
+	if result.SentCopyID != "" {
+		sent.IDs = []string{result.SentCopyID}
+	}
+	s.setFlash(w, sent)
 	http.Redirect(w, r, "/mail/sent", http.StatusSeeOther)
 }
 
-func (s *Server) newComposePageData(w http.ResponseWriter, r *http.Request) (composePageData, error) {
+func (s *Server) newComposePageData(r *http.Request) (composePageData, error) {
 	session := sessionFromContext(r.Context())
 	senders, err := s.submission.ListSenders(r.Context(), session.Account.ID)
 	if err != nil {
 		return composePageData{}, err
 	}
-	page, err := s.pageChrome(w, r, "Compose", "")
+	page, err := s.pageChrome(r, "Compose", "")
 	if err != nil {
 		return composePageData{}, err
 	}
-	data := composePageData{chrome: page, Senders: senders, Signature: session.Account.Signature}
+	people, err := s.mailbox.Correspondents(r.Context(), session.Account.ID)
+	if err != nil {
+		// Suggestions are a convenience; writing mail does not depend on them.
+		s.logger.Warn("address suggestions unavailable", "error", err, "account_id", session.Account.ID)
+	}
+	data := composePageData{chrome: page, People: people, Senders: senders, SignOff: s.signOff(session.Account.DisplayName, session.Account.Signature)}
 	key, err := newSubmissionKey()
 	if err != nil {
 		return composePageData{}, err
@@ -217,7 +256,7 @@ func populateReply(data *composePageData, message mailbox.MessageDetail) {
 	data.Subject = prefixedSubject(message.Subject, "Re:")
 	data.InReplyTo = strings.TrimSpace(message.InternetMessageID)
 	data.References = domainmail.ReplyReferences(message.References, message.InReplyTo, message.InternetMessageID)
-	data.Body = withSignature(data.Signature, quoteMessage(message, data.Zone))
+	data.Body = withSignature(data.SignOff, quoteMessage(message, data.Zone))
 }
 
 func recipientsOfType(message mailbox.MessageDetail, kind string) []string {
@@ -228,19 +267,6 @@ func recipientsOfType(message mailbox.MessageDetail, kind string) []string {
 		}
 	}
 	return addresses
-}
-
-// withSignature lays out a new body: room to write, the signature under the
-// standard "-- " separator, then any quoted text.
-func withSignature(signature, quoted string) string {
-	body := "\n\n"
-	if signature != "" {
-		body += "-- \n" + signature + "\n"
-	}
-	if quoted != "" {
-		body += "\n" + quoted
-	}
-	return body
 }
 
 func populateReplyAll(data *composePageData, message mailbox.MessageDetail) {
@@ -274,9 +300,19 @@ func populateForward(data *composePageData, message mailbox.MessageDetail) {
 	data.Subject = prefixedSubject(message.Subject, "Fwd:")
 	data.ForwardMessageID = message.MailboxID
 	data.ForwardAttachments = append([]mailbox.AttachmentMeta(nil), message.Attachments...)
-	data.Body = withSignature(data.Signature, "---------- Forwarded message ----------\n"+
+	data.Body = withSignature(data.SignOff, "---------- Forwarded message ----------\n"+
 		"From: "+nonemptyString(message.From, message.EnvelopeSender)+"\n"+
 		"Subject: "+nonemptyString(message.Subject, "(no subject)")+"\n\n"+message.ReadableText())
+}
+
+// populateUnsubscribe prepares the message that leaves a mailing list. It goes
+// out from the subscribed address and says only what the list asked for.
+func populateUnsubscribe(data *composePageData, message mailbox.MessageDetail, leave domainmail.Unsubscribe) {
+	data.Title = "Unsubscribe"
+	data.From = preferredReplySender(data.Senders, message.EnvelopeRecipient, data.From)
+	data.To = leave.Address
+	data.Subject = nonemptyString(leave.Subject, "unsubscribe")
+	data.Body = nonemptyString(leave.Body, "unsubscribe")
 }
 
 func preferredReplySender(senders []submission.SenderIdentity, envelopeRecipient, fallback string) string {
@@ -300,30 +336,28 @@ func preferredReplySender(senders []submission.SenderIdentity, envelopeRecipient
 	return fallback
 }
 
+// replyAddress is where a reply goes: Reply-To, else From. The envelope sender
+// is often a bounce address, so it serves only when the message names no author.
 func replyAddress(message mailbox.MessageDetail) string {
 	for _, value := range []string{message.ReplyTo, message.From} {
-		if parsed, err := mail.ParseAddressList(value); err == nil && len(parsed) > 0 {
-			values := make([]string, 0, len(parsed))
-			for _, address := range parsed {
-				values = append(values, address.String())
-			}
-			return strings.Join(values, ", ")
+		if parsed, err := domainmail.ParseReceivedMailboxes(value); err == nil && len(parsed) > 0 {
+			return domainmail.FormatMailboxes(parsed)
 		}
+	}
+	if strings.TrimSpace(message.From) != "" {
+		return ""
 	}
 	return strings.TrimSpace(message.EnvelopeSender)
 }
 
 func mailboxAddresses(value string) []string {
-	parsed, err := mail.ParseAddressList(value)
+	parsed, err := domainmail.ParseReceivedMailboxes(value)
 	if err != nil {
-		if single := mailboxAddress(value); single != "" {
-			return []string{single}
-		}
 		return nil
 	}
 	out := make([]string, 0, len(parsed))
-	for _, address := range parsed {
-		if normalized, err := addressing.NormalizeMailbox(address.Address); err == nil {
+	for _, mailbox := range parsed {
+		if normalized, err := addressing.NormalizeMailbox(mailbox.Address); err == nil {
 			out = append(out, normalized)
 		}
 	}
@@ -331,13 +365,8 @@ func mailboxAddresses(value string) []string {
 }
 
 func mailboxAddress(value string) string {
-	if parsed, err := mail.ParseAddress(value); err == nil {
-		if normalized, err := addressing.NormalizeMailbox(parsed.Address); err == nil {
-			return normalized
-		}
-	}
-	if normalized, err := addressing.NormalizeMailbox(strings.TrimSpace(value)); err == nil {
-		return normalized
+	if addresses := mailboxAddresses(value); len(addresses) == 1 {
+		return addresses[0]
 	}
 	return ""
 }
@@ -430,15 +459,15 @@ func readComposeAttachments(r *http.Request, maxBytes int64) ([]submission.Attac
 	attachments := make([]submission.AttachmentInput, 0, len(files))
 	var total int64
 	for _, header := range files {
+		if header.Filename == "" && header.Size == 0 {
+			// The file field was left empty.
+			continue
+		}
 		file, err := header.Open()
 		if err != nil {
 			return nil, errAttachmentUnreadable
 		}
 		remaining := maxBytes - total
-		if remaining <= 0 {
-			file.Close()
-			return nil, errAttachmentsTooLarge
-		}
 		content, readErr := io.ReadAll(io.LimitReader(file, remaining+1))
 		closeErr := file.Close()
 		if readErr != nil || closeErr != nil {

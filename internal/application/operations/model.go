@@ -90,6 +90,11 @@ type JobDetail struct {
 	Attempts []DeliveryAttempt
 }
 
+// OldestDueSeconds is the longer of the two waits.
+func (s Summary) OldestDueSeconds() float64 {
+	return max(s.OldestDueTransactionalSeconds, s.OldestDueStandardSeconds)
+}
+
 func (s Summary) GaugeMetrics() map[string]float64 {
 	return map[string]float64{
 		"accounts_total":                            float64(s.AccountsTotal),

@@ -34,6 +34,8 @@ test-race:
 fuzz-smoke:
 	go test ./internal/domain/addressing -run=^$$ -fuzz=FuzzNormalizeDomain -fuzztime=5s
 	go test ./internal/adapters/smtp -run=^$$ -fuzz=FuzzParseSMTPPath -fuzztime=5s
+	go test ./internal/adapters/smtp -run=^$$ -fuzz=FuzzReadLine -fuzztime=5s
+	go test ./internal/domain/mail -run=^$$ -fuzz=FuzzMailboxRoundTrip -fuzztime=5s
 	go test ./internal/platform/mime -run=^$$ -fuzz=FuzzParser -fuzztime=5s
 	go test ./internal/platform/mime -run=^$$ -fuzz=FuzzTextFromHTML -fuzztime=5s
 	go test ./internal/adapters/httpweb -run=^$$ -fuzz=FuzzHTMLIsolation -fuzztime=5s

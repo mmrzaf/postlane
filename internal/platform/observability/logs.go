@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"postlane/internal/domain/textutil"
 )
 
 type LogEntry struct {
@@ -146,7 +148,7 @@ func flattenAttr(out *[]LogAttribute, prefix string, attr slog.Attr) {
 	}
 	value := fmt.Sprint(attr.Value.Any())
 	if len(value) > 500 {
-		value = value[:500] + "…"
+		value = textutil.TruncateUTF8(value, 500) + "…"
 	}
 	*out = append(*out, LogAttribute{Key: key, Value: value})
 }

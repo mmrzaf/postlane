@@ -1,6 +1,10 @@
 package password
 
-import "testing"
+import (
+	"testing"
+	"testing/synctest"
+	"time"
+)
 
 func TestPasswordHasher(t *testing.T) {
 	params := DefaultPasswordParams()
@@ -61,16 +65,25 @@ func TestPasswordHasherRejectsMalformedHash(t *testing.T) {
 	}
 }
 
-func TestPasswordHasherFailsFastWhenCapacityIsExhausted(t *testing.T) {
+func TestPasswordHasherWaitsBrieflyForCapacity(t *testing.T) {
 	params := DefaultPasswordParams()
 	params.MaxConcurrent = 1
 	hasher, err := NewPasswordHasher(params)
 	if err != nil {
 		t.Fatal(err)
 	}
-	hasher.sem <- struct{}{}
-	defer func() { <-hasher.sem }()
-	if _, err := hasher.Hash("correct horse battery staple"); err != ErrPasswordBusy {
-		t.Fatalf("Hash() error = %v, want %v", err, ErrPasswordBusy)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		hasher.sem = make(chan struct{}, 1)
+		hasher.sem <- struct{}{}
+		if _, err := hasher.Hash("correct horse battery staple"); err != ErrPasswordBusy {
+			t.Fatalf("Hash() error = %v, want %v", err, ErrPasswordBusy)
+		}
+		go func() {
+			time.Sleep(acquireTimeout / 2)
+			<-hasher.sem
+		}()
+		if _, err := hasher.Hash("correct horse battery staple"); err != nil {
+			t.Fatalf("a slot was freed in time: %v", err)
+		}
+	})
 }

@@ -58,7 +58,7 @@ func NewGate(opts Options) (*Gate, error) {
 }
 
 func (g *Gate) AcquireConnection(ip net.IP) (func(), error) {
-	key := normalizeIP(ip)
+	key := SourceKey(ip)
 	if key == "" {
 		return func() {}, nil
 	}
@@ -90,7 +90,7 @@ func (g *Gate) AcquireConnection(ip net.IP) (func(), error) {
 }
 
 func (g *Gate) AllowMessage(ip net.IP) error {
-	key := normalizeIP(ip)
+	key := SourceKey(ip)
 	if key == "" {
 		return nil
 	}
@@ -110,7 +110,7 @@ func (g *Gate) AllowMessage(ip net.IP) error {
 // RecordRecipientFailure increments the invalid-recipient strike counter and
 // returns true when the client has crossed the threshold and is now blocked.
 func (g *Gate) RecordRecipientFailure(ip net.IP) bool {
-	key := normalizeIP(ip)
+	key := SourceKey(ip)
 	if key == "" {
 		return false
 	}
@@ -137,7 +137,7 @@ func (g *Gate) stateLocked(key string, now time.Time) *ipState {
 	if state == nil {
 		g.cleanupLocked(now)
 		if len(g.states) >= maxTrackedIPStates {
-			if !g.evictOldestIdleLocked() {
+			if !g.evictOldestIdleLocked(now) {
 				// Every tracked source is currently active. Refuse to grow an
 				// attacker-controlled map beyond its hard bound; callers will see
 				// this transient state as blocked.
@@ -163,21 +163,27 @@ func (g *Gate) cleanupLocked(now time.Time) {
 	}
 }
 
-func (g *Gate) evictOldestIdleLocked() bool {
-	var oldestKey string
-	var oldest time.Time
+// evictOldestIdleLocked prefers unblocked sources, so spraying connections from
+// many addresses does not lift a block early.
+func (g *Gate) evictOldestIdleLocked(now time.Time) bool {
+	var victim string
+	var victimState *ipState
 	for key, candidate := range g.states {
 		if candidate.concurrent != 0 {
 			continue
 		}
-		if oldestKey == "" || candidate.lastSeen.Before(oldest) {
-			oldestKey, oldest = key, candidate.lastSeen
+		if victimState != nil {
+			blocked, victimBlocked := now.Before(candidate.blockedTil), now.Before(victimState.blockedTil)
+			if blocked && !victimBlocked || blocked == victimBlocked && !candidate.lastSeen.Before(victimState.lastSeen) {
+				continue
+			}
 		}
+		victim, victimState = key, candidate
 	}
-	if oldestKey == "" {
+	if victimState == nil {
 		return false
 	}
-	delete(g.states, oldestKey)
+	delete(g.states, victim)
 	return true
 }
 
@@ -209,15 +215,15 @@ func takeTokens(bucket *tokenBucket, now time.Time, capacity int, window time.Du
 	return true
 }
 
-func normalizeIP(ip net.IP) string {
-	if ip == nil {
-		return ""
-	}
+// SourceKey names the network client behind an address for rate limits. An IPv6
+// client normally controls a whole /64 and could otherwise use a fresh address
+// for every attempt. It is empty for a nil or invalid address.
+func SourceKey(ip net.IP) string {
 	if v4 := ip.To4(); v4 != nil {
 		return v4.String()
 	}
 	if v6 := ip.To16(); v6 != nil {
-		return v6.String()
+		return v6.Mask(net.CIDRMask(64, 128)).String() + "/64"
 	}
 	return ""
 }

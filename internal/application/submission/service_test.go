@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"postlane/internal/application/mailtrace"
 	"postlane/internal/application/routing"
 	domainmail "postlane/internal/domain/mail"
 )
@@ -239,6 +240,8 @@ func TestSubmitRawRejectsDuplicateAndServerOwnedHeaders(t *testing.T) {
 		{"Received-SPF", "From: support@example.com\r\nReceived-SPF: pass\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
 		{"Delivered-To", "From: support@example.com\r\nDelivered-To: victim@example.com\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
 		{"reserved X-Postlane", "From: support@example.com\r\nX-Postlane-Trusted: yes\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"second From behind a space", "From: support@example.com\r\nFrom : attacker@example.net\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
+		{"Bcc behind a tab", "From: support@example.com\r\nBcc\t: hidden@example.net\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
 		{"DKIM-Signature", "From: support@example.com\r\nDKIM-Signature: v=1; d=evil.example; b=x\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
 		{"duplicate Date", "From: support@example.com\r\nDate: Sun, 16 Aug 2026 12:00:00 +0000\r\nDate: Sun, 16 Aug 2026 12:01:00 +0000\r\nTo: bob@example.net\r\n\r\nbody\r\n"},
 	}
@@ -436,5 +439,59 @@ func TestRetriedSubmissionDoesNotSpendBudget(t *testing.T) {
 	}
 	if _, err := submit(); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("third new message = %v, want ErrRateLimited", err)
+	}
+}
+
+type unavailableSenders struct{ testSenders }
+
+var errDatabaseDown = errors.New("database is down")
+
+func (unavailableSenders) AuthorizeSender(context.Context, string, string) (SenderIdentity, error) {
+	return SenderIdentity{}, errDatabaseDown
+}
+
+// An outage must not read as "you may not send from this address": clients drop
+// a message on a permanent refusal.
+func TestSenderLookupFailureIsNotARefusal(t *testing.T) {
+	service, err := NewService(unavailableSenders{}, &testSubmissionRepo{}, externalOnlyRouter(), &recordingBuilder{}, fixedParser{}, prefixSigner{}, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	raw := []byte("From: support@example.com\r\n\r\nx\r\n")
+	_, checkErr := service.CheckSender(ctx, "acct-1", "support@example.com")
+	_, composeErr := service.SubmitCompose(ctx, ComposeInput{AccountID: "acct-1", From: "support@example.com", To: []string{"bob@example.net"}})
+	_, rawErr := service.SubmitRaw(ctx, RawInput{AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"bob@example.net"}, RawMessage: raw})
+	_, nullErr := service.SubmitRaw(ctx, RawInput{AccountID: "acct-1", Recipients: []string{"bob@example.net"}, RawMessage: raw})
+	nameErr := service.SetSenderName(ctx, "acct-1", "support@example.com", "Support")
+	for name, err := range map[string]error{"check": checkErr, "compose": composeErr, "raw": rawErr, "null reverse-path": nullErr, "sender name": nameErr} {
+		if !errors.Is(err, errDatabaseDown) || errors.Is(err, ErrUnauthorizedSender) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestSubmitRawAcceptsAddressHeadersRealClientsSend(t *testing.T) {
+	for name, header := range map[string]string{
+		"all recipients blind":   "To: undisclosed-recipients:;\r\n",
+		"name in legacy charset": "To: =?windows-1256?B?48zj5g==?= <bob@example.net>\r\n",
+	} {
+		repo := &testSubmissionRepo{}
+		service, err := NewService(testSenders{}, repo, externalOnlyRouter(), &recordingBuilder{}, fixedParser{}, prefixSigner{}, Options{Domain: "example.com", MaxBytes: 1 << 20, MaxRecipients: 10})
+		if err != nil {
+			t.Fatal(err)
+		}
+		received := mailtrace.Received{Hostname: "mail.example.com", HeloName: "client", Protocol: "ESMTPSA"}
+		result, err := service.SubmitRaw(context.Background(), RawInput{
+			AccountID: "acct-1", EnvelopeSender: "support@example.com", Recipients: []string{"bob@example.net"},
+			RawMessage: []byte("From: support@example.com\r\n" + header + "\r\nx\r\n"), TransportReceived: &received,
+		})
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if !strings.Contains(string(repo.stored.RawMessage), " id "+result.TraceID+";") {
+			t.Errorf("%s: Received does not carry the trace id %s:\n%s", name, result.TraceID, repo.stored.RawMessage)
+		}
 	}
 }

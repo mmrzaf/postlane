@@ -12,9 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sort"
 	"strings"
 	"time"
+
+	domainmail "postlane/internal/domain/mail"
 )
 
 type Signer struct {
@@ -100,7 +101,7 @@ func (s *Signer) Sign(raw []byte) ([]byte, error) {
 	signedNames = append(signedNames, "from", "subject", "date", "message-id", "reply-to")
 	hTag := strings.Join(signedNames, ":")
 	valueWithoutSignature := fmt.Sprintf(
-		"v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; t=%d; h=%s; bh=%s; b=",
+		"v=1; a=rsa-sha256; c=relaxed/relaxed; d=%s; s=%s; t=%d;\r\n\th=%s;\r\n\tbh=%s;\r\n\tb=",
 		s.domain, s.selector, s.now().Unix(), hTag, bodyHash,
 	)
 
@@ -117,7 +118,7 @@ func (s *Signer) Sign(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sign DKIM header hash: %w", err)
 	}
-	value := valueWithoutSignature + base64.StdEncoding.EncodeToString(signature)
+	value := valueWithoutSignature + foldBase64(base64.StdEncoding.EncodeToString(signature))
 
 	out := make([]byte, 0, len(raw)+len(value)+32)
 	out = append(out, []byte("DKIM-Signature: "+value+"\r\n")...)
@@ -173,7 +174,7 @@ func parseHeaderFields(headers []byte) ([]headerField, error) {
 			continue
 		}
 		name, value, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(name) == "" {
+		if !ok || !domainmail.ValidFieldName(name) {
 			return nil, errors.New("invalid message header")
 		}
 		fields = append(fields, headerField{name: name, value: value})
@@ -238,17 +239,36 @@ func relaxedBody(body []byte) []byte {
 		lines = lines[:len(lines)-1]
 	}
 	if len(lines) == 0 {
-		return []byte("\r\n")
+		// RFC 6376 section 3.4.4: unlike "simple", "relaxed" hashes an empty
+		// body as nothing at all.
+		return nil
 	}
 	return []byte(strings.Join(lines, "\r\n") + "\r\n")
 }
 
+// foldBase64 keeps the header inside the 998-octet line limit for every key
+// size. Verifiers ignore white space inside the b= tag.
+func foldBase64(value string) string {
+	const width = 72
+	var out strings.Builder
+	for len(value) > width {
+		out.WriteString(value[:width])
+		out.WriteString("\r\n\t")
+		value = value[width:]
+	}
+	out.WriteString(value)
+	return out.String()
+}
+
+// compressWSP works on bytes: a message in a legacy 8-bit charset is not valid
+// UTF-8, and rewriting its bytes would break the signature.
 func compressWSP(value string) string {
 	var out strings.Builder
 	out.Grow(len(value))
 	inWSP := false
-	for _, r := range value {
-		if r == ' ' || r == '\t' {
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		if b == ' ' || b == '\t' {
 			if !inWSP {
 				out.WriteByte(' ')
 				inWSP = true
@@ -256,7 +276,7 @@ func compressWSP(value string) string {
 			continue
 		}
 		inWSP = false
-		out.WriteRune(r)
+		out.WriteByte(b)
 	}
 	return out.String()
 }
@@ -270,22 +290,4 @@ func normalizeCRLF(input []byte) []byte {
 // PublicRecord returns the DNS TXT payload for selector._domainkey.domain.
 func PublicRecord(publicKeyBase64 string) string {
 	return "v=DKIM1; k=rsa; p=" + strings.TrimSpace(publicKeyBase64)
-}
-
-// SortedHeaderNames is exported only to make diagnostics/tests deterministic.
-func SortedHeaderNames(raw []byte) ([]string, error) {
-	headers, _, err := splitMessage(raw)
-	if err != nil {
-		return nil, err
-	}
-	fields, err := parseHeaderFields(headers)
-	if err != nil {
-		return nil, err
-	}
-	names := make([]string, 0, len(fields))
-	for _, field := range fields {
-		names = append(names, strings.ToLower(field.name))
-	}
-	sort.Strings(names)
-	return names, nil
 }

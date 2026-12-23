@@ -175,7 +175,10 @@ func (r *OperationsRepository) RetryQueueJob(ctx context.Context, id string, now
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var status string
-	if err := tx.QueryRow(ctx, `SELECT status FROM delivery_jobs WHERE id=$1::uuid FOR UPDATE`, id).Scan(&status); err != nil {
+	var expired bool
+	if err := tx.QueryRow(ctx, `
+		SELECT status, COALESCE(expires_at <= $2, FALSE) FROM delivery_jobs WHERE id=$1::uuid FOR UPDATE
+	`, id, now).Scan(&status, &expired); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return operations.ErrJobNotFound
 		}
@@ -186,6 +189,9 @@ func (r *OperationsRepository) RetryQueueJob(ctx context.Context, id string, now
 	}
 	if status != "failed" && status != "deferred" {
 		return operations.ErrJobNotRetryable
+	}
+	if expired {
+		return operations.ErrJobExpired
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE delivery_jobs

@@ -8,10 +8,11 @@
     <main id="main" tabindex="-1" class="main-panel settings-panel">
       <header class="page-header"><h1>Settings</h1></header>
       {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
+      {{if .Required}}<div class="flash info" role="status">{{.Required}}</div>{{end}}
       {{if .Error}}<div class="flash error" role="alert">{{.Error}}</div>{{end}}
 
       <section class="admin-card" aria-labelledby="profile-title">
-        <div class="card-head"><div><h2 id="profile-title">Profile</h2><small class="muted">How you appear to others, and how Postlane shows you your mail.</small></div></div>
+        <div class="card-head"><div><h2 id="profile-title">Profile</h2><small class="muted">How you appear to others, and how {{brand.Name}} shows you your mail.</small></div></div>
         <form class="admin-form" method="post" action="/settings/profile">
           <input type="hidden" name="csrf_token" value="{{.CSRF}}">
           <div class="form-grid">
@@ -29,7 +30,7 @@
             {{end}}
           </fieldset>
           {{end}}
-          <label>Signature<textarea name="signature" rows="4" maxlength="2000" dir="auto">{{.Profile.Signature}}</textarea><small class="muted">Plain text added under new messages, replies and forwards.</small></label>
+          <label>Signature<textarea name="signature" rows="4" maxlength="2000" dir="auto">{{.Profile.Signature}}</textarea><small class="muted">Plain text added under new messages, replies and forwards{{if .BrandLine}}, followed by “{{.BrandLine}}”. Without a signature, your name is used{{end}}.</small></label>
           <div class="form-action"><button class="btn primary" type="submit">Save profile</button></div>
         </form>
       </section>

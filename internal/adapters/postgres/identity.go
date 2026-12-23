@@ -284,21 +284,6 @@ func (r *IdentityRepository) SetAccountStatus(ctx context.Context, username stri
 	return nil
 }
 
-func (r *IdentityRepository) UpdatePasswordHash(ctx context.Context, username, passwordHash string) error {
-	tag, err := r.pool.Exec(ctx, `
-		UPDATE accounts
-		SET password_hash = $2, credential_version = credential_version + 1, updated_at = now()
-		WHERE username = $1
-	`, username, passwordHash)
-	if err != nil {
-		return fmt.Errorf("update password hash: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return domainidentity.ErrAccountNotFound
-	}
-	return nil
-}
-
 // UpdatePasswordHashIfCurrent performs opportunistic password rehashing as a
 // compare-and-swap. If another request intentionally reset the password after
 // authentication, the stale rehash must not overwrite that newer credential.

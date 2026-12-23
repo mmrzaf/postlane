@@ -17,7 +17,9 @@ import (
 // BrandConfig lets an installation present webmail under its own identity.
 // Every field is optional; the defaults are Postlane's own.
 type BrandConfig struct {
-	Name        string
+	Name string
+	// Named reports that the operator chose a name of their own.
+	Named       bool
 	LoginNotice string
 	// Accent is the fill colour of primary buttons and the active marker;
 	// AccentForeground is the text colour that stays readable on it.
@@ -71,7 +73,7 @@ func loadBrand() (BrandConfig, error) {
 		if utf8.RuneCountInString(name) > maxBrandNameRunes || strings.IndexFunc(name, unicode.IsControl) >= 0 {
 			return BrandConfig{}, fmt.Errorf("POSTLANE_BRAND_NAME must be 1-%d printable characters", maxBrandNameRunes)
 		}
-		brand.Name = name
+		brand.Name, brand.Named = name, name != defaultBrandName
 	}
 	if notice := strings.TrimSpace(os.Getenv("POSTLANE_BRAND_LOGIN_NOTICE")); notice != "" {
 		if utf8.RuneCountInString(notice) > maxLoginNotice || strings.IndexFunc(notice, func(r rune) bool { return unicode.IsControl(r) && r != '\n' }) >= 0 {

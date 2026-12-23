@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -234,12 +235,12 @@ func TestMTASTSTXTParsing(t *testing.T) {
 }
 
 func TestPublicDeliveryIPRejectsInternalAndReservedRanges(t *testing.T) {
-	for _, value := range []string{"127.0.0.1", "10.2.3.4", "100.64.1.2", "169.254.1.1", "192.168.1.20", "198.18.0.1", "203.0.113.20", "::1", "fc00::1", "fe80::1", "2001:db8::1"} {
+	for _, value := range []string{"127.0.0.1", "10.2.3.4", "100.64.1.2", "169.254.1.1", "192.168.1.20", "198.18.0.1", "203.0.113.20", "::1", "fc00::1", "fe80::1", "2001:db8::1", "fec0::1", "192.88.99.1", "64:ff9b::10.2.3.4", "64:ff9b::7f00:1", "64:ff9b:1::1", "2002:7f00:1::1", "2002:a00:1::1", "2001::1"} {
 		if isPublicDeliveryIP(net.ParseIP(value)) {
 			t.Fatalf("expected %s to be blocked", value)
 		}
 	}
-	for _, value := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"} {
+	for _, value := range []string{"1.1.1.1", "8.8.8.8", "2606:4700:4700::1111", "64:ff9b::8.8.8.8"} {
 		if !isPublicDeliveryIP(net.ParseIP(value)) {
 			t.Fatalf("expected %s to be public", value)
 		}
@@ -481,5 +482,84 @@ func TestEnforcedMTASTSNeverFallsBackToPlaintext(t *testing.T) {
 	case <-delivered:
 		t.Fatal("message was sent without the TLS MTA-STS requires")
 	default:
+	}
+}
+
+// refusingMX answers every connection with a 5xx greeting.
+func refusingMX(t *testing.T) (port string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Write([]byte("554 no service here\r\n"))
+			_ = conn.Close()
+		}
+	}()
+	_, port, _ = net.SplitHostPort(listener.Addr().String())
+	return port
+}
+
+func TestRefusedGreetingLetsOtherHostsAnswer(t *testing.T) {
+	t.Parallel()
+	transport := &DirectTransport{cfg: DirectConfig{Config: Config{HeloName: "mail.example.com", ConnectTimeout: time.Second, CommandTimeout: 2 * time.Second, DataTimeout: 2 * time.Second}}, port: refusingMX(t)}
+	refused := transport.deliverAddress(context.Background(), "mx1.example.net", net.ParseIP("127.0.0.1"), "a@example.com", "b@example.net", []byte("x"), false)
+	if refused.Outcome != domaindelivery.OutcomePermanent || conclusive(refused) {
+		t.Fatalf("result = %#v; want a refusal by this host only", refused)
+	}
+	if !conclusive(permanent("mx", 550, "no such user", errors.New("550"))) {
+		t.Fatal("a refused recipient must settle the delivery")
+	}
+	busy := temporary("mx2.example.net", 451, "later", errors.New("451"))
+	if got := preferTemporary(busy, refused); got.Outcome != domaindelivery.OutcomeTemporary {
+		t.Fatalf("a busy host was forgotten: %#v", got)
+	}
+	if got := preferTemporary(domaindelivery.Result{}, refused); got.Outcome != domaindelivery.OutcomePermanent {
+		t.Fatalf("every host refused, but result = %#v", got)
+	}
+}
+
+// deadHosts is a domain with many mail servers, each at several addresses.
+type deadHosts struct{ asked int }
+
+func (*deadHosts) LookupMX(context.Context, string) ([]*net.MX, error) {
+	var records []*net.MX
+	for i := range 20 {
+		records = append(records, &net.MX{Host: fmt.Sprintf("mx%d.example.net.", i), Pref: uint16(i)})
+	}
+	return records, nil
+}
+func (d *deadHosts) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	d.asked++
+	return []net.IPAddr{{IP: net.ParseIP("8.8.8.8")}, {IP: net.ParseIP("8.8.4.4")}, {IP: net.ParseIP("1.1.1.1")}}, nil
+}
+func (*deadHosts) LookupTXT(_ context.Context, name string) ([]string, error) {
+	return nil, &net.DNSError{Err: "no such host", Name: name, IsNotFound: true}
+}
+
+func TestOneAttemptTriesABoundedNumberOfServers(t *testing.T) {
+	resolver := &deadHosts{}
+	transport, err := NewDirectTransport(DirectConfig{
+		Config:        Config{HeloName: "mail.example.com", ConnectTimeout: time.Second, CommandTimeout: time.Second, DataTimeout: time.Second},
+		MTASTSTimeout: time.Second, MTASTSCacheEntries: 1,
+	}, resolver, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.port = "invalid" // no connection leaves this machine
+	result := transport.Deliver(context.Background(), domaindelivery.Job{Recipient: "b@example.net"}, domaindelivery.Message{Raw: []byte("x")})
+	if result.Outcome != domaindelivery.OutcomeTemporary {
+		t.Fatalf("result = %#v", result)
+	}
+	// Three addresses a host: the tenth address belongs to the fourth host.
+	if resolver.asked != 4 {
+		t.Fatalf("looked up %d hosts, want 4", resolver.asked)
 	}
 }

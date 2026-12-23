@@ -7,6 +7,8 @@ import (
 	"postlane/internal/domain/mail"
 )
 
+// SenderAuthorizer returns ErrUnauthorizedSender only when the account may not
+// use the address. Any other error is a fault to report as temporary.
 type SenderAuthorizer interface {
 	ListSenders(ctx context.Context, accountID string) ([]SenderIdentity, error)
 	AuthorizeSender(ctx context.Context, accountID, address string) (SenderIdentity, error)

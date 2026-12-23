@@ -217,7 +217,7 @@ func TestSubmissionRejectsStaleProtocolCredential(t *testing.T) {
 	if err := validate(0); err != nil {
 		t.Fatalf("session killed by a hash upgrade: %v", err)
 	}
-	if err := NewIdentityRepository(pool).UpdatePasswordHash(ctx, mustUsername(t, ctx, pool, accountID), hash+"-reset-0123456789"); err != nil {
+	if err := NewIdentityRepository(pool).UpdatePasswordHashAndRevokeSessions(ctx, mustUsername(t, ctx, pool, accountID), hash+"-reset-0123456789"); err != nil {
 		t.Fatal(err)
 	}
 	if err := validate(0); !errors.Is(err, submission.ErrCredentialRevoked) {

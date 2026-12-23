@@ -2,13 +2,13 @@ package inboundpolicy
 
 import (
 	"net"
-	"net/mail"
 	"net/url"
 	"path/filepath"
 	"regexp"
 	"strings"
 
 	"postlane/internal/domain/authentication"
+	domainmail "postlane/internal/domain/mail"
 )
 
 var httpURLPattern = regexp.MustCompile(`(?i)https?://[^\s<>'\"]+`)
@@ -39,8 +39,16 @@ func nativeSpamScore(in Input, localDomain string, dmarc authentication.DMARC) (
 		return score, reasons
 	}
 	parsed := in.Parsed
+	fromDomain, fromDisplay := domainmail.AuthorDomain(parsed.Authors), ""
+	if len(parsed.Authors) == 1 {
+		fromDisplay = parsed.Authors[0].Name
+	}
 	if strings.TrimSpace(parsed.FromHeader) == "" {
 		add(4, "missing From header")
+	} else if fromDomain == "" {
+		// DMARC cannot judge such a message, so its policy must not be what a
+		// forger escapes by sending two From fields or an unreadable one.
+		add(6, "From header does not name one sender domain")
 	}
 	if strings.TrimSpace(parsed.InternetMessageID) == "" {
 		add(1, "missing Message-ID")
@@ -49,7 +57,6 @@ func nativeSpamScore(in Input, localDomain string, dmarc authentication.DMARC) (
 		add(1, "missing Date header")
 	}
 
-	fromDomain, fromDisplay := parsedFromIdentity(parsed.FromHeader)
 	if fromDomain != "" && localDomain != "" && strings.EqualFold(fromDomain, localDomain) {
 		// Mail claiming to be from our own domain should authenticate as our own
 		// domain. This is a high-value deterministic anti-impersonation signal.
@@ -64,7 +71,7 @@ func nativeSpamScore(in Input, localDomain string, dmarc authentication.DMARC) (
 		}
 	}
 
-	if replyDomain := parsedReplyToDomain(parsed.ReplyToHeader); replyDomain != "" && fromDomain != "" && !strings.EqualFold(replyDomain, fromDomain) {
+	if replyDomain := replyToDomain(parsed.ReplyToHeader); replyDomain != "" && fromDomain != "" && !strings.EqualFold(replyDomain, fromDomain) {
 		add(1, "Reply-To domain differs from From domain")
 	}
 	if strings.TrimSpace(parsed.HTMLBody) != "" && strings.TrimSpace(parsed.TextBody) == "" {
@@ -127,26 +134,10 @@ func nativeSpamScore(in Input, localDomain string, dmarc authentication.DMARC) (
 	return score, reasons
 }
 
-func parsedFromIdentity(value string) (domain, display string) {
-	addresses, err := mail.ParseAddressList(strings.TrimSpace(value))
-	if err != nil || len(addresses) != 1 {
-		return "", ""
-	}
-	return addressDomain(addresses[0].Address), strings.TrimSpace(addresses[0].Name)
-}
-
-func parsedReplyToDomain(value string) string {
-	addresses, err := mail.ParseAddressList(strings.TrimSpace(value))
-	if err != nil || len(addresses) != 1 {
+func replyToDomain(value string) string {
+	mailboxes, err := domainmail.ParseReceivedMailboxes(value)
+	if err != nil {
 		return ""
 	}
-	return addressDomain(addresses[0].Address)
-}
-
-func addressDomain(address string) string {
-	at := strings.LastIndexByte(strings.TrimSpace(address), '@')
-	if at < 0 || at == len(address)-1 {
-		return ""
-	}
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(address[at+1:])), ".")
+	return domainmail.AuthorDomain(mailboxes)
 }

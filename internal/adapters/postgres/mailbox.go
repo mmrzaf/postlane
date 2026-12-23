@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,37 +21,67 @@ func NewMailboxRepository(pool *pgxpool.Pool) *MailboxRepository {
 	return &MailboxRepository{pool: pool}
 }
 
-// mailboxSearchFilter narrows a folder to messages whose text matches the
-// query or whose visible recipients contain it. The matches are collected
-// first and then intersected with the folder: written as an OR inside the
-// folder scan, the recipient test stops PostgreSQL from using the text index
-// and the search probes every message in the folder. Sent searches every
-// recipient, including Bcc.
-const mailboxSearchFilter = `
+// listFilter builds the conditions of a list over mailbox_messages mm.
+//
+// Free text is matched by collecting the matching messages first and then
+// intersecting them with the view: written as an OR inside the folder scan, the
+// recipient test stops PostgreSQL from using the text index and the search
+// probes every message in the folder. Recipients other than To and Cc are found
+// only by the account that sent the message, so a search never reveals who else
+// was blind-copied. The from:, to: and subject: conditions probe one message
+// each and need no index.
+func listFilter(accountID string, view mailbox.View, search mailbox.Search) (string, pgx.NamedArgs) {
+	args := pgx.NamedArgs{"account_id": accountID}
+	var where strings.Builder
+	where.WriteString("mm.account_id = @account_id::uuid")
+	switch folder := view.Folder(); {
+	case folder != "":
+		args["folder"] = string(folder)
+		where.WriteString(" AND mm.folder = @folder")
+	case view == mailbox.ViewStarred:
+		where.WriteString(" AND mm.is_starred AND mm.folder NOT IN ('spam', 'trash')")
+	}
+
+	const recipientMatches = `strpos(lower(mr.address), lower(@%s)) > 0
+              AND (mr.recipient_type IN ('to', 'cc') OR EXISTS (
+                SELECT 1 FROM messages own
+                WHERE own.id = mr.message_id AND own.submitted_by_account_id = @account_id::uuid
+              ))`
+	if search.Text != "" {
+		args["query"] = search.Text
+		where.WriteString(`
           AND mm.message_id IN (
             SELECT s.id FROM messages s
             WHERE s.search_vector @@ websearch_to_tsquery('simple', @query)
             UNION
             SELECT mr.message_id FROM message_recipients mr
-            WHERE (@folder = 'sent' OR mr.recipient_type IN ('to', 'cc'))
-              AND mr.address ILIKE '%' || @query || '%'
-          )`
+            WHERE ` + fmt.Sprintf(recipientMatches, "query") + `
+          )`)
+	}
+	narrow := func(kind string, values []string, condition string) {
+		for i, value := range values {
+			name := fmt.Sprintf("%s%d", kind, i)
+			args[name] = value
+			where.WriteString("\n          AND EXISTS (" + fmt.Sprintf(condition, name) + ")")
+		}
+	}
+	narrow("from", search.From, `SELECT 1 FROM messages f WHERE f.id = mm.message_id AND strpos(lower(f.from_header), lower(@%s)) > 0`)
+	narrow("subject", search.Subject, `SELECT 1 FROM messages f WHERE f.id = mm.message_id AND strpos(lower(f.subject), lower(@%s)) > 0`)
+	narrow("to", search.To, `SELECT 1 FROM message_recipients mr WHERE mr.message_id = mm.message_id AND `+recipientMatches)
+	if search.HasAttachment {
+		where.WriteString(" AND EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = mm.message_id)")
+	}
+	return where.String(), args
+}
 
 func (r *MailboxRepository) ListMessages(ctx context.Context, accountID string, opts mailbox.ListOptions) (mailbox.Page, error) {
-	filter := ""
-	if opts.Query != "" {
-		filter = mailboxSearchFilter
-	}
+	where, args := listFilter(accountID, opts.View, opts.Search)
 	var total int
-	err := r.pool.QueryRow(ctx, `
-        SELECT count(*)
-        FROM mailbox_messages mm
-        WHERE mm.account_id = @account_id::uuid
-          AND mm.folder = @folder`+filter, pgx.NamedArgs{"account_id": accountID, "folder": string(opts.Folder), "query": opts.Query}).Scan(&total)
-	if err != nil {
+	if err := r.pool.QueryRow(ctx, "SELECT count(*) FROM mailbox_messages mm WHERE "+where, args).Scan(&total); err != nil {
 		return mailbox.Page{}, fmt.Errorf("count mailbox messages: %w", err)
 	}
 
+	args["limit"], args["offset"] = opts.Limit, opts.Offset
 	rows, err := r.pool.Query(ctx, `
         SELECT
             mm.id::text,
@@ -72,11 +103,10 @@ func (r *MailboxRepository) ListMessages(ctx context.Context, accountID string, 
             m.received_at
         FROM mailbox_messages mm
         JOIN messages m ON m.id = mm.message_id
-        WHERE mm.account_id = @account_id::uuid
-          AND mm.folder = @folder`+filter+`
+        WHERE `+where+`
         ORDER BY mm.created_at DESC, mm.id DESC
         LIMIT @limit OFFSET @offset
-    `, pgx.NamedArgs{"account_id": accountID, "folder": string(opts.Folder), "query": opts.Query, "limit": opts.Limit, "offset": opts.Offset})
+    `, args)
 	if err != nil {
 		return mailbox.Page{}, fmt.Errorf("query mailbox messages: %w", err)
 	}
@@ -104,6 +134,8 @@ func (r *MailboxRepository) ListMessages(ctx context.Context, accountID string, 
 func (r *MailboxRepository) GetMessage(ctx context.Context, accountID, mailboxID string) (mailbox.MessageDetail, error) {
 	var result mailbox.MessageDetail
 	var folder, previousFolder string
+	var checked bool
+	var check mailbox.SenderCheck
 	err := r.pool.QueryRow(ctx, `
         SELECT
             mm.id::text,
@@ -126,14 +158,22 @@ func (r *MailboxRepository) GetMessage(ctx context.Context, accountID, mailboxID
             mm.is_read,
             mm.is_starred,
             m.received_at,
-            m.message_date
+            m.message_date,
+            ms.message_id IS NOT NULL,
+            COALESCE(ms.dmarc_from_domain, ''),
+            COALESCE(ms.spf_result, ''),
+            COALESCE(ms.dkim_result, ''),
+            COALESCE(ms.dmarc_result, ''),
+            COALESCE(ms.spam_reasons, '{}')
         FROM mailbox_messages mm
         JOIN messages m ON m.id = mm.message_id
+        LEFT JOIN message_security ms ON ms.message_id = m.id
         WHERE mm.account_id = $1::uuid AND mm.id = $2::uuid
     `, accountID, mailboxID).Scan(
 		&result.MailboxID, &result.MessageID, &result.TraceID, &result.InternetMessageID, &result.InReplyTo, &result.References, &result.ThreadKey, &result.EnvelopeSender,
 		&result.EnvelopeRecipient, &result.From, &result.ReplyTo, &result.Subject, &result.TextBody,
 		&result.HTMLBody, &result.DerivedText, &folder, &previousFolder, &result.IsRead, &result.IsStarred, &result.ReceivedAt, &result.MessageDate,
+		&checked, &check.Domain, &check.SPF, &check.DKIM, &check.DMARC, &check.Reasons,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return mailbox.MessageDetail{}, mailbox.ErrMessageNotFound
@@ -143,6 +183,9 @@ func (r *MailboxRepository) GetMessage(ctx context.Context, accountID, mailboxID
 	}
 	result.Folder = mailbox.Folder(folder)
 	result.PreviousFolder = mailbox.Folder(previousFolder)
+	if checked {
+		result.Check = &check
+	}
 
 	recipients, err := r.pool.Query(ctx, `
         SELECT recipient_type, address
@@ -233,6 +276,54 @@ func (r *MailboxRepository) Conversation(ctx context.Context, accountID, threadK
 	}
 	slices.Reverse(items)
 	return items, nil
+}
+
+func (r *MailboxRepository) Original(ctx context.Context, accountID, mailboxID string, limit int) ([]byte, error) {
+	var original []byte
+	err := r.pool.QueryRow(ctx, `
+        SELECT convert_to(m.transport_headers, 'UTF8') ||
+               CASE WHEN $3::int > 0 THEN substring(m.raw_message FROM 1 FOR $3::int) ELSE m.raw_message END
+        FROM mailbox_messages mm
+        JOIN messages m ON m.id = mm.message_id
+        WHERE mm.account_id = $1::uuid AND mm.id = $2::uuid
+    `, accountID, mailboxID, limit).Scan(&original)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, mailbox.ErrMessageNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query original message: %w", err)
+	}
+	return original, nil
+}
+
+func (r *MailboxRepository) Correspondents(ctx context.Context, accountID string, limit int) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `
+        (
+            SELECT mr.address
+            FROM mailbox_messages mm
+            JOIN message_recipients mr ON mr.message_id = mm.message_id
+            WHERE mm.account_id = $1::uuid AND mm.folder = 'sent' AND mr.recipient_type IN ('to', 'cc', 'bcc')
+            ORDER BY mm.created_at DESC, mm.id DESC, mr.created_at, mr.id
+            LIMIT $2
+        )
+        UNION ALL
+        (
+            SELECT m.from_header
+            FROM mailbox_messages mm
+            JOIN messages m ON m.id = mm.message_id
+            WHERE mm.account_id = $1::uuid AND mm.folder IN ('inbox', 'archive')
+            ORDER BY mm.created_at DESC, mm.id DESC
+            LIMIT $2
+        )
+    `, accountID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query correspondents: %w", err)
+	}
+	values, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("collect correspondents: %w", err)
+	}
+	return values, nil
 }
 
 func (r *MailboxRepository) GetAttachment(ctx context.Context, accountID, attachmentID string) (mailbox.Attachment, error) {

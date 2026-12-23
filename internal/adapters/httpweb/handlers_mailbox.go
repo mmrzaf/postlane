@@ -13,6 +13,8 @@ import (
 
 	appdelivery "postlane/internal/application/delivery"
 	"postlane/internal/application/mailbox"
+	domainmail "postlane/internal/domain/mail"
+	"postlane/internal/domain/textutil"
 )
 
 type mailboxPageData struct {
@@ -26,6 +28,8 @@ type mailboxPageData struct {
 	SelfURL      string
 	SelectAllURL string
 	SelectAll    bool
+	// SearchAllURL repeats a search within one view over all mail.
+	SearchAllURL string
 	Flash        *flash
 }
 
@@ -38,6 +42,8 @@ type messagePageData struct {
 	Conversation []mailbox.MessageSummary
 	// Delivery is the per-recipient state of a message this account sent.
 	Delivery []appdelivery.RecipientStatus
+	// Unsubscribe is how to leave the mailing list the message came from.
+	Unsubscribe domainmail.Unsubscribe
 }
 
 // addressees splits a message's header recipients for display. Bcc is shown
@@ -74,7 +80,7 @@ type hiddenField struct{ Name, Value string }
 
 func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
-		http.NotFound(w, r)
+		s.errorPage(w, r, http.StatusNotFound, "")
 		return
 	}
 	http.Redirect(w, r, "/mail/inbox", http.StatusSeeOther)
@@ -84,28 +90,37 @@ const mailboxPageSize = 50
 
 func (s *Server) handleMailbox(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	folder := mailbox.Folder(strings.ToLower(r.PathValue("folder")))
-	if !folder.Valid() {
-		http.NotFound(w, r)
+	view := mailbox.View(strings.ToLower(r.PathValue("view")))
+	if !view.Valid() {
+		s.errorPage(w, r, http.StatusNotFound, "")
 		return
 	}
 	pageNumber := parsePositiveInt(r.URL.Query().Get("page"), 1)
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	page, err := s.mailbox.List(r.Context(), session.Account.ID, mailbox.ListOptions{
-		Folder: folder, Query: query, Limit: mailboxPageSize, Offset: (pageNumber - 1) * mailboxPageSize,
+	list, err := s.mailbox.List(r.Context(), session.Account.ID, mailbox.ListOptions{
+		View: view, Query: query, Limit: mailboxPageSize, Offset: (pageNumber - 1) * mailboxPageSize,
 	})
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	view, err := s.pageChrome(w, r, folderTitle(folder), folder)
+	if len(list.Messages) == 0 && pageNumber > 1 {
+		// The last page was emptied by a move or a delete.
+		last := max(1, (list.Total+mailboxPageSize-1)/mailboxPageSize)
+		http.Redirect(w, r, mailboxURL(view, query, last), http.StatusSeeOther)
+		return
+	}
+	page, err := s.pageChrome(r, viewTitle(view), view)
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
 	data := mailboxPageData{
-		chrome: view, Page: page, Query: query, PageNumber: pageNumber,
-		SelfURL: mailboxURL(folder, query, pageNumber), SelectAll: r.URL.Query().Get("select") == "all",
+		chrome: page, Page: list, Query: query, PageNumber: pageNumber,
+		SelfURL: mailboxURL(view, query, pageNumber), SelectAll: r.URL.Query().Get("select") == "all",
+	}
+	if query != "" && view != mailbox.ViewAll {
+		data.SearchAllURL = mailboxURL(mailbox.ViewAll, query, 1)
 	}
 	if strings.Contains(data.SelfURL, "?") {
 		data.SelectAllURL = data.SelfURL + "&select=all"
@@ -116,10 +131,10 @@ func (s *Server) handleMailbox(w http.ResponseWriter, r *http.Request) {
 		data.Flash = &f
 	}
 	if pageNumber > 1 {
-		data.PrevURL = mailboxURL(folder, query, pageNumber-1)
+		data.PrevURL = mailboxURL(view, query, pageNumber-1)
 	}
-	if page.Offset+len(page.Messages) < page.Total {
-		data.NextURL = mailboxURL(folder, query, pageNumber+1)
+	if list.Offset+len(list.Messages) < list.Total {
+		data.NextURL = mailboxURL(view, query, pageNumber+1)
 	}
 	s.render(w, http.StatusOK, "mailbox", data)
 }
@@ -140,13 +155,17 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 	if title == "" {
 		title = "(no subject)"
 	}
-	page, err := s.pageChrome(w, r, title, detail.Folder)
+	page, err := s.pageChrome(r, title, mailbox.View(detail.Folder))
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
 	data := messagePageData{chrome: page, Message: detail, Attachments: listedAttachments(detail), Conversation: conversation}
 	data.To, data.Cc, data.Bcc = addressees(detail)
+	if data.Unsubscribe, err = s.mailbox.Unsubscribe(r.Context(), session.Account.ID, detail); err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
 	if detail.Folder == mailbox.FolderSent {
 		status, err := s.statuses.MessageStatus(r.Context(), session.Account.ID, detail.TraceID)
 		switch {
@@ -160,6 +179,49 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 	s.render(w, http.StatusOK, "message", data)
 }
 
+type originalPageData struct {
+	chrome
+	MailboxID string
+	Subject   string
+	Headers   string
+}
+
+// handleOriginal shows a message's headers as they arrived.
+func (s *Server) handleOriginal(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	detail, err := s.mailbox.Open(r.Context(), session.Account.ID, r.PathValue("id"))
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	headers, err := s.mailbox.Headers(r.Context(), session.Account.ID, detail.MailboxID)
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	page, err := s.pageChrome(r, "Original message", mailbox.View(detail.Folder))
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	s.render(w, http.StatusOK, "original", originalPageData{
+		chrome: page, MailboxID: detail.MailboxID, Subject: detail.Subject,
+		Headers: textutil.ValidText(textutil.Legacy8Bit(strings.ReplaceAll(string(headers), "\r\n", "\n"))),
+	})
+}
+
+// handleOriginalDownload serves the complete message as an .eml file.
+func (s *Server) handleOriginalDownload(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	mailboxID := r.PathValue("id")
+	original, err := s.mailbox.Original(r.Context(), session.Account.ID, mailboxID)
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	s.serveDownload(w, "message/rfc822", "message-"+mailboxID[:8]+".eml", original)
+}
+
 func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
 	detail, err := s.mailbox.Open(r.Context(), session.Account.ID, r.PathValue("id"))
@@ -168,7 +230,7 @@ func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(detail.HTMLBody) == "" {
-		http.NotFound(w, r)
+		s.errorPage(w, r, http.StatusNotFound, "")
 		return
 	}
 
@@ -257,15 +319,19 @@ func (s *Server) handleAttachment(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(filename) == "" {
 		filename = "attachment"
 	}
+	s.serveDownload(w, contentType, filename, attachment.Content)
+}
+
+// serveDownload sends the sender's bytes as a file. Should a client ever
+// render one instead of saving it, it runs with no origin, scripts or network.
+func (s *Server) serveDownload(w http.ResponseWriter, contentType, filename string, content []byte) {
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", stdmime.FormatMediaType("attachment", map[string]string{"filename": filename}))
-	// Attachments are the sender's bytes. Should a client ever render one
-	// instead of saving it, it runs with no origin, scripts or network.
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
-	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(attachment.Content)), 10))
+	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(content)), 10))
 	s.extendTransfer(w, false)
 	w.Header().Set("Cache-Control", "private, no-store")
-	_, _ = w.Write(attachment.Content)
+	_, _ = w.Write(content)
 }
 
 func (s *Server) handleSetStar(w http.ResponseWriter, r *http.Request) {
@@ -317,7 +383,7 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		deleted, err = s.mailbox.DeleteForever(r.Context(), accountID, ids)
 		result = flash{Kind: flashDeleted, Count: deleted}
 	default:
-		http.Error(w, "invalid request", http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, "")
 		return
 	}
 	switch {
@@ -340,10 +406,10 @@ func (s *Server) confirmDeleteForever(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	if len(ids) > mailbox.MaxSelection {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, "")
 		return
 	}
-	page, err := s.pageChrome(w, r, "Delete forever", mailbox.FolderTrash)
+	page, err := s.pageChrome(r, "Delete forever", mailbox.View(mailbox.FolderTrash))
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
@@ -364,7 +430,7 @@ func (s *Server) confirmDeleteForever(w http.ResponseWriter, r *http.Request, id
 
 func (s *Server) handleEmptyTrashConfirm(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	trash, err := s.mailbox.List(r.Context(), session.Account.ID, mailbox.ListOptions{Folder: mailbox.FolderTrash, Limit: 1})
+	trash, err := s.mailbox.List(r.Context(), session.Account.ID, mailbox.ListOptions{View: mailbox.View(mailbox.FolderTrash), Limit: 1})
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
@@ -373,7 +439,7 @@ func (s *Server) handleEmptyTrashConfirm(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, "/mail/trash", http.StatusSeeOther)
 		return
 	}
-	page, err := s.pageChrome(w, r, "Empty trash", mailbox.FolderTrash)
+	page, err := s.pageChrome(r, "Empty trash", mailbox.View(mailbox.FolderTrash))
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
@@ -420,12 +486,12 @@ func (s *Server) handleEmptyTrash(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMailboxError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, mailbox.ErrMessageNotFound), errors.Is(err, mailbox.ErrAttachmentNotFound):
-		http.NotFound(w, r)
+		s.errorPage(w, r, http.StatusNotFound, "")
 	case errors.Is(err, mailbox.ErrInvalidFolder), errors.Is(err, mailbox.ErrInvalidQuery), errors.Is(err, mailbox.ErrTooManySelected):
-		http.Error(w, "invalid request", http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, "")
 	default:
 		s.logger.Error("mailbox request failed", "error", err, "method", r.Method, "path", r.URL.Path)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
 	}
 }
 
@@ -437,7 +503,7 @@ func parsePositiveInt(value string, fallback int) int {
 	return n
 }
 
-func mailboxURL(folder mailbox.Folder, query string, page int) string {
+func mailboxURL(view mailbox.View, query string, page int) string {
 	values := url.Values{}
 	if query != "" {
 		values.Set("q", query)
@@ -446,14 +512,21 @@ func mailboxURL(folder mailbox.Folder, query string, page int) string {
 		values.Set("page", strconv.Itoa(page))
 	}
 	if len(values) == 0 {
-		return "/mail/" + string(folder)
+		return "/mail/" + string(view)
 	}
-	return "/mail/" + string(folder) + "?" + values.Encode()
+	return "/mail/" + string(view) + "?" + values.Encode()
 }
 
-func folderTitle(folder mailbox.Folder) string {
-	if folder == "" {
+// viewTitle names a view for people; a page without one is Inbox.
+func viewTitle(view mailbox.View) string {
+	switch view {
+	case "":
 		return "Inbox"
+	case mailbox.ViewAll:
+		return "All mail"
+	default:
+		return strings.ToUpper(string(view[:1])) + string(view[1:])
 	}
-	return strings.ToUpper(string(folder[:1])) + string(folder[1:])
 }
+
+func folderTitle(folder mailbox.Folder) string { return viewTitle(mailbox.View(folder)) }

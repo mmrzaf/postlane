@@ -8,6 +8,8 @@ import (
 	"net/textproto"
 	"strings"
 	"time"
+
+	domainmail "postlane/internal/domain/mail"
 )
 
 // prepareRawSubmission validates the RFC 5322 header section accepted from an
@@ -22,6 +24,11 @@ func (s *Service) prepareRawSubmission(raw []byte, now time.Time) ([]byte, rawHe
 	}
 
 	for name, values := range header {
+		// "From :" is obsolete syntax that many receivers still read as From, so
+		// letting it through would carry a second, unchecked sender.
+		if !domainmail.ValidFieldName(name) {
+			return nil, rawHeaderInfo{}, fmt.Errorf("%w: invalid header field name %q", ErrInvalidMessage, name)
+		}
 		lower := strings.ToLower(name)
 		if forbiddenSubmissionHeader(lower) {
 			return nil, rawHeaderInfo{}, fmt.Errorf("%w: %s is controlled by the mail server", ErrInvalidMessage, name)
@@ -42,8 +49,9 @@ func (s *Service) prepareRawSubmission(raw []byte, now time.Time) ([]byte, rawHe
 
 	for _, name := range []string{"To", "Cc", "Reply-To"} {
 		if value := strings.TrimSpace(header.Get(name)); value != "" {
-			addresses, parseErr := mail.ParseAddressList(value)
-			if parseErr != nil || len(addresses) == 0 {
+			// An empty group ("undisclosed-recipients:;") is how clients address
+			// a message whose recipients are all blind copies.
+			if _, err := domainmail.ParseMailboxes(value); err != nil {
 				return nil, rawHeaderInfo{}, fmt.Errorf("%w: invalid %s header", ErrInvalidMessage, name)
 			}
 		}

@@ -2,24 +2,17 @@ package mime
 
 import (
 	"bytes"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
-	"mime/quotedprintable"
 	stdmail "net/mail"
 	"strconv"
 	"strings"
-	"unicode/utf8"
-
-	"golang.org/x/text/encoding"
-	"golang.org/x/text/encoding/charmap"
-	"golang.org/x/text/encoding/htmlindex"
-	"golang.org/x/text/transform"
 
 	domainmail "postlane/internal/domain/mail"
+	"postlane/internal/domain/textutil"
 )
 
 var (
@@ -52,32 +45,40 @@ func NewParser(maxMessageBytes int64) (*Parser, error) {
 	}, nil
 }
 
+// Parse reads as much of the message as it can. Damage inside one part, such as
+// a cut-off attachment, costs only the damaged bytes. An error means part of the
+// structure had to be left out; the result then still holds everything that was
+// readable, so a broken message is never shown empty or without its sender.
 func (p *Parser) Parse(raw []byte) (domainmail.Parsed, error) {
-	msg, err := stdmail.ReadMessage(bytes.NewReader(raw))
-	if err != nil {
-		return domainmail.Parsed{}, fmt.Errorf("read RFC 5322 message: %w", err)
+	header, body, headerErr := domainmail.ReadMessage(raw)
+	if header == nil {
+		return domainmail.Parsed{}, headerErr
 	}
 
 	result := domainmail.Parsed{
-		InternetMessageID: sanitizeText(strings.TrimSpace(msg.Header.Get("Message-ID"))),
-		InReplyTo:         firstMessageID(msg.Header.Get("In-Reply-To")),
-		References:        strings.Join(domainmail.MessageIDs(msg.Header.Get("References"), maxReferences), " "),
-		FromHeader:        decodeHeader(msg.Header.Get("From")),
-		ReplyToHeader:     decodeHeader(msg.Header.Get("Reply-To")),
-		Subject:           decodeHeader(msg.Header.Get("Subject")),
+		InternetMessageID: textutil.ValidText(strings.TrimSpace(header.Get("Message-ID"))),
+		InReplyTo:         firstMessageID(header.Get("In-Reply-To")),
+		References:        strings.Join(domainmail.MessageIDs(header.Get("References"), maxReferences), " "),
+		FromHeader:        displayAddresses(strings.Join(header["From"], ", ")),
+		ReplyToHeader:     displayAddresses(header.Get("Reply-To")),
+		Subject:           textutil.DecodeHeader(header.Get("Subject")),
 	}
-
-	if date, err := msg.Header.Date(); err == nil {
+	if authors, err := domainmail.Authors(header); err == nil {
+		result.Authors = authors
+	}
+	if date, err := header.Date(); err == nil {
 		result.Date = &date
 	}
 
-	result.Recipients = appendAddressHeader(result.Recipients, msg.Header.Get("To"), domainmail.RecipientTo)
-	result.Recipients = appendAddressHeader(result.Recipients, msg.Header.Get("Cc"), domainmail.RecipientCC)
-	result.Recipients = appendAddressHeader(result.Recipients, msg.Header.Get("Bcc"), domainmail.RecipientBCC)
+	result.Recipients = appendAddressHeader(result.Recipients, header.Get("To"), domainmail.RecipientTo)
+	result.Recipients = appendAddressHeader(result.Recipients, header.Get("Cc"), domainmail.RecipientCC)
+	result.Recipients = appendAddressHeader(result.Recipients, header.Get("Bcc"), domainmail.RecipientBCC)
 
 	parts := 0
-	if err := p.walk(stdmail.Header(msg.Header), msg.Body, 0, &parts, &result); err != nil {
-		return domainmail.Parsed{}, err
+	walkErr := p.walk(header, bytes.NewReader(body), 0, &parts, &result)
+	if mediaType, _ := parseContentType(header.Get("Content-Type")); parts == 1 && strings.HasPrefix(mediaType, "multipart/") {
+		// Declared as multipart, but the boundary is missing or never occurs.
+		result.TextBody = textutil.DecodeBody(body, "")
 	}
 
 	result.TextBody = strings.TrimSpace(result.TextBody)
@@ -85,7 +86,7 @@ func (p *Parser) Parse(raw []byte) (domainmail.Parsed, error) {
 	if result.TextBody == "" && result.HTMLBody != "" {
 		result.DerivedText = TextFromHTML(result.HTMLBody)
 	}
-	return result, nil
+	return result, errors.Join(headerErr, walkErr)
 }
 
 func (p *Parser) walk(header stdmail.Header, body io.Reader, depth int, parts *int, result *domainmail.Parsed) error {
@@ -98,39 +99,21 @@ func (p *Parser) walk(header stdmail.Header, body io.Reader, depth int, parts *i
 	}
 
 	mediaType, params := parseContentType(header.Get("Content-Type"))
-	decodedBody := decodeTransferEncoding(header.Get("Content-Transfer-Encoding"), body)
-
 	if strings.HasPrefix(mediaType, "multipart/") {
-		boundary := params["boundary"]
-		if boundary == "" {
-			return fmt.Errorf("multipart content type missing boundary")
-		}
-		reader := multipart.NewReader(decodedBody, boundary)
-		for {
-			part, err := reader.NextPart()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				return fmt.Errorf("read MIME multipart: %w", err)
-			}
-			if err := p.walk(stdmail.Header(part.Header), part, depth+1, parts, result); err != nil {
-				_ = part.Close()
-				return err
-			}
-			if err := part.Close(); err != nil {
-				return fmt.Errorf("close MIME part: %w", err)
-			}
-		}
-		return nil
+		return p.walkMultipart(params["boundary"], body, depth, parts, result)
 	}
 
 	disposition, dispositionParams := parseDisposition(header.Get("Content-Disposition"))
-	filename := decodeHeader(dispositionParams["filename"])
+	filename := textutil.DecodeHeader(dispositionParams["filename"])
 	if filename == "" {
-		filename = decodeHeader(params["name"])
+		filename = textutil.DecodeHeader(params["name"])
 	}
 	contentID := strings.Trim(strings.TrimSpace(header.Get("Content-ID")), "<>")
+
+	content, err := p.readContent(header.Get("Content-Transfer-Encoding"), body)
+	if err != nil {
+		return err
+	}
 
 	// Only inline text/plain and text/html without a name form the readable
 	// body. Every other leaf (a forwarded message/rfc822, a text/calendar
@@ -138,34 +121,67 @@ func (p *Parser) walk(header stdmail.Header, body io.Reader, depth int, parts *i
 	bodyText := (mediaType == "text/plain" || mediaType == "text/html") &&
 		disposition != "attachment" && filename == "" && contentID == ""
 	if !bodyText {
-		content, err := readAllLimited(decodedBody, p.maxPartBytes)
-		if err != nil {
-			return err
-		}
 		if filename == "" {
 			filename = derivedFilename(mediaType, *parts)
 		}
 		result.Attachments = append(result.Attachments, domainmail.Attachment{
-			Filename:    sanitizeText(filename),
-			ContentType: sanitizeText(mediaType),
-			ContentID:   sanitizeText(contentID),
-			Disposition: sanitizeText(disposition),
+			Filename:    textutil.VisibleText(filename),
+			ContentType: textutil.ValidText(mediaType),
+			ContentID:   textutil.ValidText(contentID),
+			Disposition: textutil.ValidText(disposition),
 			Content:     content,
 		})
 		return nil
 	}
 
-	content, err := readAllLimited(decodedBody, p.maxPartBytes)
-	if err != nil {
-		return err
-	}
-	text := decodeText(content, params["charset"])
+	text := textutil.DecodeBody(content, params["charset"])
 	if mediaType == "text/plain" {
 		result.TextBody = appendBody(result.TextBody, text)
 	} else {
 		result.HTMLBody = appendBody(result.HTMLBody, text)
 	}
 	return nil
+}
+
+func (p *Parser) walkMultipart(boundary string, body io.Reader, depth int, parts *int, result *domainmail.Parsed) error {
+	if boundary == "" {
+		return errors.New("multipart content type missing boundary")
+	}
+	reader := multipart.NewReader(body, boundary)
+	for {
+		// NextRawPart leaves the transfer encoding to readContent; NextPart
+		// would decode quoted-printable itself and fail on the first stray "=".
+		part, err := reader.NextRawPart()
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			// The closing boundary may be missing from a truncated message.
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read MIME multipart: %w", err)
+		}
+		if err := p.walk(stdmail.Header(part.Header), part, depth+1, parts, result); err != nil {
+			return err
+		}
+	}
+}
+
+// readContent decodes one leaf part. Damage does not lose the readable rest.
+func (p *Parser) readContent(encoding string, body io.Reader) ([]byte, error) {
+	// Decoding only ever shrinks a part, so the encoded size bounds both.
+	data, err := io.ReadAll(io.LimitReader(body, p.maxPartBytes+1))
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, fmt.Errorf("read MIME part: %w", err)
+	}
+	if int64(len(data)) > p.maxPartBytes {
+		return nil, ErrPartTooLarge
+	}
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "base64":
+		data = decodeBase64(data)
+	case "quoted-printable":
+		data = decodeQuotedPrintable(data)
+	}
+	return data, nil
 }
 
 // derivedFilename names an attachment the sender left unnamed, so it can be
@@ -202,118 +218,35 @@ func parseContentType(raw string) (string, map[string]string) {
 	if strings.TrimSpace(raw) == "" {
 		return "text/plain", map[string]string{"charset": "us-ascii"}
 	}
-	mediaType, params, err := mime.ParseMediaType(raw)
-	if err != nil {
-		mediaType = strings.TrimSpace(strings.SplitN(raw, ";", 2)[0])
-		params = map[string]string{}
-	}
-	return strings.ToLower(mediaType), params
+	return parseMediaType(raw)
 }
 
 func parseDisposition(raw string) (string, map[string]string) {
 	if strings.TrimSpace(raw) == "" {
 		return "", map[string]string{}
 	}
-	disposition, params, err := mime.ParseMediaType(raw)
-	if err != nil {
-		disposition = strings.TrimSpace(strings.SplitN(raw, ";", 2)[0])
-		params = map[string]string{}
-	}
-	return strings.ToLower(disposition), params
-}
-
-func decodeTransferEncoding(raw string, body io.Reader) io.Reader {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "base64":
-		return base64.NewDecoder(base64.StdEncoding, body)
-	case "quoted-printable":
-		return quotedprintable.NewReader(body)
-	default:
-		return body
-	}
-}
-
-func readAllLimited(r io.Reader, max int64) ([]byte, error) {
-	limited := io.LimitReader(r, max+1)
-	data, err := io.ReadAll(limited)
-	if err != nil {
-		return nil, fmt.Errorf("read MIME part: %w", err)
-	}
-	if int64(len(data)) > max {
-		return nil, ErrPartTooLarge
-	}
-	return data, nil
+	return parseMediaType(raw)
 }
 
 func appendAddressHeader(dst []domainmail.Recipient, raw string, kind domainmail.RecipientType) []domainmail.Recipient {
-	if strings.TrimSpace(raw) == "" {
-		return dst
-	}
-	addresses, err := stdmail.ParseAddressList(raw)
+	mailboxes, err := domainmail.ParseReceivedMailboxes(raw)
 	if err != nil {
 		return dst
 	}
-	for _, address := range addresses {
-		value := sanitizeText(strings.TrimSpace(address.Address))
-		if value == "" {
-			continue
+	for _, mailbox := range mailboxes {
+		if address := strings.TrimSpace(mailbox.Address); address != "" {
+			dst = append(dst, domainmail.Recipient{Type: kind, Address: address})
 		}
-		dst = append(dst, domainmail.Recipient{Type: kind, Address: value})
 	}
 	return dst
 }
 
-var headerDecoder = &mime.WordDecoder{CharsetReader: func(charset string, input io.Reader) (io.Reader, error) {
-	enc := lookupCharset(charset)
-	if enc == nil {
-		return nil, fmt.Errorf("unsupported charset %q", charset)
+// displayAddresses renders an address field as readable text that still parses.
+func displayAddresses(raw string) string {
+	if mailboxes, err := domainmail.ParseReceivedMailboxes(raw); err == nil {
+		return domainmail.FormatMailboxes(mailboxes)
 	}
-	return transform.NewReader(input, enc.NewDecoder()), nil
-}}
-
-func decodeHeader(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	decoded, err := headerDecoder.DecodeHeader(raw)
-	if err != nil {
-		decoded = raw
-	}
-	return sanitizeText(strings.TrimSpace(decoded))
-}
-
-// lookupCharset resolves a MIME charset label with the WHATWG table browsers
-// use, so mail decodes the way the sender's client most likely rendered it
-// (for example iso-8859-1 and us-ascii as windows-1252).
-func lookupCharset(label string) encoding.Encoding {
-	label = strings.ToLower(strings.TrimSpace(label))
-	if label == "" {
-		return nil
-	}
-	enc, err := htmlindex.Get(label)
-	if err != nil {
-		return nil
-	}
-	return enc
-}
-
-// decodeText converts a text part to UTF-8. Undeclared or unknown charsets are
-// read as UTF-8 when valid and otherwise as windows-1252, the most common
-// legacy encoding of undeclared 8-bit mail, so no byte is lost to U+FFFD.
-func decodeText(data []byte, charset string) string {
-	if enc := lookupCharset(charset); enc != nil {
-		if decoded, err := enc.NewDecoder().Bytes(data); err == nil {
-			return sanitizeText(string(decoded))
-		}
-	}
-	if utf8.Valid(data) {
-		return sanitizeText(string(data))
-	}
-	decoded, err := charmap.Windows1252.NewDecoder().Bytes(data)
-	if err != nil {
-		return sanitizeText(strings.ToValidUTF8(string(data), "\uFFFD"))
-	}
-	return sanitizeText(string(decoded))
+	return textutil.DecodeHeader(raw)
 }
 
 func appendBody(existing, value string) string {
@@ -325,12 +258,4 @@ func appendBody(existing, value string) string {
 		return value
 	}
 	return existing + "\n\n" + value
-}
-
-func sanitizeText(value string) string {
-	value = strings.ReplaceAll(value, "\x00", "�")
-	if utf8.ValidString(value) {
-		return value
-	}
-	return strings.ToValidUTF8(value, "�")
 }

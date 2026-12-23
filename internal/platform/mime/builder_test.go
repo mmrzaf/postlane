@@ -111,3 +111,33 @@ func TestBuilderFoldsLongHeadersWithinRFCLineLimit(t *testing.T) {
 		t.Fatalf("recipients=%d want=%d", len(parsed.Recipients), len(to))
 	}
 }
+
+func TestBuilderSendsTextAndHTMLAsAlternatives(t *testing.T) {
+	builder, err := NewBuilder("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parser, err := NewParser(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, attachments := range map[string][]domainmail.BuildAttachment{
+		"alone":            nil,
+		"with attachments": {{Filename: "a.txt", ContentType: "text/plain", Content: []byte("file")}, {Filename: "empty.txt", ContentType: "text/plain"}},
+	} {
+		raw, err := builder.Build(domainmail.BuildInput{
+			From: "support@example.com", To: []string{"bob@example.net"}, Subject: "s", TextBody: "سلام text", HTMLBody: "<p>سلام text</p>",
+			Attachments: attachments, MessageID: "<m1@example.com>", DateHeader: "Fri, 14 Aug 2026 12:00:00 +0000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if text, html := strings.Index(string(raw), "text/plain"), strings.Index(string(raw), "text/html"); text < 0 || html < text {
+			t.Errorf("%s: the preferred form must come last", name)
+		}
+		parsed, err := parser.Parse(raw)
+		if err != nil || parsed.TextBody != "سلام text" || parsed.HTMLBody != "<p>سلام text</p>" || len(parsed.Attachments) != len(attachments) {
+			t.Errorf("%s: parsed %+v, %v", name, parsed, err)
+		}
+	}
+}

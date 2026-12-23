@@ -61,8 +61,8 @@ func (s *Server) apiUnauthorized(w http.ResponseWriter, message string) {
 // IP; successful requests are limited per account. Sharing the login gate
 // would let a polling backend lock administrators out of webmail.
 func (s *Server) authenticateAPI(w http.ResponseWriter, r *http.Request) (string, bool) {
-	clientIP := s.clientIP(r)
-	if err := s.apiFailures.Allow(clientIP, clientIP); err != nil {
+	client := s.clientKey(r)
+	if err := s.apiFailures.Allow(client, client); err != nil {
 		s.apiRateLimited(w)
 		return "", false
 	}
@@ -75,7 +75,7 @@ func (s *Server) authenticateAPI(w http.ResponseWriter, r *http.Request) (string
 	if err != nil {
 		if errors.Is(err, appauth.ErrInvalidCredentials) {
 			s.metric("api_auth_failure_total")
-			s.apiFailures.RecordFailure(clientIP)
+			s.apiFailures.RecordFailure(client)
 			s.apiUnauthorized(w, "invalid application credential")
 			return "", false
 		}

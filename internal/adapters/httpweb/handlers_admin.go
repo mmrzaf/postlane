@@ -74,12 +74,12 @@ type adminLogsData struct {
 	Entries []operations.LogEntry
 }
 
-func (s *Server) baseWithWriter(w http.ResponseWriter, r *http.Request, title, section string) adminBaseData {
+func (s *Server) adminBase(r *http.Request, title, section string) adminBaseData {
 	session := sessionFromContext(r.Context())
 	return adminBaseData{
 		Title: title, Domain: s.cfg.Domain, Username: session.Account.Username,
-		DisplayName: session.Account.DisplayName, CSRF: s.ensureCSRFCookie(w, r), Zone: s.zone(session.Account), Section: section,
-		Flash: strings.TrimSpace(r.URL.Query().Get("ok")),
+		DisplayName: session.Account.DisplayName, CSRF: csrfFromContext(r.Context()), Zone: s.zone(session.Account), Section: section,
+		Flash: adminNotices[r.URL.Query().Get("done")],
 	}
 }
 
@@ -90,7 +90,7 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, http.StatusOK, "admin-dashboard", adminDashboardData{
-		adminBaseData: s.baseWithWriter(w, r, "Admin", "dashboard"), Summary: summary,
+		adminBaseData: s.adminBase(r, "Admin", "dashboard"), Summary: summary,
 		DKIMSelector:    s.cfg.DKIMSelector,
 		CatchAllEnabled: s.cfg.CatchAllEnabled, CatchAllAccount: s.cfg.CatchAllAccount,
 	})
@@ -102,7 +102,7 @@ func (s *Server) handleAdminAccounts(w http.ResponseWriter, r *http.Request) {
 		s.adminError(w, r, "list accounts", err)
 		return
 	}
-	s.render(w, http.StatusOK, "admin-accounts", adminAccountsData{adminBaseData: s.baseWithWriter(w, r, "Accounts", "accounts"), Accounts: accounts})
+	s.render(w, http.StatusOK, "admin-accounts", adminAccountsData{adminBaseData: s.adminBase(r, "Accounts", "accounts"), Accounts: accounts})
 }
 
 func (s *Server) handleAdminAccountCreate(w http.ResponseWriter, r *http.Request) {
@@ -120,14 +120,14 @@ func (s *Server) handleAdminAccountCreate(w http.ResponseWriter, r *http.Request
 	}
 	s.logger.Info("admin created account", "component", "admin", "actor", sessionFromContext(r.Context()).Account.Username, "target", strings.TrimSpace(r.Form.Get("username")))
 	s.metric("admin_actions_total")
-	s.adminRedirect(w, r, "/admin/accounts", "Account created")
+	s.adminRedirect(w, r, "/admin/accounts", "account-created")
 }
 
 func (s *Server) handleAdminAccountStatus(w http.ResponseWriter, r *http.Request) {
 	target := r.PathValue("username")
 	session := sessionFromContext(r.Context())
 	if strings.EqualFold(target, session.Account.Username) && r.Form.Get("status") == string(domainidentity.StatusDisabled) {
-		http.Error(w, "you cannot disable your current administrator account", http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, "You cannot disable the account you are signed in with.")
 		return
 	}
 	status := domainidentity.Status(strings.ToLower(strings.TrimSpace(r.Form.Get("status"))))
@@ -137,23 +137,24 @@ func (s *Server) handleAdminAccountStatus(w http.ResponseWriter, r *http.Request
 	}
 	s.logger.Info("admin changed account status", "component", "admin", "actor", session.Account.Username, "target", target, "status", status)
 	s.metric("admin_actions_total")
-	s.adminRedirect(w, r, "/admin/accounts", "Account updated")
+	s.adminRedirect(w, r, "/admin/accounts", "account-updated")
 }
 
 func (s *Server) handleAdminAccountPassword(w http.ResponseWriter, r *http.Request) {
-	target := r.PathValue("username")
+	target, actor := r.PathValue("username"), sessionFromContext(r.Context()).Account.Username
+	if strings.EqualFold(target, actor) {
+		// Settings asks for the current password. A way around that here would
+		// let whoever finds an open administrator session take the account.
+		s.errorPage(w, r, http.StatusBadRequest, "Change your own password in Settings, which asks for the current one.")
+		return
+	}
 	if err := s.identity.SetPassword(r.Context(), target, r.Form.Get("password")); err != nil {
 		s.adminMutationError(w, r, err)
 		return
 	}
-	s.logger.Info("admin reset account password", "component", "admin", "actor", sessionFromContext(r.Context()).Account.Username, "target", target)
+	s.logger.Info("admin reset account password", "component", "admin", "actor", actor, "target", target)
 	s.metric("admin_actions_total")
-	if strings.EqualFold(target, sessionFromContext(r.Context()).Account.Username) {
-		s.clearSessionCookie(w)
-		http.Redirect(w, r, "/login", http.StatusSeeOther)
-		return
-	}
-	s.adminRedirect(w, r, "/admin/accounts", "Password reset")
+	s.adminRedirect(w, r, "/admin/accounts", "password-reset")
 }
 
 func (s *Server) handleAdminAddresses(w http.ResponseWriter, r *http.Request) {
@@ -167,7 +168,7 @@ func (s *Server) handleAdminAddresses(w http.ResponseWriter, r *http.Request) {
 		s.adminError(w, r, "list accounts for addresses", err)
 		return
 	}
-	s.render(w, http.StatusOK, "admin-addresses", adminAddressesData{adminBaseData: s.baseWithWriter(w, r, "Addresses", "addresses"), Bindings: bindings, Accounts: accounts})
+	s.render(w, http.StatusOK, "admin-addresses", adminAddressesData{adminBaseData: s.adminBase(r, "Addresses", "addresses"), Bindings: bindings, Accounts: accounts})
 }
 
 func (s *Server) handleAdminAddressCreate(w http.ResponseWriter, r *http.Request) {
@@ -185,7 +186,7 @@ func (s *Server) handleAdminAddressCreate(w http.ResponseWriter, r *http.Request
 		}
 		s.adminAudit(r, "assigned address", input.Address+" -> "+username)
 	}
-	s.adminRedirect(w, r, "/admin/addresses", "Address saved")
+	s.adminRedirect(w, r, "/admin/addresses", "address-saved")
 }
 
 func (s *Server) handleAdminAddressStatus(w http.ResponseWriter, r *http.Request) {
@@ -195,7 +196,7 @@ func (s *Server) handleAdminAddressStatus(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.adminAudit(r, "changed address status", r.PathValue("address"))
-	s.adminRedirect(w, r, "/admin/addresses", "Address updated")
+	s.adminRedirect(w, r, "/admin/addresses", "address-updated")
 }
 
 func (s *Server) handleAdminAddressAssign(w http.ResponseWriter, r *http.Request) {
@@ -205,7 +206,7 @@ func (s *Server) handleAdminAddressAssign(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.adminAudit(r, "assigned address", input.Address+" -> "+input.Username)
-	s.adminRedirect(w, r, "/admin/addresses", "Assignment saved")
+	s.adminRedirect(w, r, "/admin/addresses", "assignment-saved")
 }
 
 func (s *Server) handleAdminAddressUnassign(w http.ResponseWriter, r *http.Request) {
@@ -214,7 +215,7 @@ func (s *Server) handleAdminAddressUnassign(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	s.adminAudit(r, "unassigned address", r.PathValue("address"))
-	s.adminRedirect(w, r, "/admin/addresses", "Assignment removed")
+	s.adminRedirect(w, r, "/admin/addresses", "assignment-removed")
 }
 
 func (s *Server) handleAdminAddressDelete(w http.ResponseWriter, r *http.Request) {
@@ -224,30 +225,34 @@ func (s *Server) handleAdminAddressDelete(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.adminAudit(r, "deleted address", r.PathValue("address"))
-	s.adminRedirect(w, r, "/admin/addresses", "Address deleted")
+	s.adminRedirect(w, r, "/admin/addresses", "address-deleted")
 }
 
 func (s *Server) handleAdminQueue(w http.ResponseWriter, r *http.Request) {
 	status := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 	jobs, err := s.operations.ListQueue(r.Context(), operations.QueueFilter{Status: status, Limit: 200})
+	if errors.Is(err, operations.ErrInvalidStatus) {
+		s.errorPage(w, r, http.StatusBadRequest, sentence(err))
+		return
+	}
 	if err != nil {
 		s.adminError(w, r, "list delivery queue", err)
 		return
 	}
-	s.render(w, http.StatusOK, "admin-queue", adminQueueData{adminBaseData: s.baseWithWriter(w, r, "Delivery queue", "queue"), Jobs: jobs, Status: status})
+	s.render(w, http.StatusOK, "admin-queue", adminQueueData{adminBaseData: s.adminBase(r, "Delivery queue", "queue"), Jobs: jobs, Status: status})
 }
 
 func (s *Server) handleAdminQueueDetail(w http.ResponseWriter, r *http.Request) {
 	detail, err := s.operations.QueueJob(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, operations.ErrJobNotFound) {
-			http.NotFound(w, r)
+			s.errorPage(w, r, http.StatusNotFound, "")
 			return
 		}
 		s.adminError(w, r, "load delivery job", err)
 		return
 	}
-	s.render(w, http.StatusOK, "admin-queue-detail", adminQueueDetailData{adminBaseData: s.baseWithWriter(w, r, "Delivery job", "queue"), Detail: detail})
+	s.render(w, http.StatusOK, "admin-queue-detail", adminQueueDetailData{adminBaseData: s.adminBase(r, "Delivery job", "queue"), Detail: detail})
 }
 
 func (s *Server) handleAdminQueueRetry(w http.ResponseWriter, r *http.Request) {
@@ -256,16 +261,16 @@ func (s *Server) handleAdminQueueRetry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.adminAudit(r, "retried delivery job", r.PathValue("id"))
-	s.adminRedirect(w, r, "/admin/queue/"+url.PathEscape(r.PathValue("id")), "Retry queued")
+	s.adminRedirect(w, r, "/admin/queue/"+url.PathEscape(r.PathValue("id")), "retry-queued")
 }
 
 func (s *Server) handleAdminDiagnostics(w http.ResponseWriter, r *http.Request) {
 	report := s.diagnostics.Run(r.Context())
-	s.render(w, http.StatusOK, "admin-diagnostics", adminDiagnosticsData{adminBaseData: s.baseWithWriter(w, r, "Diagnostics", "diagnostics"), Report: report})
+	s.render(w, http.StatusOK, "admin-diagnostics", adminDiagnosticsData{adminBaseData: s.adminBase(r, "Diagnostics", "diagnostics"), Report: report})
 }
 
 func (s *Server) handleAdminLogs(w http.ResponseWriter, r *http.Request) {
-	s.render(w, http.StatusOK, "admin-logs", adminLogsData{adminBaseData: s.baseWithWriter(w, r, "Recent logs", "logs"), Entries: s.operations.RecentLogs(250)})
+	s.render(w, http.StatusOK, "admin-logs", adminLogsData{adminBaseData: s.adminBase(r, "Recent logs", "logs"), Entries: s.operations.RecentLogs(250)})
 }
 
 func (s *Server) adminAudit(r *http.Request, action, target string) {
@@ -273,29 +278,42 @@ func (s *Server) adminAudit(r *http.Request, action, target string) {
 	s.metric("admin_actions_total")
 }
 
-func (s *Server) adminRedirect(w http.ResponseWriter, r *http.Request, path, message string) {
-	separator := "?"
-	if strings.Contains(path, "?") {
-		separator = "&"
-	}
-	http.Redirect(w, r, path+separator+"ok="+url.QueryEscape(message), http.StatusSeeOther)
+// adminNotices are the confirmations shown after an action. The redirect names
+// one by its key, so a crafted link cannot put its own words on an admin page.
+var adminNotices = map[string]string{
+	"account-created":     "Account created.",
+	"account-updated":     "Account updated.",
+	"password-reset":      "Password reset.",
+	"address-saved":       "Address saved.",
+	"address-updated":     "Address updated.",
+	"assignment-saved":    "Assignment saved.",
+	"assignment-removed":  "Assignment removed.",
+	"address-deleted":     "Address deleted.",
+	"retry-queued":        "Retry queued.",
+	"application-created": "Application account created. Create a credential for it below.",
+	"credential-revoked":  "Credential revoked.",
+}
+
+func (s *Server) adminRedirect(w http.ResponseWriter, r *http.Request, path, notice string) {
+	http.Redirect(w, r, path+"?done="+notice, http.StatusSeeOther)
 }
 
 func (s *Server) adminError(w http.ResponseWriter, r *http.Request, operation string, err error) {
 	s.logger.Error(operation, "component", "admin", "error", err)
-	http.Error(w, "internal server error", http.StatusInternalServerError)
+	s.errorPage(w, r, http.StatusInternalServerError, "")
 }
+
 func (s *Server) adminMutationError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, appidentity.ErrPasswordCapacity):
 		w.Header().Set("Retry-After", "5")
-		http.Error(w, "password hashing is temporarily busy; try again in a few seconds", http.StatusServiceUnavailable)
+		s.errorPage(w, r, http.StatusServiceUnavailable, "")
 	case errors.Is(err, domainidentity.ErrAccountNotFound), errors.Is(err, domainidentity.ErrAddressNotFound), errors.Is(err, operations.ErrJobNotFound):
-		http.NotFound(w, r)
-	case errors.Is(err, operations.ErrJobBusy), errors.Is(err, operations.ErrJobNotRetryable), errors.Is(err, domainidentity.ErrAddressInUse):
-		http.Error(w, err.Error(), http.StatusConflict)
+		s.errorPage(w, r, http.StatusNotFound, "")
+	case errors.Is(err, operations.ErrJobBusy), errors.Is(err, operations.ErrJobNotRetryable), errors.Is(err, operations.ErrJobExpired), errors.Is(err, domainidentity.ErrAddressInUse):
+		s.errorPage(w, r, http.StatusConflict, sentence(err))
 	case isAdminValidationError(err):
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		s.errorPage(w, r, http.StatusBadRequest, sentence(err))
 	default:
 		s.adminError(w, r, "admin mutation failed", err)
 	}
@@ -317,7 +335,7 @@ func isAdminValidationError(err error) bool {
 func (s *Server) renderAdminAccountsError(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, appidentity.ErrPasswordCapacity) {
 		w.Header().Set("Retry-After", "5")
-		http.Error(w, "password hashing is temporarily busy; try again in a few seconds", http.StatusServiceUnavailable)
+		s.errorPage(w, r, http.StatusServiceUnavailable, "")
 		return
 	}
 	if !isAdminValidationError(err) {
@@ -329,7 +347,7 @@ func (s *Server) renderAdminAccountsError(w http.ResponseWriter, r *http.Request
 		s.adminError(w, r, "reload accounts after validation error", listErr)
 		return
 	}
-	base := s.baseWithWriter(w, r, "Accounts", "accounts")
+	base := s.adminBase(r, "Accounts", "accounts")
 	base.Error = err.Error()
 	s.render(w, http.StatusBadRequest, "admin-accounts", adminAccountsData{adminBaseData: base, Accounts: accounts})
 }
@@ -339,7 +357,7 @@ func (s *Server) handleAdminApplicationCreate(w http.ResponseWriter, r *http.Req
 	if raw := strings.TrimSpace(r.Form.Get("message_ttl")); raw != "" {
 		parsed, err := time.ParseDuration(raw)
 		if err != nil {
-			http.Error(w, "message lifetime must be a duration such as 10m or 2h", http.StatusBadRequest)
+			s.errorPage(w, r, http.StatusBadRequest, "Message lifetime must be a duration such as 10m or 2h.")
 			return
 		}
 		ttl = parsed
@@ -357,7 +375,7 @@ func (s *Server) handleAdminApplicationCreate(w http.ResponseWriter, r *http.Req
 		return
 	}
 	s.adminAudit(r, "created application account", account.Username)
-	s.adminRedirect(w, r, "/admin/accounts/"+url.PathEscape(account.Username)+"/credentials", "Application account created. Create a credential for it below.")
+	s.adminRedirect(w, r, "/admin/accounts/"+url.PathEscape(account.Username)+"/credentials", "application-created")
 }
 
 func (s *Server) renderAdminCredentials(w http.ResponseWriter, r *http.Request, username, newToken string) {
@@ -366,7 +384,7 @@ func (s *Server) renderAdminCredentials(w http.ResponseWriter, r *http.Request, 
 		s.adminCredentialError(w, r, err)
 		return
 	}
-	s.render(w, http.StatusOK, "admin-credentials", adminCredentialsData{adminBaseData: s.baseWithWriter(w, r, "Credentials", "accounts"), Account: username, Credentials: credentials, NewToken: newToken})
+	s.render(w, http.StatusOK, "admin-credentials", adminCredentialsData{adminBaseData: s.adminBase(r, "Credentials", "accounts"), Account: username, Credentials: credentials, NewToken: newToken})
 }
 
 func (s *Server) handleAdminCredentials(w http.ResponseWriter, r *http.Request) {
@@ -391,13 +409,13 @@ func (s *Server) handleAdminCredentialRevoke(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.adminAudit(r, "revoked application credential", username+" "+r.PathValue("key"))
-	s.adminRedirect(w, r, "/admin/accounts/"+url.PathEscape(username)+"/credentials", "Credential revoked")
+	s.adminRedirect(w, r, "/admin/accounts/"+url.PathEscape(username)+"/credentials", "credential-revoked")
 }
 
 func (s *Server) adminCredentialError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, appauth.ErrAppCredentialNotFound), errors.Is(err, appauth.ErrNotApplicationAccount), errors.Is(err, domainidentity.ErrAccountNotFound):
-		http.NotFound(w, r)
+		s.errorPage(w, r, http.StatusNotFound, "")
 	default:
 		s.adminMutationError(w, r, err)
 	}

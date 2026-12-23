@@ -88,6 +88,8 @@ The public MX listener accepts TLS 1.0 and up on STARTTLS: a sender limited to o
 - [ ] Senders are expected to tolerate `521 5.5.2` for bare-LF line endings; a count above zero in `postlane_smtp_bare_lf_rejected_total` names a broken client, not an attack to tune away.
 - [ ] Certificate renewal writes the chain and key atomically; Postlane reloads them within 30 seconds.
 
+The public listener accepts message lines up to `POSTLANE_SMTP_MAX_DATA_LINE_BYTES` (64 KiB by default), above the 998 bytes of RFC 5321, because newsletters and scripts exceed it and refusing them loses mail. Submission keeps the 998-byte limit: what accounts send goes on to servers that may enforce it.
+
 ## SMTP submission
 
 If port 587 is enabled:
@@ -125,6 +127,7 @@ Postlane does not depend on an external spam daemon. The native policy combines 
 - [ ] HTTPS only at the public origin.
 - [ ] `POSTLANE_PUBLIC_ORIGIN` exactly matches the browser origin.
 - [ ] `POSTLANE_HTTP_TRUSTED_PROXY_CIDRS` contains only the actual proxy source range(s).
+- [ ] Sign-in warnings (`sign-in refused`, `sign-in blocked after wrong authenticator codes`) reach somebody; the second one means a password is known.
 - [ ] The proxy overwrites forwarded headers rather than appending untrusted client values.
 - [ ] Proxy request/body/header/time limits are compatible with Postlane's own limits.
 - [ ] `/metrics` is private or protected with the configured bearer token.
@@ -157,8 +160,7 @@ Do not weaken those settings to work around host filesystem ownership. Fix host 
 - [ ] Working tree is clean.
 - [ ] Release is committed and tagged.
 - [ ] Runtime image is immutable/digest-addressable.
-- [ ] Go 1.27 compatibility gate passes.
-- [ ] Go 1.27 race/vet/unit gate passes.
+- [ ] The race/vet/unit gate passes with the Go release `go.mod` names.
 - [ ] PostgreSQL integration tests pass with race detector.
 - [ ] `govulncheck` passes or every finding is reviewed/documented.
 - [ ] Container build and `postlane version` verification pass.

@@ -7,35 +7,42 @@
   {{template "topbar" .}}
   <main id="main" tabindex="-1" class="main-panel">
     <header class="page-header">
-      <h1>{{folderTitle .Folder}}</h1>
+      <h1>{{viewTitle .View}}</h1>
       <div class="page-actions">
-        {{if and (eq .Folder "trash") (gt .Page.Total 0)}}<a class="btn danger" href="/mail/trash/empty">Empty trash</a>{{end}}
-        <form class="search" method="get" action="/mail/{{.Folder}}" role="search">
+        {{if and (eq .View "trash") (gt .Page.Total 0)}}<a class="btn danger" href="/mail/trash/empty">Empty trash</a>{{end}}
+        <form class="search" method="get" action="/mail/{{.View}}" role="search">
           {{template "icon" "search"}}
-          <input type="search" name="q" value="{{.Query}}" placeholder="Search {{folderTitle .Folder}}" aria-label="Search {{folderTitle .Folder}}">
+          <input type="search" name="q" value="{{.Query}}" placeholder="Search {{viewTitle .View}}" aria-label="Search {{viewTitle .View}}">
         </form>
       </div>
     </header>
 
     {{template "flash" .}}
 
+    {{if .Query}}
+    <p class="search-scope">
+      <span>{{.Page.Total}} {{if eq .Page.Total 1}}result{{else}}results{{end}} in {{viewTitle .View}}{{if .SearchAllURL}} · <a href="{{.SearchAllURL}}">Search all mail</a>{{end}}</span>
+      <span class="muted">Narrow with <code>from:</code> <code>to:</code> <code>subject:</code> <code>has:attachment</code></span>
+    </p>
+    {{end}}
+
     {{if .Page.Messages}}
     <form class="mail-form" method="post" action="/mail/batch">
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-      <input type="hidden" name="from" value="{{.Folder}}">
+      <input type="hidden" name="from" value="{{.View}}">
       <input type="hidden" name="return_to" value="{{.SelfURL}}">
       <div class="batch-bar" role="toolbar" aria-label="Actions for selected messages">
         {{if .SelectAll}}<a class="select-toggle" href="{{.SelfURL}}">Clear selection</a>{{else}}<a class="select-toggle" href="{{.SelectAllURL}}">Select all</a>{{end}}
         <div class="batch-actions">
-          {{if eq .Folder "trash"}}
+          {{if eq .View "trash"}}
             <button class="btn" type="submit" name="action" value="restore">{{template "icon" "undo"}}<span>Restore</span></button>
             <button class="btn danger" type="submit" name="action" value="delete">{{template "icon" "trash"}}<span>Delete forever</span></button>
           {{else}}
-            {{if eq .Folder "archive" "spam"}}<button class="btn" type="submit" name="action" value="inbox">{{template "icon" "inbox"}}<span>{{if eq .Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
-            {{if eq .Folder "inbox"}}<button class="btn" type="submit" name="action" value="archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
-            {{if eq .Folder "inbox" "archive"}}<button class="btn" type="submit" name="action" value="spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
+            {{if eq .View "archive" "spam"}}<button class="btn" type="submit" name="action" value="inbox">{{template "icon" "inbox"}}<span>{{if eq .View "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
+            {{if eq .View "inbox" "all" "starred"}}<button class="btn" type="submit" name="action" value="archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
+            {{if eq .View "inbox" "archive"}}<button class="btn" type="submit" name="action" value="spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
             <button class="btn" type="submit" name="action" value="trash">{{template "icon" "trash"}}<span>Trash</span></button>
-            {{if ne .Folder "sent"}}
+            {{if ne .View "sent"}}
             <button class="btn" type="submit" name="action" value="read">{{template "icon" "check"}}<span>Mark read</span></button>
             <button class="btn" type="submit" name="action" value="unread">{{template "icon" "unread"}}<span>Mark unread</span></button>
             {{end}}
@@ -50,10 +57,11 @@
             <span class="avatar tone-{{avatarTone .Correspondent}}" aria-hidden="true">{{avatarInitial (senderName .Correspondent)}}</span>
             <span class="mail-row-main">
               <span class="mail-row-top">
-                <span class="sender">{{if .Correspondent}}{{senderName .Correspondent}}{{else}}Unknown correspondent{{end}}</span>
+                <span class="sender" dir="auto">{{if .Correspondent}}{{senderName .Correspondent}}{{else}}Unknown correspondent{{end}}</span>
                 <time datetime="{{isoTime .ReceivedAt}}" title="{{formatTime .ReceivedAt $.Zone}}">{{shortTime .ReceivedAt $.Zone}}</time>
               </span>
               <span class="mail-row-bottom">
+                {{if not $.View.Folder}}<span class="folder-tag">{{folderTitle .Folder}}</span>{{end}}
                 <span class="subject" dir="auto">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>
                 {{if .Preview}}<span class="preview" dir="auto">{{.Preview}}</span>{{end}}
                 {{if .IsStarred}}<span class="row-flag starred">{{template "icon" "star"}}<span class="visually-hidden">Starred</span></span>{{end}}
@@ -67,7 +75,7 @@
       </ul>
     </form>
     {{else}}
-      <div class="empty-state"><h2>{{if .Query}}No matches{{else}}Nothing here{{end}}</h2><p>{{if .Query}}Nothing in {{folderTitle .Folder}} matched “{{.Query}}”.{{else}}{{folderTitle .Folder}} is empty.{{end}}</p></div>
+      <div class="empty-state"><h2>{{if .Query}}No matches{{else}}Nothing here{{end}}</h2><p>{{if .Query}}Nothing in {{viewTitle .View}} matched “{{.Query}}”.{{else}}{{if eq .View "starred"}}Star a message to find it here again.{{else}}{{viewTitle .View}} is empty.{{end}}{{end}}</p></div>
     {{end}}
 
     {{if or .PrevURL .NextURL}}
