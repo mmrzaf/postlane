@@ -15,6 +15,8 @@ import (
 
 type settingsPageData struct {
 	chrome
+	// Section is the part of the settings shown: "general" or "security".
+	Section string
 	// Profile holds the account's preferences, or what was just submitted when
 	// it was refused, so nothing typed is lost.
 	Profile          appidentity.Preferences
@@ -59,8 +61,13 @@ func (s *Server) loadSettingsPage(r *http.Request) (settingsPageData, error) {
 	if err != nil {
 		return settingsPageData{}, err
 	}
+	section := "security"
+	if r.URL.Path == "/settings" || r.URL.Path == "/settings/profile" {
+		section = "general"
+	}
 	return settingsPageData{
 		chrome:    page,
+		Section:   section,
 		BrandLine: s.brandLine(),
 		Profile: appidentity.Preferences{
 			DisplayName: session.Account.DisplayName, TimeZone: session.Account.TimeZone, Signature: session.Account.Signature,
@@ -233,7 +240,7 @@ func (s *Server) handleRevokeSession(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/login", http.StatusSeeOther)
 		return
 	}
-	http.Redirect(w, r, "/settings?session_revoked=1", http.StatusSeeOther)
+	http.Redirect(w, r, "/settings/security?session_revoked=1", http.StatusSeeOther)
 }
 
 func (s *Server) handleRevokeAllSessions(w http.ResponseWriter, r *http.Request) {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -74,6 +75,16 @@ func listFilter(accountID string, view mailbox.View, search mailbox.Search) (str
 	return where.String(), args
 }
 
+// previewSQL is the start of what a message itself says, on one line: without
+// the text it answers, the line that introduces that, and the signature. A
+// message that is nothing else is previewed as it is.
+const previewSQL = `(
+                SELECT left(regexp_replace(COALESCE(NULLIF(btrim(regexp_replace(
+                    regexp_replace(start, E'(^|\\n)([^\\n]+:\\s*\\n)?(>[^\\n]*(\\n|$))+', E'\\n', 'g'),
+                    E'\\n-- ?\\r?\\n.*$', ''), E' \\r\\n'), ''), start), E'\\s+', ' ', 'g'), 180)
+                FROM (SELECT left(CASE WHEN m.text_body <> '' THEN m.text_body ELSE m.derived_text END, 600) AS start) body
+            )`
+
 func (r *MailboxRepository) ListMessages(ctx context.Context, accountID string, opts mailbox.ListOptions) (mailbox.Page, error) {
 	where, args := listFilter(accountID, opts.View, opts.Search)
 	var total int
@@ -82,7 +93,16 @@ func (r *MailboxRepository) ListMessages(ctx context.Context, accountID string, 
 	}
 
 	args["limit"], args["offset"] = opts.Limit, opts.Offset
+	// The page is chosen first. In one query PostgreSQL would build the preview
+	// of every message it skips, which takes seconds deep in a large folder.
 	rows, err := r.pool.Query(ctx, `
+        WITH page AS MATERIALIZED (
+            SELECT mm.id, mm.message_id, mm.folder, mm.is_read, mm.is_starred, mm.created_at
+            FROM mailbox_messages mm
+            WHERE `+where+`
+            ORDER BY mm.created_at DESC, mm.id DESC
+            LIMIT @limit OFFSET @offset
+        )
         SELECT
             mm.id::text,
             m.id::text,
@@ -94,18 +114,16 @@ func (r *MailboxRepository) ListMessages(ctx context.Context, accountID string, 
               ), '(no recipients)')
             ELSE m.from_header END,
             m.subject,
-            left(regexp_replace(left(CASE WHEN m.text_body <> '' THEN m.text_body ELSE m.derived_text END, 600), E'\\s+', ' ', 'g'), 180),
+            `+previewSQL+`,
             mm.folder,
             mm.is_read,
             mm.is_starred,
             (m.html_body <> ''),
             EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id),
             m.received_at
-        FROM mailbox_messages mm
+        FROM page mm
         JOIN messages m ON m.id = mm.message_id
-        WHERE `+where+`
         ORDER BY mm.created_at DESC, mm.id DESC
-        LIMIT @limit OFFSET @offset
     `, args)
 	if err != nil {
 		return mailbox.Page{}, fmt.Errorf("query mailbox messages: %w", err)
@@ -242,11 +260,11 @@ func (r *MailboxRepository) Conversation(ctx context.Context, accountID, threadK
 	// One row per physical message: self-sent mail has a Sent and an Inbox
 	// projection, and the Sent one is preferred.
 	rows, err := r.pool.Query(ctx, `
-        SELECT mailbox_id, message_id, from_header, subject, folder, is_read, received_at
+        SELECT mailbox_id, message_id, from_header, subject, preview, folder, is_read, received_at
         FROM (
             SELECT DISTINCT ON (m.id)
                 mm.id::text AS mailbox_id, m.id::text AS message_id, m.from_header, m.subject,
-                mm.folder, mm.is_read, m.received_at
+                `+previewSQL+` AS preview, mm.folder, mm.is_read, m.received_at
             FROM messages m
             JOIN mailbox_messages mm ON mm.message_id = m.id
             WHERE m.thread_key = $2
@@ -265,7 +283,7 @@ func (r *MailboxRepository) Conversation(ctx context.Context, accountID, threadK
 	for rows.Next() {
 		var item mailbox.MessageSummary
 		var folder string
-		if err := rows.Scan(&item.MailboxID, &item.MessageID, &item.Correspondent, &item.Subject, &folder, &item.IsRead, &item.ReceivedAt); err != nil {
+		if err := rows.Scan(&item.MailboxID, &item.MessageID, &item.Correspondent, &item.Subject, &item.Preview, &folder, &item.IsRead, &item.ReceivedAt); err != nil {
 			return nil, fmt.Errorf("scan conversation message: %w", err)
 		}
 		item.Folder = mailbox.Folder(folder)
@@ -372,6 +390,18 @@ func (r *MailboxRepository) FolderCounts(ctx context.Context, accountID string) 
 		counts[mailbox.Folder(folder)] = count
 	}
 	return counts, rows.Err()
+}
+
+// NewSince counts unread mail that reached Inbox after t.
+func (r *MailboxRepository) NewSince(ctx context.Context, accountID string, t time.Time) (int, error) {
+	var count int
+	if err := r.pool.QueryRow(ctx, `
+        SELECT count(*) FROM mailbox_messages
+        WHERE account_id = $1::uuid AND folder = 'inbox' AND NOT is_read AND created_at > $2
+    `, accountID, t).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count new messages: %w", err)
+	}
+	return count, nil
 }
 
 // SetRead marks projections read or unread; ids the account does not hold

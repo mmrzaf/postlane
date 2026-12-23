@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"postlane/internal/domain/identifier"
 	domainmail "postlane/internal/domain/mail"
@@ -102,6 +103,11 @@ func (s *Service) Counts(ctx context.Context, accountID string) (FolderCounts, e
 		return nil, fmt.Errorf("count mailbox folders: %w", err)
 	}
 	return counts, nil
+}
+
+// NewSince counts the unread messages that reached Inbox after t.
+func (s *Service) NewSince(ctx context.Context, accountID string, t time.Time) (int, error) {
+	return s.repo.NewSince(ctx, accountID, t)
 }
 
 // Conversation lists the messages of detail's conversation, oldest first and

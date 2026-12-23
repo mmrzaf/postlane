@@ -85,6 +85,15 @@ func shortTimeAt(now, t time.Time, zone *time.Location) string {
 	}
 }
 
+// longTimeAt is the time in a message's own header: always with the clock, and
+// with the date unless it is today's.
+func longTimeAt(now, t time.Time, zone *time.Location) string {
+	if sameDay(now.In(zone), t.In(zone)) {
+		return t.In(zone).Format("15:04")
+	}
+	return shortTimeAt(now, t, zone) + ", " + t.In(zone).Format("15:04")
+}
+
 func sameDay(a, b time.Time) bool {
 	ay, am, ad := a.Date()
 	by, bm, bd := b.Date()

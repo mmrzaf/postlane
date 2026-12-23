@@ -2,145 +2,163 @@
 <!doctype html>
 <html lang="en">
 <head>{{template "head" .Title}}</head>
-<body>
-  <a class="skip-link" href="#main">Skip to content</a>
-      {{template "topbar" .}}
-    <main id="main" tabindex="-1" class="main-panel settings-panel">
-      <header class="page-header"><h1>Settings</h1></header>
-      {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
-      {{if .Required}}<div class="flash info" role="status">{{.Required}}</div>{{end}}
-      {{if .Error}}<div class="flash error" role="alert">{{.Error}}</div>{{end}}
+<body class="app">
+  {{template "sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>Settings</h1></header>
+    <nav class="tabs" aria-label="Settings">
+      <a href="/settings"{{if eq .Section "general"}} class="active" aria-current="page"{{end}}>General</a>
+      <a href="/settings/security"{{if eq .Section "security"}} class="active" aria-current="page"{{end}}>Security</a>
+    </nav>
+    <div class="content">
+    {{if .Notice}}<div class="flash" role="status">{{template "icon" "check"}}<span>{{.Notice}}</span></div>{{end}}
+    {{if .Required}}<div class="flash info" role="status">{{template "icon" "shield"}}<span>{{.Required}}</span></div>{{end}}
+    {{if .Error}}<div class="alert" role="alert">{{template "icon" "alert"}}<span>{{.Error}}</span></div>{{end}}
 
-      <section class="admin-card" aria-labelledby="profile-title">
-        <div class="card-head"><div><h2 id="profile-title">Profile</h2><small class="muted">How you appear to others, and how {{brand.Name}} shows you your mail.</small></div></div>
-        <form class="admin-form" method="post" action="/settings/profile">
-          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-          <div class="form-grid">
-            <label>Your name<input name="display_name" value="{{.Profile.DisplayName}}" maxlength="200" required autocomplete="name" dir="auto"></label>
-            <label>Time zone<input name="time_zone" value="{{.Profile.TimeZone}}" list="zone-suggestions" placeholder="{{.DefaultZone}} (server default)" autocomplete="off" spellcheck="false" maxlength="64"><small class="muted">A place name such as Europe/Berlin. Times show in this zone.</small></label>
-          </div>
+    {{if eq .Section "general"}}
+    <form method="post" action="/settings/profile">
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <section class="setting" aria-labelledby="profile-title">
+        <div><h2 id="profile-title">You</h2><p>The name others see, and the clock your mail is shown in.</p></div>
+        <div class="setting-body">
+          <label>Your name<input name="display_name" value="{{.Profile.DisplayName}}" maxlength="200" required autocomplete="name" dir="auto"></label>
+          <label>Time zone<input name="time_zone" value="{{.Profile.TimeZone}}" list="zone-suggestions" placeholder="{{.DefaultZone}} (server default)" autocomplete="off" spellcheck="false" maxlength="64"><small>A place name such as Europe/Berlin.</small></label>
           <datalist id="zone-suggestions">{{range .ZoneSuggestions}}<option value="{{.}}">{{end}}</datalist>
-          {{if .Senders}}
-          <fieldset class="sender-names">
-            <legend>Name on outgoing mail</legend>
-            <p class="muted small">Leave a name empty to use your name above.</p>
-            {{range .Senders}}
-            <input type="hidden" name="sender_address" value="{{.Address}}">
-            <label class="sender-name"><span>{{.Address}}</span><input name="sender_name" value="{{.SenderName}}" placeholder="{{$.Profile.DisplayName}}" maxlength="200" dir="auto" aria-label="Name on mail from {{.Address}}"></label>
-            {{end}}
-          </fieldset>
+        </div>
+      </section>
+      <section class="setting" aria-labelledby="signature-title">
+        <div><h2 id="signature-title">Signature</h2><p>Plain text under new messages, replies and forwards{{if .BrandLine}}, followed by “{{.BrandLine}}”. Without one, your name is used{{end}}.</p></div>
+        <div class="setting-body"><textarea name="signature" rows="4" maxlength="2000" dir="auto" aria-labelledby="signature-title">{{.Profile.Signature}}</textarea></div>
+      </section>
+      {{if .Senders}}
+      <section class="setting" aria-labelledby="senders-title">
+        <div><h2 id="senders-title">Your addresses</h2><p>Give an address a name of its own, such as a team's. Empty uses your name.</p></div>
+        <div class="setting-body address-names">
+          {{range .Senders}}
+          <input type="hidden" name="sender_address" value="{{.Address}}">
+          <label><span>{{.Address}}{{if .Default}} <span class="status">Default</span>{{end}}</span><input name="sender_name" value="{{.SenderName}}" placeholder="{{$.Profile.DisplayName}}" maxlength="200" dir="auto" aria-label="Name on mail from {{.Address}}"></label>
           {{end}}
-          <label>Signature<textarea name="signature" rows="4" maxlength="2000" dir="auto">{{.Profile.Signature}}</textarea><small class="muted">Plain text added under new messages, replies and forwards{{if .BrandLine}}, followed by “{{.BrandLine}}”. Without a signature, your name is used{{end}}.</small></label>
-          <div class="form-action"><button class="btn primary" type="submit">Save profile</button></div>
-        </form>
+        </div>
       </section>
+      {{end}}
+      <div class="setting-save"><button class="btn primary" type="submit">Save changes</button></div>
+    </form>
+    <section class="setting" id="storage" aria-labelledby="storage-title">
+      <div><h2 id="storage-title">Storage</h2><p>Mail in Trash counts until it is deleted for good.</p></div>
+      <div class="setting-body">
+        <p><strong>{{formatBytes .StorageUsed}}</strong>{{if .StorageQuota}} of {{formatBytes .StorageQuota}} used{{else}} used, with no limit{{end}}</p>
+        {{if .StorageQuota}}{{template "bar" (percentOf .StorageUsed .StorageQuota)}}{{end}}
+      </div>
+    </section>
 
-      <section class="admin-card settings-card">
-        <div class="card-head"><h2>Mailbox storage</h2></div>
-        <p><strong>{{formatBytes .StorageUsed}}</strong>{{if .StorageQuota}} of {{formatBytes .StorageQuota}}{{else}} · no configured mailbox limit{{end}}</p>
-        <p class="muted small">Trash still counts toward your quota until it is permanently deleted or expires.</p>
-      </section>
-
-      <section class="admin-card settings-card">
-        <div class="card-head"><h2>Change password</h2></div>
-        <form class="admin-form" method="post" action="/settings/password">
-          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-          <div class="form-grid">
-            <label class="wide">Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
-            <label>New password<input type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
-            <label>Confirm new password<input type="password" name="confirm_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
-            <div class="form-action"><button class="btn primary" type="submit">Change password</button></div>
-          </div>
-        </form>
-      </section>
-
-      <section class="admin-card settings-card">
-        <div class="card-head"><div><h2>Two-factor authentication</h2><small class="muted">Protect webmail and administration with an authenticator app.</small></div></div>
+    {{else}}
+    <section class="setting" aria-labelledby="mfa-title">
+      <div><h2 id="mfa-title">Two-factor authentication</h2><p>A code from your phone on top of the password, so a stolen password is not enough.</p></div>
+      <div class="setting-body">
         {{if .MFAEnabled}}
-          <p><span class="status good">Enabled</span> {{.MFARecoveryLeft}} recovery codes remaining.</p>
-          {{if .MFARecoveryCodes}}
-          <div class="flash success">
-            <strong>Save these recovery codes now.</strong>
-            <p>Each code works once. Store them somewhere separate from this mailbox.</p>
-            <div class="recovery-codes">{{range .MFARecoveryCodes}}<code>{{.}}</code>{{end}}</div>
-          </div>
-          {{end}}
-          <form class="admin-form" method="post" action="/settings/mfa/recovery">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-            <div class="form-grid">
-              <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
-              <label>Authenticator or recovery code<input type="text" name="code" autocomplete="one-time-code" maxlength="32" required></label>
-              <div class="form-action"><button class="btn" type="submit">Replace recovery codes</button></div>
-            </div>
-          </form>
-          <form class="admin-form" method="post" action="/settings/mfa/disable">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-            <div class="form-grid">
-              <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
-              <label>Authenticator or recovery code<input type="text" name="code" autocomplete="one-time-code" maxlength="32" required></label>
-              <div class="form-action"><button class="btn danger" type="submit">Disable two-factor authentication</button></div>
-            </div>
-          </form>
-        {{else}}
-          {{if .MFASetup}}
-          <ol class="setup-steps">
-            <li>
-              <strong>Add this account to your authenticator app.</strong>
-              <p class="muted small">Enter this secret manually, or open the link on a device that has an authenticator installed.</p>
-              <code class="copy-value" aria-label="Manual secret">{{.MFASetup.Secret}}</code>
-              <details class="uri-details"><summary>Authenticator link</summary><code class="copy-value">{{.MFASetup.URI}}</code></details>
-            </li>
-            <li><strong>Enter the six-digit code it shows.</strong></li>
-          </ol>
-          <form class="admin-form" method="post" action="/settings/mfa/confirm">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-            <div class="form-grid">
-              <label>Authenticator code<input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
-              <div class="form-action"><button class="btn primary" type="submit">Enable two-factor authentication</button></div>
-            </div>
-          </form>
-          {{else if .MFAPending}}
-          <p><strong>Setup is waiting for confirmation.</strong> Enter a current six-digit code from the authenticator you already added.</p>
-          <form class="admin-form" method="post" action="/settings/mfa/confirm">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-            <div class="form-grid">
-              <label>Authenticator code<input type="text" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
-              <div class="form-action"><button class="btn primary" type="submit">Enable two-factor authentication</button></div>
-            </div>
-          </form>
-          <details><summary>Restart setup</summary>
-            <form class="admin-form" method="post" action="/settings/mfa/setup">
-              <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-              <div class="form-grid"><label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label><div class="form-action"><button class="btn" type="submit">Generate a new secret</button></div></div>
-            </form>
-          </details>
-          {{else}}
-          <p class="muted small">Enabling two-factor authentication revokes other active web sessions. SMTP AUTH is disabled for MFA-enabled accounts; use a separate least-privilege sending account for applications that need SMTP submission.</p>
-          <form class="admin-form" method="post" action="/settings/mfa/setup">
-            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-            <div class="form-grid">
-              <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
-              <div class="form-action"><button class="btn primary" type="submit">Set up authenticator</button></div>
-            </div>
-          </form>
-          {{end}}
+        <p><span class="status good">On</span> {{.MFARecoveryLeft}} recovery {{if eq .MFARecoveryLeft 1}}code{{else}}codes{{end}} left.</p>
+        {{if .MFARecoveryCodes}}
+        <div class="codes">
+          <strong>Save these recovery codes now</strong>
+          <p>Each works once, when your phone is not at hand. They are not shown again.</p>
+          <ul>{{range .MFARecoveryCodes}}<li><code>{{.}}</code></li>{{end}}</ul>
+        </div>
         {{end}}
-      </section>
+        <details class="disclosure">
+          <summary>Get new recovery codes</summary>
+          <form method="post" action="/settings/mfa/recovery">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <p class="hint">The codes you have now stop working.</p>
+            {{template "owner-fields"}}
+            <button class="btn" type="submit">Replace recovery codes</button>
+          </form>
+        </details>
+        <details class="disclosure">
+          <summary>Turn off two-factor authentication</summary>
+          <form method="post" action="/settings/mfa/disable">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <p class="hint">Your password alone will be enough to sign in, and you are signed out everywhere.</p>
+            {{template "owner-fields"}}
+            <button class="btn danger" type="submit">Turn off</button>
+          </form>
+        </details>
+        {{else if .MFASetup}}
+        <ol class="steps">
+          <li><strong>Add this key to your authenticator app</strong><code class="copy-value" aria-label="Setup key">{{.MFASetup.Secret}}</code>
+            <details class="disclosure"><summary>Use a link instead</summary><p class="hint">Open it on the device that has the app.</p><code class="copy-value">{{.MFASetup.URI}}</code></details></li>
+          <li><strong>Enter the six digits it shows</strong>{{template "confirm-code" .}}</li>
+        </ol>
+        {{else if .MFAPending}}
+        <p>You started setting this up. Enter the six digits your authenticator app shows for this account.</p>
+        {{template "confirm-code" .}}
+        <details class="disclosure">
+          <summary>Start again with a new key</summary>
+          <form method="post" action="/settings/mfa/setup">
+            <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+            <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+            <button class="btn" type="submit">New key</button>
+          </form>
+        </details>
+        {{else}}
+        <p><span class="status warn">Off</span></p>
+        <form method="post" action="/settings/mfa/setup">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+          <button class="btn primary" type="submit">Set up</button>
+        </form>
+        <p class="hint">Turning it on signs out your other devices and stops mail programs from sending with your password. Software that sends mail needs an application account.</p>
+        {{end}}
+      </div>
+    </section>
 
-      <section class="admin-card settings-card">
-        <div class="card-head"><div><h2>Active sessions</h2><small class="muted">Revoke anything you do not recognize.</small></div>
-          <form method="post" action="/settings/sessions/revoke-all"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="btn danger" type="submit">Sign out everywhere</button></form>
-        </div>
-        <div class="session-list">
+    <section class="setting" aria-labelledby="password-title">
+      <div><h2 id="password-title">Password</h2><p>At least 12 characters. Changing it signs you out everywhere.</p></div>
+      <div class="setting-body">
+        <form method="post" action="/settings/password">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <input type="hidden" name="username" value="{{.Username}}" autocomplete="username">
+          <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+          <label>New password<input type="password" name="new_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+          <label>New password again<input type="password" name="confirm_password" autocomplete="new-password" minlength="12" maxlength="1024" required></label>
+          <button class="btn primary" type="submit">Change password</button>
+        </form>
+      </div>
+    </section>
+
+    <section class="setting" aria-labelledby="sessions-title">
+      <div><h2 id="sessions-title">Where you are signed in</h2><p>Sign out anything you do not recognise, then change your password.</p></div>
+      <div class="setting-body">
+        <ul class="sessions">
           {{range .Sessions}}
-          <div class="session-row">
-            <div><strong>{{clientName .UserAgent}}{{if eq .ID $.CurrentSessionID}} <span class="status good">This device</span>{{end}}</strong><span>{{if .RemoteIP}}{{.RemoteIP}}{{else}}Unknown IP{{end}} · last seen {{formatTime .LastSeenAt $.Zone}}</span></div>
-            <form method="post" action="/settings/sessions/{{.ID}}/revoke"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn" type="submit">{{if eq .ID $.CurrentSessionID}}Sign out{{else}}Revoke{{end}}</button></form>
-          </div>
-          {{else}}<div class="empty-state"><p>No active sessions.</p></div>{{end}}
-        </div>
-      </section>
-    </main>
+          <li>
+            {{template "icon" "device"}}
+            <div><strong>{{clientName .UserAgent}}</strong>{{if eq .ID $.CurrentSessionID}} <span class="status good">This device</span>{{end}}<small>{{if .RemoteIP}}{{.RemoteIP}}{{else}}Unknown address{{end}}, last used {{formatTime .LastSeenAt $.Zone}}</small></div>
+            <form method="post" action="/settings/sessions/{{.ID}}/revoke"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn" type="submit">Sign out</button></form>
+          </li>
+          {{end}}
+        </ul>
+        <form method="post" action="/settings/sessions/revoke-all"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="btn danger" type="submit">Sign out everywhere</button></form>
+      </div>
+    </section>
+    {{end}}
+    </div>
+  </main>
 </body>
 </html>
 {{end}}
+
+{{define "owner-fields"}}
+<label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+<label>Authenticator or recovery code<input type="text" name="code" autocomplete="one-time-code" maxlength="32" required></label>
+{{end}}
+
+{{define "confirm-code"}}
+<form method="post" action="/settings/mfa/confirm">
+  <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+  <label>Authenticator code<input class="code-input" type="text" name="code" autocomplete="one-time-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required></label>
+  <button class="btn primary" type="submit">Turn on</button>
+</form>
+{{end}}
+
+{{/* A share of a whole, from 0 to 100. Inline styles are refused by the CSP; an SVG width is not one. */}}
+{{define "bar"}}<svg class="bar{{if ge . 80}} high{{end}}" role="img" aria-label="{{.}}%" preserveAspectRatio="none"><rect width="100%" height="100%"/><rect class="fill" width="{{if lt . 1}}0.5{{else}}{{.}}{{end}}%" height="100%"/></svg>{{end}}

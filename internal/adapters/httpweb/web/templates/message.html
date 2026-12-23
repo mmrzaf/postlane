@@ -2,35 +2,88 @@
 <!doctype html>
 <html lang="en">
 <head>{{template "head" .Title}}</head>
-<body>
-  <a class="skip-link" href="#main">Skip to content</a>
-  {{template "topbar" .}}
-  <main id="main" tabindex="-1" class="main-panel message-panel">
-    <nav class="message-toolbar" aria-label="Back">
-      <a class="back-link" href="/mail/{{.Message.Folder}}">{{template "icon" "back"}}<span>{{folderTitle .Message.Folder}}</span></a>
-    </nav>
+<body class="app split">
+  {{template "sidebar" .}}
+  <aside class="list-pane" aria-label="{{viewTitle .View}}">
+    <header>
+      <a href="{{.List.Position.ReturnURL .Message.MailboxID}}">{{template "icon" "back"}}<strong>{{viewTitle .View}}</strong></a>
+      {{if .List.Page.Messages}}{{template "pager" .List}}{{end}}
+    </header>
+    {{if .List.Position.Query}}<p class="search-scope">Results for “{{.List.Position.Query}}”</p>{{end}}
+    {{range .List.Groups}}
+    <section class="group" aria-label="{{.Label}}">
+      <h2>{{.Label}}</h2>
+      <ul class="rows">{{range .Messages}}
+        <li class="row{{if not .IsRead}} unread{{end}}{{if eq .MailboxID $.Message.MailboxID}} current{{end}}" id="m-{{.MailboxID}}"><span class="pick">{{template "avatar" .Correspondent}}</span>{{template "row-link" (row $.List . $.Zone $.Message.MailboxID)}}{{if .IsStarred}}<span class="star on">{{template "icon" "star"}}<span class="visually-hidden">Starred</span></span>{{end}}</li>{{end}}
+      </ul>
+    </section>
+    {{end}}
+  </aside>
 
-    <article class="message-card">
+  <main id="main" tabindex="-1" class="page reading">
+    <div class="toolbar" role="toolbar" aria-label="Message actions">
+      <a class="btn icon-btn ghost to-list" href="{{.List.Position.ReturnURL .Message.MailboxID}}" title="Back to {{viewTitle .View}}" aria-label="Back to {{viewTitle .View}}">{{template "icon" "back"}}</a>
+{{/* Beside the list, an action goes on to the next message. Without the list in sight it goes back to it. */}}
+      {{template "message-actions" (actions . "narrow" .List.Position.URL)}}
+      {{template "message-actions" (actions . "beside-list" .NextURL)}}
+      <span class="spacer"></span>
+      {{if .NewerURL}}<a class="btn icon-btn ghost step" href="{{.NewerURL}}" title="Newer message" aria-label="Newer message">{{template "icon" "up"}}</a>{{end}}
+      {{if .OlderURL}}<a class="btn icon-btn ghost step" href="{{.OlderURL}}" title="Older message" aria-label="Older message">{{template "icon" "down"}}</a>{{end}}
+      <button class="btn icon-btn ghost" type="button" popovertarget="message-menu" title="More" aria-label="More">{{template "icon" "more"}}</button>
+      <div class="menu" id="message-menu" popover>
+        {{if ne .Message.Folder "trash"}}
+        <a href="/compose?reply={{.Message.MailboxID}}">{{template "icon" "reply"}}<span>Reply in full form</span></a>
+        <a href="/compose?reply_all={{.Message.MailboxID}}">{{template "icon" "reply-all"}}<span>Reply all in full form</span></a>
+        <a href="/compose?forward={{.Message.MailboxID}}">{{template "icon" "forward"}}<span>Forward</span></a>
+        {{end}}
+        {{if .Message.HTMLBody}}<a href="/messages/{{.Message.MailboxID}}/html" target="_blank" rel="noopener">{{template "icon" "external"}}<span>Open in its own tab</span></a>{{end}}
+        <a href="/messages/{{.Message.MailboxID}}/original">{{template "icon" "log"}}<span>Original message</span></a>
+        <a href="/messages/{{.Message.MailboxID}}/original.eml">{{template "icon" "download"}}<span>Download .eml</span></a>
+      </div>
+    </div>
+
+    {{template "flash" .}}
+
+    <div class="subject-line">
+      <h1 dir="auto">{{if .Message.Subject}}{{.Message.Subject}}{{else}}(no subject){{end}}</h1>
+      {{if ne .Message.Folder "trash"}}
+      <form method="post" action="/messages/{{.Message.MailboxID}}/star">
+        <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="{{.SelfURL}}">
+        <input type="hidden" name="starred" value="{{if .Message.IsStarred}}false{{else}}true{{end}}">
+        <button class="star{{if .Message.IsStarred}} on{{end}}" type="submit" aria-pressed="{{if .Message.IsStarred}}true{{else}}false{{end}}" title="{{if .Message.IsStarred}}Remove star{{else}}Star{{end}}" aria-label="Star">{{template "icon" "star"}}</button>
+      </form>
+      {{end}}
+    </div>
+
+    {{if .Folded}}<details class="folded"><summary>{{len .Folded}} earlier messages</summary><ol class="thread">{{range .Folded}}{{template "thread-row" (row $.List . $.Zone "")}}{{end}}</ol></details>{{end}}
+    {{if .Earlier}}<ol class="thread" aria-label="Earlier in this conversation">{{range .Earlier}}{{template "thread-row" (row $.List . $.Zone "")}}{{end}}</ol>{{end}}
+
+    <article class="message{{if .Message.HTMLBody}} has-html{{end}}">
       <header class="message-head">
-        <h1 dir="auto">{{if .Message.Subject}}{{.Message.Subject}}{{else}}(no subject){{end}}</h1>
-        <div class="message-meta">
-          {{$from := .Message.From}}{{if not $from}}{{$from = .Message.EnvelopeSender}}{{end}}
-          <span class="avatar tone-{{avatarTone $from}}" aria-hidden="true">{{avatarInitial (senderName $from)}}</span>
-          <div class="message-people">
-            <p class="from"><strong dir="auto">{{senderName $from}}</strong>{{if senderAddress $from}} <span class="muted">&lt;{{senderAddress $from}}&gt;</span>{{end}}</p>
-            <dl class="addressees">
-              {{if .To}}<div><dt>To</dt><dd>{{range $i, $a := .To}}{{if $i}}, {{end}}<span title="{{$a}}">{{senderName $a}}</span>{{end}}</dd></div>
+        {{$from := .Message.From}}{{if not $from}}{{$from = .Message.EnvelopeSender}}{{end}}
+        {{template "avatar" $from}}
+        <div class="message-people">
+          <p class="from"><strong dir="auto">{{senderName $from}}</strong>{{if senderAddress $from}} <span class="address">{{senderAddress $from}}</span>{{end}}</p>
+          <details class="addressees">
+            <summary><span dir="auto">to {{addresseeSummary .To .Cc .Message.EnvelopeRecipient}}</span></summary>
+            <dl>
+              {{if .To}}<div><dt>To</dt><dd>{{range .To}}<span title="{{.}}">{{senderName .}}</span>{{end}}</dd></div>
               {{else if .Message.EnvelopeRecipient}}<div><dt>To</dt><dd><span>{{.Message.EnvelopeRecipient}}</span></dd></div>{{end}}
-              {{if .Cc}}<div><dt>Cc</dt><dd>{{range $i, $a := .Cc}}{{if $i}}, {{end}}<span title="{{$a}}">{{senderName $a}}</span>{{end}}</dd></div>{{end}}
-              {{if .Bcc}}<div><dt>Bcc</dt><dd>{{range $i, $a := .Bcc}}{{if $i}}, {{end}}<span title="{{$a}}">{{senderName $a}}</span>{{end}}</dd></div>{{end}}
+              {{if .Cc}}<div><dt>Cc</dt><dd>{{range .Cc}}<span title="{{.}}">{{senderName .}}</span>{{end}}</dd></div>{{end}}
+              {{if .Bcc}}<div><dt>Bcc</dt><dd>{{range .Bcc}}<span title="{{.}}">{{senderName .}}</span>{{end}}</dd></div>{{end}}
+              <div><dt>Date</dt><dd><span>{{formatTime .Message.ReceivedAt .Zone}}</span></dd></div>
             </dl>
-          </div>
-          <time class="muted" datetime="{{isoTime .Message.ReceivedAt}}">{{formatTime .Message.ReceivedAt .Zone}}</time>
+          </details>
         </div>
+        <time datetime="{{isoTime .Message.ReceivedAt}}" title="{{formatTime .Message.ReceivedAt .Zone}}">{{longTime .Message.ReceivedAt .Zone}}</time>
+      </header>
+
+      {{if or .Message.Check .Unsubscribe.Address .Unsubscribe.URL}}
+      <div class="message-notes">
         {{with .Message.Check}}{{$verdict := senderVerdict .}}
-        <details class="sender-check">
-          <summary><span class="status {{$verdict.Class}}">{{$verdict.Label}}</span></summary>
-          <div class="sender-check-body">
+        <details class="sender-check {{$verdict.Class}}">
+          <summary>{{template "icon" (or (and (eq $verdict.Class "good") "shield") "alert")}}<span>{{$verdict.Label}}</span></summary>
+          <div>
             <p>{{$verdict.Detail}}</p>
             <dl>
               <div><dt>SPF</dt><dd>{{checkResult .SPF}}</dd></div>
@@ -41,95 +94,84 @@
           </div>
         </details>
         {{end}}
-        {{if .Unsubscribe.Address}}<p class="unsubscribe">This is a mailing list. <a href="/compose?unsubscribe={{.Message.MailboxID}}">Unsubscribe by email</a></p>
-        {{else if .Unsubscribe.URL}}<p class="unsubscribe">This is a mailing list. <a href="{{.Unsubscribe.URL}}" target="_blank" rel="noopener noreferrer nofollow">Unsubscribe on the sender's site</a></p>{{end}}
-      </header>
-
-      {{if .Message.HTMLBody}}
-      <div class="html-frame">
-        <p class="muted small">Remote images and scripts are blocked.</p>
-        <iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" src="/messages/{{.Message.MailboxID}}/html" title="Message content"></iframe>
+        {{if .Unsubscribe.Address}}<a class="chip" href="/compose?unsubscribe={{.Message.MailboxID}}">Mailing list: unsubscribe by email</a>
+        {{else if .Unsubscribe.URL}}<a class="chip" href="{{.Unsubscribe.URL}}" target="_blank" rel="noopener noreferrer nofollow">Mailing list: unsubscribe on the sender's site</a>{{end}}
       </div>
-      {{if .Message.TextBody}}
-      <details class="text-version"><summary>Show plain-text version</summary>
-        <div class="message-body" dir="auto"><pre>{{linkify .Message.TextBody}}</pre></div>
-      </details>
-      {{end}}
-      {{else if .Message.TextBody}}
-      <div class="message-body" dir="auto"><pre>{{linkify .Message.TextBody}}</pre></div>
-      {{else}}
-      <div class="message-body muted">This message has no readable text.</div>
-      {{end}}
-
-      {{if .Attachments}}
-      <section class="attachments" aria-labelledby="attachments-title"><h2 id="attachments-title">Attachments <span class="muted">{{len .Attachments}}</span></h2>
-        <div class="attachment-list">{{range .Attachments}}
-          <a href="/attachments/{{.ID}}">{{template "icon" "clip"}}<span class="file-name">{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span><small>{{formatBytes .SizeBytes}}</small></a>
-        {{end}}</div>
-      </section>
       {{end}}
 
       {{if .Delivery}}
-      <section class="delivery" aria-labelledby="delivery-title"><h2 id="delivery-title">Delivery</h2>
-        <ul class="delivery-list">{{range .Delivery}}
-          <li>
-            <span class="delivery-address">{{.Address}}</span>
-            <span class="status {{statusClass .State}}">{{deliveryLabel .State}}</span>
-            {{if and .LastResponse (or (eq (printf "%s" .State) "deferred") (eq (printf "%s" .State) "failed"))}}<small class="delivery-detail">{{if .LastSMTPCode}}{{.LastSMTPCode}} {{end}}{{.LastResponse}}</small>{{end}}
-          </li>
+      <section class="delivery" aria-labelledby="delivery-title">
+        <h2 id="delivery-title">Delivery</h2>
+        <ul>{{range .Delivery}}
+          <li><span class="status {{statusClass .State}}">{{deliveryLabel .State}}</span><span class="delivery-address">{{.Address}}</span>
+            {{if and .LastResponse (or (eq (printf "%s" .State) "deferred") (eq (printf "%s" .State) "failed"))}}<small>{{if .LastSMTPCode}}{{.LastSMTPCode}} {{end}}{{.LastResponse}}</small>{{end}}</li>
         {{end}}</ul>
-        <p class="muted small">Accepted means the recipient's mail server took the message; it does not show whether it was read.</p>
+        <p class="hint">Accepted means the recipient's mail server took the message; it does not show whether it was read.</p>
       </section>
       {{end}}
-      <footer class="message-foot"><a href="/messages/{{.Message.MailboxID}}/original">Original message</a></footer>
+
+      {{if .Attachments}}
+      <section class="attachments" aria-labelledby="attachments-title">
+        <h2 id="attachments-title" class="visually-hidden">Attachments</h2>
+        {{range .Attachments}}{{$name := .Filename}}{{if not $name}}{{$name = "Attachment"}}{{end}}
+        <a href="/attachments/{{.ID}}" title="Download {{$name}}">
+          {{if hasThumbnail .Filename .ContentType .SizeBytes}}<img src="/attachments/{{.ID}}" alt="" loading="lazy">
+          {{else}}<span class="file-kind {{fileKind .Filename .ContentType}}" aria-hidden="true">{{fileLabel .Filename .ContentType}}</span>{{end}}
+          <span class="file"><span class="file-name" dir="auto">{{$name}}</span><small>{{formatBytes .SizeBytes}}</small></span>
+        </a>
+        {{end}}
+      </section>
+      {{end}}
+
+      {{if .Message.HTMLBody}}
+      <div class="html-frame">
+        <iframe sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" src="/messages/{{.Message.MailboxID}}/html" title="Message content"></iframe>
+      </div>
+      {{if .Message.TextBody}}<details class="text-version"><summary>Plain-text version</summary><div class="message-body" dir="auto">{{messageText .Message.TextBody}}</div></details>{{end}}
+      {{else if .Message.TextBody}}
+      <div class="message-body" dir="auto">{{messageText .Message.TextBody}}</div>
+      {{else}}
+      <div class="message-body muted">This message has no readable text.</div>
+      {{end}}
     </article>
 
-    {{if .Conversation}}
-    <section class="conversation" aria-labelledby="conversation-title">
-      <h2 id="conversation-title">This conversation <span class="muted">{{len .Conversation}} messages</span></h2>
-      <ol class="conversation-list">
-        {{range .Conversation}}
-        <li class="{{if not .IsRead}}unread{{end}}{{if eq .MessageID $.Message.MessageID}} current{{end}}">
-          <a href="/messages/{{.MailboxID}}" {{if eq .MessageID $.Message.MessageID}}aria-current="page"{{end}}>
-            <span class="sender" dir="auto">{{senderName .Correspondent}}</span>
-            <span class="subject" dir="auto">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>
-            <time datetime="{{isoTime .ReceivedAt}}">{{shortTime .ReceivedAt $.Zone}}</time>
-          </a>
-        </li>
-        {{end}}
-      </ol>
-    </section>
-    {{end}}
+    {{if .Later}}<ol class="thread" aria-label="Later in this conversation">{{range .Later}}{{template "thread-row" (row $.List . $.Zone "")}}{{end}}</ol>{{end}}
 
-    <div class="action-dock" role="toolbar" aria-label="Message actions">
-      {{if ne .Message.Folder "trash"}}
-      <a class="btn primary" href="/compose?reply={{.Message.MailboxID}}">{{template "icon" "reply"}}<span>Reply</span></a>
-      <a class="btn" href="/compose?reply_all={{.Message.MailboxID}}">{{template "icon" "reply"}}<span>Reply all</span></a>
-      <a class="btn" href="/compose?forward={{.Message.MailboxID}}">{{template "icon" "forward"}}<span>Forward</span></a>
-      <form method="post" action="/messages/{{.Message.MailboxID}}/star">
-        <input type="hidden" name="csrf_token" value="{{.CSRF}}"><input type="hidden" name="return_to" value="/messages/{{.Message.MailboxID}}">
-        <input type="hidden" name="starred" value="{{if .Message.IsStarred}}false{{else}}true{{end}}">
-        <button class="btn{{if .Message.IsStarred}} starred{{end}}" type="submit" aria-pressed="{{if .Message.IsStarred}}true{{else}}false{{end}}">{{template "icon" "star"}}<span>Star</span></button>
-      </form>
-      {{end}}
-      <form method="post" action="/mail/batch">
-        <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-        <input type="hidden" name="id" value="{{.Message.MailboxID}}">
-        <input type="hidden" name="from" value="{{.Message.Folder}}">
-        <input type="hidden" name="return_to" value="/mail/{{.Message.Folder}}">
-        {{if eq .Message.Folder "trash"}}
-          <button class="btn primary" type="submit" name="action" value="restore">{{template "icon" "undo"}}<span>Restore to {{folderTitle .Message.RestoreFolder}}</span></button>
-          <button class="btn danger" type="submit" name="action" value="delete">{{template "icon" "trash"}}<span>Delete forever</span></button>
-        {{else}}
-          {{if eq .Message.Folder "archive" "spam"}}<button class="btn" type="submit" name="action" value="inbox">{{template "icon" "inbox"}}<span>{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
-          {{if eq .Message.Folder "inbox"}}<button class="btn" type="submit" name="action" value="archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
-          {{if eq .Message.Folder "inbox" "archive"}}<button class="btn" type="submit" name="action" value="spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
-          <button class="btn danger" type="submit" name="action" value="trash">{{template "icon" "trash"}}<span>Trash</span></button>
-          {{if ne .Message.Folder "sent"}}<button class="btn" type="submit" name="action" value="unread">{{template "icon" "unread"}}<span>Mark unread</span></button>{{end}}
-        {{end}}
-      </form>
-    </div>
+    {{with .Reply}}
+    <form class="reply" method="post" action="/messages/{{$.Message.MailboxID}}/reply">
+      {{template "enter-guard"}}
+      <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+      <input type="hidden" name="submission_key" value="{{.SubmissionKey}}">
+      <input type="hidden" name="return_to" value="{{$.SelfURL}}">
+      <textarea name="body" dir="auto" rows="1" placeholder="Reply to {{.To}}…" aria-label="Reply to {{.To}}"></textarea>
+      <div class="reply-actions">
+        <button class="btn primary" type="submit" name="action" value="send">{{template "icon" "sent"}}<span>Send</span></button>
+        {{if .Others}}<label class="check"><input type="checkbox" name="everyone" value="1"> Also to {{.Others}} {{if eq .Others 1}}other{{else}}others{{end}}</label>{{end}}
+        <span class="spacer"></span>
+        <button class="btn ghost" type="submit" name="action" value="open" title="Add files, recipients or a different subject">{{template "icon" "external"}}<span>Full form</span></button>
+      </div>
+    </form>
+    {{end}}
   </main>
 </body>
 </html>
 {{end}}
+
+{{define "thread-row"}}<li class="{{if not .IsRead}}unread{{end}}"><a href="{{.URL}}">{{template "avatar" .Correspondent}}<strong class="sender" dir="auto">{{senderName .Correspondent}}</strong><span class="preview" dir="auto">{{.Preview}}</span><time datetime="{{isoTime .ReceivedAt}}">{{shortTime .ReceivedAt .Zone}}</time></a></li>{{end}}
+
+{{define "message-actions"}}<form class="{{.Class}}" method="post" action="/mail/batch">
+  <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+  <input type="hidden" name="id" value="{{.Message.MailboxID}}">
+  <input type="hidden" name="from" value="{{.Message.Folder}}">
+  <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+  {{if eq .Message.Folder "trash"}}
+  <button class="btn ghost" type="submit" name="action" value="restore" title="Restore to {{folderTitle .Message.RestoreFolder}}">{{template "icon" "undo"}}<span>Restore to {{folderTitle .Message.RestoreFolder}}</span></button>
+  <button class="btn ghost danger" type="submit" name="action" value="delete" title="Delete forever">{{template "icon" "trash"}}<span>Delete forever</span></button>
+  {{else}}
+  {{if eq .Message.Folder "archive" "spam"}}<button class="btn ghost" type="submit" name="action" value="inbox" title="{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}">{{template "icon" "inbox"}}<span>{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
+  {{if eq .Message.Folder "inbox"}}<button class="btn ghost" type="submit" name="action" value="archive" title="Archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
+  {{if eq .Message.Folder "inbox" "archive"}}<button class="btn ghost" type="submit" name="action" value="spam" title="Report as spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
+  <button class="btn ghost" type="submit" name="action" value="trash" title="Move to Trash">{{template "icon" "trash"}}<span>Trash</span></button>
+  {{if ne .Message.Folder "sent"}}<button class="btn ghost" type="submit" name="action" value="unread" title="Mark unread">{{template "icon" "unread"}}<span>Mark unread</span></button>{{end}}
+  {{end}}
+</form>{{end}}

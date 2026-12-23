@@ -1,6 +1,6 @@
 {{define "head"}}
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>{{.}} · {{brand.Name}}</title>
   <link rel="icon" href="{{brand.FaviconURL}}">
@@ -10,40 +10,84 @@
 
 {{define "brand-mark"}}{{if brand.LogoURL}}<img class="brand-logo" src="{{brand.LogoURL}}" alt="">{{else}}<span class="brand-mark" aria-hidden="true">{{brand.Initial}}</span>{{end}}{{end}}
 
-{{define "icon"}}<svg class="icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">{{if eq . "inbox"}}<path d="M3 13l2.5-7.5A2 2 0 0 1 7.4 4h9.2a2 2 0 0 1 1.9 1.5L21 13"/><path d="M3 13v5a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5h-5.5a3.5 3.5 0 0 1-7 0H3z"/>{{else if eq . "archive"}}<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/>{{else if eq . "spam"}}<path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17h.01"/>{{else if eq . "trash"}}<path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>{{else if eq . "sent"}}<path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/>{{else if eq . "shield"}}<path d="M12 3l8 3v6c0 4.5-3.2 8-8 9-4.8-1-8-4.5-8-9V6z"/><path d="M9 12l2 2 4-4"/>{{else if eq . "admin"}}<circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.5-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.7a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.5A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.5 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.7a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.5c.1-.4.1-.8.1-1.2z"/>{{else if eq . "edit"}}<path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>{{else if eq . "clip"}}<path d="M20 12l-7.5 7.5a5 5 0 0 1-7-7L13 5a3.3 3.3 0 0 1 4.7 4.7L10 17.4a1.7 1.7 0 0 1-2.4-2.4L14.5 8"/>{{else if eq . "back"}}<path d="M15 6l-6 6 6 6"/>{{else if eq . "search"}}<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>{{else if eq . "reply"}}<path d="M9 7L4 12l5 5"/><path d="M4 12h9a7 7 0 0 1 7 7"/>{{else if eq . "forward"}}<path d="M15 7l5 5-5 5"/><path d="M20 12h-9a7 7 0 0 0-7 7"/>{{else if eq . "settings"}}<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>{{else if eq . "unread"}}<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 7l9 6 9-6"/>{{else if eq . "undo"}}<path d="M9 14L4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/>{{else if eq . "check"}}<path d="M5 12l5 5 9-10"/>{{else if eq . "star"}}<path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.8L12 16.8 6.8 19.6l1-5.8L3.5 9.7l5.9-.8z"/>{{end}}</svg>{{end}}
+{{define "avatar"}}<span class="avatar tone-{{avatarTone .}}" aria-hidden="true">{{avatarInitial (senderName .)}}</span>{{end}}
 
-{{define "topbar"}}
-<header class="topbar">
+{{/* The sidebar is a popover only on narrow screens, where this button opens it. */}}
+{{define "menu-button"}}<button class="btn icon-btn menu-button" type="button" popovertarget="menu" aria-label="Menu">{{template "icon" "menu"}}</button>{{end}}
+
+{{define "sidebar"}}
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="sidebar" id="menu" popover aria-label="Navigation">
   <a class="brand" href="/mail/inbox">
     {{template "brand-mark"}}
     <span class="brand-text"><strong>{{brand.Name}}</strong><small>{{.Domain}}</small></span>
   </a>
-  <nav class="pills" aria-label="Mail folders">
-    {{range $folder := slice "inbox" "starred" "sent" "archive" "spam" "trash"}}
-      <a class="{{if eq $folder "starred"}}pill-icon{{end}}{{if eq (printf "%s" $.View) $folder}} active{{end}}" {{if eq (printf "%s" $.View) $folder}}aria-current="page"{{end}} href="/mail/{{$folder}}">{{if eq $folder "starred"}}{{template "icon" "star"}}{{end}}<span>{{folderTitle (folder $folder)}}</span>{{if or (eq $folder "inbox") (eq $folder "archive") (eq $folder "spam")}}{{with count $.Counts $folder}}<b><span class="visually-hidden">, {{.}} unread</span><span aria-hidden="true">{{badgeCount .}}</span></b>{{end}}{{end}}</a>
+  <a class="btn primary compose-button" href="/compose">{{template "icon" "edit"}}<span>New message</span></a>
+  <nav class="nav" aria-label="Mail folders">
+    {{range $folder := slice "inbox" "starred" "sent" "archive" "spam" "trash" "all"}}
+    <a href="/mail/{{$folder}}"{{if eq (printf "%s" $.View) $folder}} class="active" aria-current="page"{{end}}>{{template "icon" $folder}}<span>{{viewTitle (view $folder)}}</span>
+      {{- if or (eq $folder "inbox") (eq $folder "archive") (eq $folder "spam")}}{{with count $.Counts $folder}}<b class="count{{if eq $folder "inbox"}} strong{{end}}"><span class="visually-hidden">, {{.}} unread</span><span aria-hidden="true">{{badgeCount .}}</span></b>{{end}}{{end}}</a>
     {{end}}
   </nav>
-  <div class="topbar-end">
-    <a class="btn primary" href="/compose">{{template "icon" "edit"}}<span>Compose</span></a>
-    <details class="account-menu">
-      <summary aria-label="Account menu for {{.DisplayName}}"><span class="avatar tone-0" aria-hidden="true">{{initial .DisplayName}}</span></summary>
-      <div class="menu">
-        <p><strong>{{.DisplayName}}</strong><span>{{.Username}}</span></p>
-        <a href="/settings">{{template "icon" "settings"}}<span>Settings</span></a>
-        {{if .IsAdmin}}<a href="/admin">{{template "icon" "admin"}}<span>Administration</span></a>{{end}}
-        <form method="post" action="/logout">
-          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-          <button type="submit">Sign out</button>
-        </form>
-      </div>
-    </details>
+  <div class="sidebar-end">
+    {{if .StorageFull}}<a class="storage-warning" href="/settings#storage">{{template "icon" "alert"}}<span>Mailbox {{.StorageFull}}% full</span></a>{{end}}
+    <iframe class="pulse" src="/mail/pulse?since={{now}}" title="New mail"></iframe>
+    {{template "account" .}}
   </div>
-</header>
+</aside>
 {{end}}
 
+{{define "admin-sidebar"}}
+<a class="skip-link" href="#main">Skip to content</a>
+<aside class="sidebar" id="menu" popover aria-label="Navigation">
+  <a class="brand" href="/admin">
+    {{template "brand-mark"}}
+    <span class="brand-text"><strong>{{brand.Name}}</strong><small>Administration</small></span>
+  </a>
+  <a class="btn compose-button" href="/mail/inbox">{{template "icon" "back"}}<span>Back to mail</span></a>
+  <nav class="nav" aria-label="Administration">
+    <a href="/admin"{{if eq .Section "dashboard"}} class="active" aria-current="page"{{end}}>{{template "icon" "admin"}}<span>Overview</span></a>
+    <a href="/admin/accounts"{{if eq .Section "accounts"}} class="active" aria-current="page"{{end}}>{{template "icon" "users"}}<span>Accounts</span></a>
+    <a href="/admin/addresses"{{if eq .Section "addresses"}} class="active" aria-current="page"{{end}}>{{template "icon" "at"}}<span>Addresses</span></a>
+    <a href="/admin/queue"{{if eq .Section "queue"}} class="active" aria-current="page"{{end}}>{{template "icon" "queue"}}<span>Delivery queue</span></a>
+    <a href="/admin/diagnostics"{{if eq .Section "diagnostics"}} class="active" aria-current="page"{{end}}>{{template "icon" "pulse"}}<span>Diagnostics</span></a>
+    <a href="/admin/logs"{{if eq .Section "logs"}} class="active" aria-current="page"{{end}}>{{template "icon" "log"}}<span>Recent logs</span></a>
+  </nav>
+  <div class="sidebar-end">{{template "account" .}}</div>
+</aside>
+{{end}}
+
+{{define "account"}}
+<button class="account-button" type="button" popovertarget="account-menu">
+  <span class="avatar tone-0" aria-hidden="true">{{initial .DisplayName}}</span>
+  <span class="account-name"><strong dir="auto">{{.DisplayName}}</strong><small>{{.Username}}@{{.Domain}}</small></span>
+  {{template "icon" "up"}}<span class="visually-hidden">Account menu</span>
+</button>
+<div class="menu account-menu" id="account-menu" popover>
+  <a href="/settings">{{template "icon" "settings"}}<span>Settings</span></a>
+  {{if .IsAdmin}}<a href="/admin">{{template "icon" "admin"}}<span>Administration</span></a>{{end}}
+  <form method="post" action="/logout">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    <button type="submit">{{template "icon" "signout"}}<span>Sign out</span></button>
+  </form>
+</div>
+{{end}}
+
+{{/* One message of a list; rowView holds what it needs. */}}
+{{define "row-link"}}<a class="row-link" href="{{.URL}}"{{if .Current}} aria-current="true"{{end}}>
+  <span class="sender" dir="auto">{{if eq .Folder "sent"}}<span class="to">To</span> {{end}}{{if .Correspondent}}{{senderName .Correspondent}}{{else}}Unknown sender{{end}}</span>
+  <span class="line">{{if .ShowFolder}}<span class="folder-tag">{{folderTitle .Folder}}</span>{{end}}<span class="subject" dir="auto">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>{{if .Preview}}<span class="preview" dir="auto">{{.Preview}}</span>{{end}}</span>
+  <span class="meta">{{if .HasAttachment}}{{template "icon" "clip"}}<span class="visually-hidden">Has attachment</span>{{end}}<time datetime="{{isoTime .ReceivedAt}}" title="{{formatTime .ReceivedAt .Zone}}">{{shortTime .ReceivedAt .Zone}}</time></span>
+  {{- if not .IsRead}}<span class="visually-hidden">Unread</span>{{end}}</a>{{end}}
+
+{{/* Enter in a checkbox presses the first enabled submit button of its form,
+     which would act on a message nobody chose. This one submits to a dialog that
+     does not exist, which does nothing. */}}
+{{define "enter-guard"}}<button type="submit" formmethod="dialog" hidden></button>{{end}}
+
 {{define "flash"}}{{with .Flash}}
-<div class="flash notice {{if eq (printf "%s" .Kind) "none"}}info{{else}}success{{end}}" role="status">
-  <span>{{.Text}}{{with .SentCopy}} <a href="/messages/{{.}}">See its delivery</a>{{end}}</span>
+<div class="flash{{if eq (printf "%s" .Kind) "none"}} info{{end}}" role="status">
+  {{template "icon" "check"}}<span>{{.Text}}{{with .SentCopy}} <a href="/messages/{{.}}">See its delivery</a>{{end}}</span>
   {{if .Undoable}}
   <form method="post" action="/mail/batch">
     <input type="hidden" name="csrf_token" value="{{$.CSRF}}">
@@ -51,7 +95,7 @@
     <input type="hidden" name="from" value="{{.Folder}}">
     <input type="hidden" name="return_to" value="{{$.SelfURL}}">
     {{range .IDs}}<input type="hidden" name="id" value="{{.}}">{{end}}
-    <button class="link-button" type="submit">{{template "icon" "undo"}}<span>Undo</span></button>
+    <button class="btn" type="submit">{{template "icon" "undo"}}<span>Undo</span></button>
   </form>
   {{end}}
 </div>
@@ -61,20 +105,37 @@
 <!doctype html>
 <html lang="en">
 <head>{{template "head" .Title}}</head>
-<body>
-  <a class="skip-link" href="#main">Skip to content</a>
-  {{template "topbar" .}}
-  <main id="main" tabindex="-1" class="main-panel">
-    <section class="confirm-card" aria-labelledby="confirm-title">
-      <h1 id="confirm-title">{{.Heading}}</h1>
+<body class="app">
+  {{template "sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>{{.Title}}</h1></header>
+    <section class="confirm" aria-labelledby="confirm-title">
+      <span class="confirm-icon">{{template "icon" "trash"}}</span>
+      <h2 id="confirm-title">{{.Heading}}</h2>
       <p>{{.Body}}</p>
-      <form class="confirm-actions" method="post" action="{{.Action}}">
+      <form method="post" action="{{.Action}}">
         <input type="hidden" name="csrf_token" value="{{.CSRF}}">
         {{range .Fields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}
-        <button class="btn danger" type="submit">{{.Button}}</button>
         <a class="btn" href="{{.CancelURL}}">Cancel</a>
+        <button class="btn danger solid" type="submit">{{.Button}}</button>
       </form>
     </section>
+  </main>
+</body>
+</html>
+{{end}}
+
+{{/* A frame inside the sidebar; see handlePulse. */}}
+{{define "pulse"}}
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "New mail"}}</head>
+<body class="pulse-page">
+  <main>
+  {{if .SignedOut}}<a href="/login" target="_top">Signed out. Sign in again</a>
+  {{else if .Failed}}<p>Cannot check for new mail</p>
+  {{else if .New}}<a href="/mail/inbox" target="_top"><span class="dot"></span>{{.New}} new {{if eq .New 1}}message{{else}}messages{{end}}</a>
+  {{else}}<p>No new mail at {{clock .CheckedAt .Zone}}</p>{{end}}
   </main>
 </body>
 </html>

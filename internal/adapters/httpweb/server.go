@@ -47,8 +47,10 @@ type Config struct {
 	CatchAllEnabled   bool
 	CatchAllAccount   string
 	MailboxQuotaBytes int64
-	Brand             Brand
-	AdminMFAOptional  bool
+	// SystemStorageBytes is the limit on all mail together; zero means none.
+	SystemStorageBytes int64
+	Brand              Brand
+	AdminMFAOptional   bool
 	// DefaultZone is where times are shown for accounts without a time zone.
 	DefaultZone *time.Location
 }
@@ -144,10 +146,29 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		"shortTime":     func(v time.Time, zone *time.Location) string { return shortTimeAt(time.Now(), v, zone) },
 		"formatTime":    func(v time.Time, zone *time.Location) string { return v.In(zone).Format("02 Jan 2006 15:04") },
 		"isoTime":       func(v time.Time) string { return v.UTC().Format(time.RFC3339) },
-		"linkify":       linkify,
-		"deliveryLabel": deliveryLabel,
-		"formatBytes":   formatBytes,
-		"seconds":       func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) },
+		"messageText":   messageText,
+		"fileKind":      attachmentKind,
+		"hasThumbnail":  hasThumbnail,
+		"fileLabel":     fileLabel,
+		"longTime":      func(v time.Time, zone *time.Location) string { return longTimeAt(time.Now(), v, zone) },
+		"view":          func(v string) mailbox.View { return mailbox.View(v) },
+		"row":           newRowView,
+		"actions":       newMessageActions,
+		"share":         newShare,
+		"boxes":         newAccessBoxes,
+		"add64": func(values ...int64) int64 {
+			var sum int64
+			for _, v := range values {
+				sum += v
+			}
+			return sum
+		},
+		"addresseeSummary": addresseeSummary,
+		"now":              func() int64 { return time.Now().UnixMilli() },
+		"clock":            func(v time.Time, zone *time.Location) string { return v.In(zone).Format("15:04") },
+		"deliveryLabel":    deliveryLabel,
+		"formatBytes":      formatBytes,
+		"seconds":          func(v float64) time.Duration { return time.Duration(v * float64(time.Second)) },
 		"initial": func(value string) string {
 			value = strings.TrimSpace(value)
 			if value == "" {
@@ -158,20 +179,14 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 			}
 			return "U"
 		},
-		"count":      func(v mailbox.FolderCounts, folder string) int { return v[mailbox.Folder(folder)] },
-		"folder":     func(v string) mailbox.Folder { return mailbox.Folder(v) },
-		"add":        func(a, b int) int { return a + b },
-		"badgeCount": badgeCount,
-		"slice":      func(values ...string) []string { return values },
-		"formatDuration": func(v time.Duration) string {
-			if v < time.Minute {
-				return v.Round(time.Second).String()
-			}
-			if v < 24*time.Hour {
-				return v.Round(time.Minute).String()
-			}
-			return fmt.Sprintf("%.1f days", v.Hours()/24)
-		},
+		"count":          func(v mailbox.FolderCounts, folder string) int { return v[mailbox.Folder(folder)] },
+		"add":            func(a, b int) int { return a + b },
+		"badgeCount":     badgeCount,
+		"slice":          func(values ...string) []string { return values },
+		"formatDuration": formatDuration,
+		"jobLabel":       jobLabel,
+		"attemptOutcome": attemptOutcome,
+		"percentOf":      percentOf,
 		"statusClass": func(v any) string {
 			value := strings.ToLower(strings.TrimSpace(fmt.Sprint(v)))
 			switch value {
@@ -263,6 +278,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /assets/app.css", http.StripPrefix("/assets/", s.static))
 	mux.HandleFunc("GET /assets/"+brandCSSName, s.handleThemeCSS)
+	mux.HandleFunc("GET "+fontPath+"{name}", s.handleFont)
 	mux.HandleFunc("GET "+brandFaviconPath, s.brandImage(s.brand.favicon))
 	mux.HandleFunc("GET /favicon.ico", s.brandImage(s.brand.favicon))
 	if s.brand.logo != nil {
@@ -280,17 +296,20 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("POST /logout", s.requireSession(s.csrf(http.HandlerFunc(s.handleLogout))))
 	mux.Handle("GET /compose", s.requireSession(http.HandlerFunc(s.handleComposePage)))
 	mux.Handle("POST /compose", s.requireSession(s.csrf(http.HandlerFunc(s.handleComposeSubmit))))
+	mux.Handle("GET "+pulsePath, s.requireSession(http.HandlerFunc(s.handlePulse)))
 	mux.Handle("GET /mail/{view}", s.requireSession(http.HandlerFunc(s.handleMailbox)))
 	mux.Handle("GET /messages/{id}", s.requireSession(http.HandlerFunc(s.handleMessage)))
 	mux.Handle("GET /messages/{id}/html", s.requireSession(http.HandlerFunc(s.handleMessageHTML)))
 	mux.Handle("GET /messages/{id}/original", s.requireSession(http.HandlerFunc(s.handleOriginal)))
 	mux.Handle("GET /messages/{id}/original.eml", s.requireSession(http.HandlerFunc(s.handleOriginalDownload)))
 	mux.Handle("GET /attachments/{id}", s.requireSession(http.HandlerFunc(s.handleAttachment)))
+	mux.Handle("POST /messages/{id}/reply", s.requireSession(s.csrf(http.HandlerFunc(s.handleReply))))
 	mux.Handle("POST /messages/{id}/star", s.requireSession(s.csrf(http.HandlerFunc(s.handleSetStar))))
 	mux.Handle("POST /mail/batch", s.requireSession(s.csrf(http.HandlerFunc(s.handleBatch))))
 	mux.Handle("GET /mail/trash/empty", s.requireSession(http.HandlerFunc(s.handleEmptyTrashConfirm)))
 	mux.Handle("POST /mail/trash/empty", s.requireSession(s.csrf(http.HandlerFunc(s.handleEmptyTrash))))
 	mux.Handle("GET /settings", s.requireSession(http.HandlerFunc(s.handleSettings)))
+	mux.Handle("GET /settings/security", s.requireSession(http.HandlerFunc(s.handleSettings)))
 	mux.Handle("POST /settings/profile", s.requireSession(s.csrf(http.HandlerFunc(s.handleProfile))))
 	mux.Handle("POST /settings/password", s.requireSession(s.csrf(http.HandlerFunc(s.handleChangePassword))))
 	mux.Handle("POST /settings/mfa/setup", s.requireSession(s.csrf(http.HandlerFunc(s.handleMFASetup))))

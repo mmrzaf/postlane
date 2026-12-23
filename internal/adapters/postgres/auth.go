@@ -98,6 +98,9 @@ func (r *SessionRepository) CreateSession(ctx context.Context, session appauth.S
 	return nil
 }
 
+// lastSeenPrecision keeps an open tab from writing on every request.
+const lastSeenPrecision = 5 * time.Minute
+
 func (r *SessionRepository) FindSessionByTokenHash(ctx context.Context, tokenHash []byte, now time.Time) (appauth.SessionRecord, error) {
 	var result appauth.SessionRecord
 	var account accountRow
@@ -127,7 +130,12 @@ func (r *SessionRepository) FindSessionByTokenHash(ctx context.Context, tokenHas
 		return appauth.SessionRecord{}, fmt.Errorf("find web session: %w", err)
 	}
 	result.Account = account.value()
-	_, _ = r.pool.Exec(ctx, `UPDATE web_sessions SET last_seen_at = $2 WHERE id = $1::uuid AND last_seen_at < $2 - interval '5 minutes'`, result.ID, now)
+	if now.Sub(result.LastSeenAt) >= lastSeenPrecision {
+		if _, err := r.pool.Exec(ctx, `UPDATE web_sessions SET last_seen_at = $2 WHERE id = $1::uuid`, result.ID, now); err != nil {
+			return appauth.SessionRecord{}, fmt.Errorf("record session use: %w", err)
+		}
+		result.LastSeenAt = now
+	}
 	return result, nil
 }
 

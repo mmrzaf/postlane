@@ -176,6 +176,10 @@ Webmail uses server-side sessions, secure cookies, same-origin checks, CSRF toke
 
 HTML email is not inserted into the normal webmail DOM. It is isolated in a sandboxed iframe with a restrictive CSP and navigation/network-affecting metadata stripped. The webmail pages run no JavaScript (`script-src 'none'`), so compose double-submit protection, the skip link and all navigation work server-side. Accessibility is checked in Chromium with axe (WCAG 2.2 AA) at desktop and phone widths. Remote images in HTML mail are never loaded; there is no opt-in, so opening a message cannot reveal that it was read. Attachments are served as downloads with `nosniff` rather than executed in the webmail origin.
 
+Without a script, state lives in three places. Menus, dialogs and the phone drawer are HTML popovers, and a selection or a started reply is read by CSS with `:has()`. Where the reader is lives in the address: a message link carries the view, search and page it was opened from (`in`, `q`, `page`), so the list beside it, the way back and its neighbours need nothing stored. The notice about new mail is a small frame (`/mail/pulse`) that reloads itself every minute; it is the only page of the interface that may be framed, and only by the interface. A form whose first button would act on a message starts with a button that does nothing, because Enter in a checkbox presses the first one.
+
+Typefaces are embedded in the binary and served from `/assets/fonts/` under names that carry their version. Assets with a version in the address are cached for good.
+
 ## Operations
 
 The daemon exposes:

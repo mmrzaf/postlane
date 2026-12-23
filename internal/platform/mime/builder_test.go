@@ -63,7 +63,7 @@ func TestBuildFailureProducesReadableLocalDSN(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bounce.FromHeader != "mailer-daemon@example.com" {
+	if bounce.FromHeader != "Mail delivery <mailer-daemon@example.com>" {
 		t.Fatalf("from=%q", bounce.FromHeader)
 	}
 	if !strings.Contains(bounce.TextBody, "missing@example.net") || !strings.Contains(bounce.TextBody, "550") {

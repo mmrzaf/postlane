@@ -24,6 +24,8 @@ type chrome struct {
 	Zone        *time.Location
 	View        mailbox.View
 	Counts      mailbox.FolderCounts
+	// StorageFull is how full the mailbox is in percent, once that matters.
+	StorageFull int
 }
 
 func (s *Server) pageChrome(r *http.Request, title string, view mailbox.View) (chrome, error) {
@@ -32,10 +34,18 @@ func (s *Server) pageChrome(r *http.Request, title string, view mailbox.View) (c
 	if err != nil {
 		return chrome{}, err
 	}
+	used, err := s.mailbox.StorageUsage(r.Context(), session.Account.ID)
+	if err != nil {
+		return chrome{}, err
+	}
+	full := percentOf(used, s.cfg.MailboxQuotaBytes)
+	if full < storageNotice {
+		full = 0
+	}
 	return chrome{
 		Title: title, Domain: s.cfg.Domain, Username: session.Account.Username,
 		DisplayName: session.Account.DisplayName, IsAdmin: session.Account.Role == domainidentity.RoleAdmin,
-		CSRF: csrfFromContext(r.Context()), Zone: s.zone(session.Account), View: view, Counts: counts,
+		CSRF: csrfFromContext(r.Context()), Zone: s.zone(session.Account), View: view, Counts: counts, StorageFull: full,
 	}, nil
 }
 

@@ -1,6 +1,9 @@
 package mailbox
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // Repository stores mailbox projections. Batch methods ignore ids the account
 // does not hold, so a stale selection never touches another account's mail.
@@ -17,6 +20,8 @@ type Repository interface {
 	// recipients it wrote to, then senders it heard from, latest first.
 	Correspondents(ctx context.Context, accountID string, limit int) ([]string, error)
 	GetAttachment(ctx context.Context, accountID, attachmentID string) (Attachment, error)
+	// NewSince counts unread mail that reached Inbox after t.
+	NewSince(ctx context.Context, accountID string, t time.Time) (int, error)
 	FolderCounts(ctx context.Context, accountID string) (FolderCounts, error)
 	SetRead(ctx context.Context, accountID string, mailboxIDs []string, read bool) error
 	SetStarred(ctx context.Context, accountID, mailboxID string, starred bool) error

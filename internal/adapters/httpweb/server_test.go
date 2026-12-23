@@ -235,6 +235,12 @@ func (webMailboxRepo) FolderCounts(context.Context, string) (mailbox.FolderCount
 func (webMailboxRepo) Conversation(context.Context, string, string, int) ([]mailbox.MessageSummary, error) {
 	return nil, nil
 }
+func (webMailboxRepo) NewSince(_ context.Context, _ string, t time.Time) (int, error) {
+	if t.IsZero() || t.After(time.Now()) {
+		return 0, nil
+	}
+	return 2, nil
+}
 func (webMailboxRepo) SetRead(context.Context, string, []string, bool) error  { return nil }
 func (webMailboxRepo) SetStarred(context.Context, string, string, bool) error { return nil }
 func (webMailboxRepo) MoveMessages(_ context.Context, _ string, ids []string, folder mailbox.Folder) ([]mailbox.Moved, error) {
@@ -350,7 +356,7 @@ func (webDKIMInspector) Inspect(string) (appdiag.DKIMKeyInfo, error) {
 // replaces it with hostile content.
 var webMessageHTML = "<meta http-equiv=\"refresh\" content=\"0;url=https://tracker.invalid/redirect\"><base href=\"https://tracker.invalid/\"><p>Hello</p><img src=\"https://tracker.invalid/pixel\">"
 
-var testBrand = Brand{Name: "Postlane", Accent: "#18181b", AccentForeground: "#ffffff", DarkAccent: "#e8eaef", DarkAccentForeground: "#000000"}
+var testBrand = Brand{Name: "Postlane", Accent: "#18181b", AccentForeground: "#ffffff", DarkAccent: "#e9ebef", DarkAccentForeground: "#000000"}
 
 func newWebTestServer(t *testing.T) (*Server, http.Handler) {
 	t.Helper()
@@ -534,7 +540,7 @@ func TestHTMLMessageIsSandboxedAndBlocksRemoteResources(t *testing.T) {
 	if !strings.Contains(body, "tracker.invalid/pixel") {
 		t.Fatal("expected non-executing original HTML content to remain")
 	}
-	if !strings.HasPrefix(body, `<!doctype html><html dir="auto"><body>`) || !strings.HasSuffix(body, "</body></html>") {
+	if !strings.HasPrefix(body, `<!doctype html><html dir="auto"><head><style>`+messageBaseCSS+`</style></head><body>`) || !strings.HasSuffix(body, "</body></html>") {
 		t.Fatalf("message HTML is not a direction-neutral document: %s", body)
 	}
 }
@@ -547,11 +553,11 @@ func TestHTMLIsolationKeepsSenderDirection(t *testing.T) {
 		{`<html dir="sideways" lang="x&quot;y"><p>x</p>`, `<!doctype html><html dir="auto"><body><p>x</p></body></html>`},
 	}
 	for _, tc := range cases {
-		out := isolateMessageHTML(tc.in, nil)
+		out := isolateMessageHTML(tc.in, nil).document("")
 		if out != tc.want {
 			t.Errorf("isolate(%q) = %q, want %q", tc.in, out, tc.want)
 		}
-		if again := isolateMessageHTML(out, nil); again != out {
+		if again := isolateMessageHTML(out, nil).document(""); again != out {
 			t.Errorf("not idempotent: %q then %q", out, again)
 		}
 	}
@@ -564,7 +570,7 @@ func TestHTMLIsolationEmbedsOnlyResolvedInlineImages(t *testing.T) {
 		}
 		return "", false
 	}
-	out := isolateMessageHTML(`<img src="cid:logo%40x"><img src="cid:missing@x"><img src="data:image/svg+xml,<svg/>"><img src="data:image/gif;base64,R0lG"><img src="https://tracker.invalid/p.gif">`, resolve)
+	out := isolateMessageHTML(`<img src="cid:logo%40x"><img src="cid:missing@x"><img src="data:image/svg+xml,<svg/>"><img src="data:image/gif;base64,R0lG"><img src="https://tracker.invalid/p.gif">`, resolve).document("")
 	assertIsolated(t, out)
 	for _, want := range []string{`<img src="data:image/png;base64,AAAA">`, `<img src="data:image/gif;base64,R0lG">`, `<img src="https://tracker.invalid/p.gif">`} {
 		if !strings.Contains(out, want) {
@@ -712,7 +718,7 @@ func TestSecurityHeadersHardenDynamicResponses(t *testing.T) {
 }
 
 func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
-	out := isolateMessageHTML("<<metA>metA>", nil)
+	out := isolateMessageHTML("<<metA>metA>", nil).document("")
 	assertIsolated(t, out)
 	if strings.Contains(out, "<metA>") {
 		t.Fatalf("text re-formed a tag: %q", out)
@@ -722,7 +728,7 @@ func TestHTMLIsolationDoesNotSynthesizeMetadataAcrossRemoval(t *testing.T) {
 func TestHTMLIsolationRewritesLinksAndDropsActiveContent(t *testing.T) {
 	out := isolateMessageHTML(`<p style="color:red" onclick="x()">Hi <a href="https://example.com/a?b=1&c=2" target="_top">link</a>`+
 		`<a href="javascript:alert(1)">bad</a></p><script>alert(1)</script><iframe src="//evil"></iframe>`+
-		`<style>td>p{margin:0}</style>`, nil)
+		`<style>td>p{margin:0}</style>`, nil).document("")
 	assertIsolated(t, out)
 	for _, want := range []string{`style="color:red"`, `href="https://example.com/a?b=1&amp;c=2"`, `target="_blank" rel="noopener noreferrer nofollow"`, "td>p{margin:0}", "Hi "} {
 		if !strings.Contains(out, want) {

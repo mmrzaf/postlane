@@ -74,9 +74,9 @@ func TestMessagePageShowsAddresseesConversationAndDelivery(t *testing.T) {
 	data := messagePageData{
 		chrome:  chrome{Zone: time.UTC, CSRF: "x"},
 		Message: message,
-		Conversation: []mailbox.MessageSummary{
+		List:    listPane{Position: listPosition{View: mailbox.ViewAll, Query: "rollout", Page: 1}},
+		Earlier: []mailbox.MessageSummary{
 			{MailboxID: "22222222-2222-4222-8222-222222222222", Correspondent: "Lee <lee@example.net>", Subject: "Rollout", ReceivedAt: message.ReceivedAt.Add(-time.Hour)},
-			{MailboxID: testMessageID, Correspondent: message.From, Subject: message.Subject, ReceivedAt: message.ReceivedAt, IsRead: true},
 		},
 		Delivery: []appdelivery.RecipientStatus{
 			{Address: "lee@example.net", State: appdelivery.StateRemotelyAccepted},
@@ -92,7 +92,7 @@ func TestMessagePageShowsAddresseesConversationAndDelivery(t *testing.T) {
 	for _, want := range []string{
 		"<dt>To</dt>", ">Lee</span>", "<dt>Cc</dt>", "<dt>Bcc</dt>",
 		`href="https://plans.example.net/rollout"`,
-		`href="/messages/22222222-2222-4222-8222-222222222222"`, `aria-current="page"`,
+		`href="/messages/22222222-2222-4222-8222-222222222222?in=all&amp;q=rollout#m-22222222-2222-4222-8222-222222222222"`,
 		"Accepted", "Retrying", "451 4.7.1 Try again later",
 	} {
 		if !strings.Contains(page, want) {

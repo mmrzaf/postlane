@@ -20,8 +20,14 @@ const pages = [
   ['search', '/mail/inbox?q=from:alice', true],
   ['compose', '/compose', true],
   ['settings', '/settings', true],
+  ['security', '/settings/security', true],
   ['trash', '/mail/trash', true],
   ['error', '/messages/gone', true],
+  ['admin', '/admin', true],
+  ['accounts', '/admin/accounts', true],
+  ['addresses', '/admin/addresses', true],
+  ['queue', '/admin/queue', true],
+  ['logs', '/admin/logs', true],
 ];
 const viewports = [['desktop', { width: 1280, height: 800 }], ['mobile', { width: 390, height: 844 }]];
 const schemes = ['light', 'dark'];
@@ -48,12 +54,18 @@ async function checkAll(colorScheme, vpName, viewport) {
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow <= 0, `${label}: horizontal overflow of ${overflow}px`);
 
-    // Nothing may be cut off inside a clipping card or hide past the edge of the
-    // action dock, which the page width alone does not reveal.
-    const clipped = await page.evaluate(() => [...document.querySelectorAll('.attachment-list a, .action-dock .btn, .mail-row-main')]
-      .filter((el) => { const box = el.getBoundingClientRect(); return box.right > window.innerWidth || box.right > el.closest('.message-card, .action-dock, .mail-row').getBoundingClientRect().right; })
+    // Nothing may be cut off or hide past the edge, which the page width alone
+    // does not reveal.
+    const clipped = await page.evaluate(() => [...document.querySelectorAll('.attachments a, .toolbar .btn, .row-link, .page-head .btn, .page-head h1, .card, .tile, .table td')]
+      .filter((el) => el.checkVisibility() && el.getBoundingClientRect().right > window.innerWidth)
       .map((el) => el.textContent.trim().slice(0, 30)));
     expect(clipped.length === 0, `${label}: cut off: ${clipped.join(', ')}`);
+
+    // The message has two sets of actions, one for each layout.
+    if (name === 'message') {
+      const shown = await page.locator('.toolbar button[value=trash]').evaluateAll((all) => all.filter((el) => el.checkVisibility()).length);
+      expect(shown === 1, `${label}: ${shown} sets of message actions are visible, want 1`);
+    }
 
     // Keyboard: the skip link is the first focusable element, and activating it
     // moves focus to main. (Some pages autofocus a field, so order is checked in
@@ -73,8 +85,63 @@ async function checkAll(colorScheme, vpName, viewport) {
   }
   await context.close();
 }
+// The pages have no script, so what follows rests on HTML and CSS alone and a
+// change in either can break it without any other test noticing.
+async function checkStates() {
+  const context = await browser.newContext({ viewport: viewports[0][1] });
+  await context.addCookies([{ name: COOKIE_NAME, value: TOKEN, domain: new URL(BASE).hostname, path: '/', secure: true, httpOnly: true }]);
+  const page = await context.newPage();
+  const visible = (selector) => page.locator(selector).first().isVisible();
+
+  await page.goto(`${BASE}/mail/inbox`);
+  expect(!(await visible('.when-selected')), 'list: actions show with nothing selected');
+  await page.locator('.pick').first().click();
+  expect(await visible('.when-selected'), 'list: no actions for a selection');
+  expect(!(await visible('.when-idle')), 'list: the idle bar stays beside the actions');
+  // Generated text has no other way to be read back; its width tells 1 from 0 only by eye, so check the counter's scope.
+  const scoped = await page.evaluate(() => {
+    let node = document.querySelector('.selected-count').parentElement;
+    const body = document.querySelector('.mail-body');
+    for (let el = document.querySelector('.pick input'); el && el !== body; el = el.parentElement) {
+      if (getComputedStyle(el).containerType !== 'normal') return false;
+    }
+    return body.contains(node);
+  });
+  expect(scoped, 'list: a size container between the rows and their counter stops the count at 0');
+  await page.locator('.pick input').first().focus();
+  await page.keyboard.press('Enter');
+  await page.waitForTimeout(300);
+  expect(await visible('.when-selected') && page.url().endsWith('/mail/inbox'), 'list: Enter in a checkbox sent the form');
+
+  await page.click('.account-button');
+  const menu = await page.locator('#account-menu').boundingBox();
+  const button = await page.locator('.account-button').boundingBox();
+  expect(menu && menu.y + menu.height <= button.y + 1 && menu.x < 40, 'account menu is not above its button');
+  await page.keyboard.press('Escape');
+  expect(!(await visible('#account-menu')), 'account menu stays open after Escape');
+
+  await page.goto(`${BASE}/messages/${MESSAGE_ID}`);
+  expect(!(await visible('.reply-actions')), 'message: reply buttons show before writing');
+  await page.click('.reply textarea');
+  await page.keyboard.type('Hi');
+  expect(await visible('.reply-actions'), 'message: no way to send the reply');
+  await page.keyboard.press('Tab');
+  expect(await page.evaluate(() => document.activeElement?.value) === 'send', 'message: Send is not next after the text');
+
+  await page.goto(`${BASE}/admin/accounts`);
+  await page.click('[popovertarget=new-person]');
+  expect(await page.evaluate(() => document.activeElement?.name) === 'display_name', 'accounts: the dialog does not take focus');
+
+  await page.setViewportSize(viewports[1][1]);
+  await page.goto(`${BASE}/mail/inbox`);
+  expect(!(await visible('.sidebar')), 'phone: the drawer starts open');
+  await page.click('.menu-button');
+  expect(await visible('.sidebar .nav a'), 'phone: the menu button opens nothing');
+  await context.close();
+}
+
 // Each combination has its own context, so they can run side by side.
-await Promise.all(schemes.flatMap((scheme) => viewports.map(([name, size]) => checkAll(scheme, name, size))));
+await Promise.all([checkStates(), ...schemes.flatMap((scheme) => viewports.map(([name, size]) => checkAll(scheme, name, size)))]);
 await browser.close();
 
 if (failures.length) {

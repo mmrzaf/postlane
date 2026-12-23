@@ -26,11 +26,11 @@ func TestAdminPagesRenderApplicationAccountsAndQueueHealth(t *testing.T) {
 		return out.String()
 	}
 
-	accounts := render("admin-accounts", adminAccountsData{adminBaseData: base, Accounts: []domainidentity.Account{
+	accounts := render("admin-accounts", adminAccountsData{adminBaseData: base, Accounts: accountRows([]domainidentity.Account{
 		{Username: "alice", DisplayName: "Alice", Role: domainidentity.RoleUser, Kind: domainidentity.KindUser, Status: domainidentity.StatusActive},
 		{Username: "billing", DisplayName: "Billing", Role: domainidentity.RoleUser, Kind: domainidentity.KindApplication, Status: domainidentity.StatusActive, MessageTTL: 10 * time.Minute},
-	}})
-	if !strings.Contains(accounts, "application") || !strings.Contains(accounts, "expires after 10m0s") || !strings.Contains(accounts, "person") {
+	}, []domainidentity.AddressBinding{{Address: domainidentity.Address{LocalPart: "no-reply"}, AccountUsername: "billing"}})})
+	if !strings.Contains(accounts, "gives up after 10 min") || !strings.Contains(accounts, ">no-reply</td>") || !strings.Contains(accounts, ">User</td>") {
 		t.Fatalf("accounts page does not show account kinds:\n%s", accounts)
 	}
 
@@ -50,7 +50,13 @@ func TestAdminPagesRenderApplicationAccountsAndQueueHealth(t *testing.T) {
 	dashboard := render("admin-dashboard", adminDashboardData{adminBaseData: base, Summary: operations.Summary{
 		QueueExpired: 3, OldestDueTransactionalSeconds: 95, OldestDueStandardSeconds: 0,
 	}})
-	if !strings.Contains(dashboard, "Longest overdue") || !strings.Contains(dashboard, "2m0s") || !strings.Contains(dashboard, "3 expired") {
+	if !strings.Contains(dashboard, "oldest 1 min late") || !strings.Contains(dashboard, "3 expired") {
 		t.Fatalf("dashboard does not show queue health:\n%s", dashboard)
+	}
+	if notices := overviewNotices(operations.Summary{OldestDueStandardSeconds: 3600, QueueDeferred: 1, LogicalMailStorageBytes: 85}, 100); len(notices) != 3 || notices[0].Class != "bad" {
+		t.Fatalf("notices = %+v", notices)
+	}
+	if notices := overviewNotices(operations.Summary{QueueFailed: 9, LogicalMailStorageBytes: 85}, 0); len(notices) != 0 {
+		t.Fatalf("nothing is wrong now, but notices = %+v", notices)
 	}
 }

@@ -354,3 +354,28 @@ func bytes32(seed byte) []byte {
 	}
 	return out
 }
+
+func TestUsingASessionRecordsWhen(t *testing.T) {
+	pool, ctx := openSecurityTestPool(t)
+	accountID, passwordHash := newSecurityTestAccount(t, ctx, pool)
+	repo := NewSessionRepository(pool)
+	session := newSecurityTestSession(accountID)
+	if err := repo.CreateSession(ctx, session, passwordHash, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		after time.Duration
+		seen  time.Duration
+	}{{time.Minute, 0}, {10 * time.Minute, 10 * time.Minute}, {12 * time.Minute, 10 * time.Minute}} {
+		if _, err := repo.FindSessionByTokenHash(ctx, session.TokenHash, session.CreatedAt.Add(step.after)); err != nil {
+			t.Fatal(err)
+		}
+		var seen time.Time
+		if err := pool.QueryRow(ctx, `SELECT last_seen_at FROM web_sessions WHERE token_hash = $1`, session.TokenHash).Scan(&seen); err != nil {
+			t.Fatal(err)
+		}
+		if got := seen.Sub(session.CreatedAt).Round(time.Second); got != step.seen {
+			t.Errorf("used after %s: last seen after %s, want %s", step.after, got, step.seen)
+		}
+	}
+}

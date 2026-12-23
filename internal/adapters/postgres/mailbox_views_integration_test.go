@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	mailpostgres "postlane/internal/adapters/postgres"
 	"postlane/internal/application/mailbox"
@@ -159,6 +160,56 @@ func TestMailboxViewsSearchAndOriginal(t *testing.T) {
 		}
 		if after := folders(); !maps.Equal(after, before) {
 			t.Errorf("after undoing %s: %v, want %v", target, after, before)
+		}
+	}
+}
+
+func TestPreviewsShowWhatIsNewAndPulseCountsIt(t *testing.T) {
+	pool, ctx := openQueueTestPool(t)
+	var owner, other string
+	for name, id := range map[string]*string{"owner": &owner, "other": &other} {
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO accounts (username, display_name, password_hash) VALUES ($1, $1, repeat('x', 40)) RETURNING id::text
+		`, name).Scan(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := time.Now()
+	add := func(account, folder, text string, read bool, age time.Duration) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `
+			WITH m AS (
+				INSERT INTO messages (trace_id, direction, from_header, subject, text_body, raw_message, size_bytes, storage_bytes, thread_key, received_at)
+				VALUES (gen_random_uuid()::text, 'inbound', 'a@example.net', 's', $1, 'x', 1, 1, '<root@example.net>', $5) RETURNING id
+			)
+			INSERT INTO mailbox_messages (account_id, message_id, folder, is_read, created_at) SELECT $2::uuid, id, $3, $4, $5 FROM m
+		`, text, account, folder, read, start.Add(-age)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := []string{"Tuesday it is.", "Yes,  fine: at nine", "Fine. See you", "Two lines", "> only a quote", "Note: x > y"}
+	// Answered below the quote.
+	add(owner, "archive", "On Monday, Mina wrote:\n> Shall we?\n> Tuesday?\n\nTuesday it is.\n\n-- \nLee", true, 6*time.Minute)
+	add(owner, "inbox", "Yes,  fine: at nine\r\n\r\n-- \r\nLee\r\nExample Co.", false, 5*time.Minute)
+	add(owner, "inbox", "Fine.\nSee you\n\nOn Monday, Mina wrote:\n> Shall we?", false, 4*time.Minute)
+	add(owner, "inbox", "Two\nlines\n> quoted", true, 3*time.Minute)
+	add(owner, "archive", "> only a quote", false, 2*time.Minute)
+	add(owner, "inbox", "Note: x > y", false, time.Minute)
+	add(other, "inbox", "foreign", false, 0)
+
+	repo := mailpostgres.NewMailboxRepository(pool)
+	conversation, err := repo.Conversation(ctx, owner, "<root@example.net>", 50)
+	if err != nil || len(conversation) != len(want) {
+		t.Fatalf("conversation = %+v, %v", conversation, err)
+	}
+	for i, message := range conversation {
+		if expected := strings.Join(strings.Fields(want[i]), " "); strings.TrimSpace(message.Preview) != expected {
+			t.Errorf("preview %d = %q, want %q", i, message.Preview, expected)
+		}
+	}
+	for age, count := range map[time.Duration]int{0: 0, 90 * time.Second: 1, 4*time.Minute + time.Second: 2, time.Hour: 3} {
+		if got, err := repo.NewSince(ctx, owner, start.Add(-age)); err != nil || got != count {
+			t.Errorf("new in the last %s = %d, %v; want %d", age, got, err, count)
 		}
 	}
 }
