@@ -130,7 +130,7 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 			token = r.Header.Get("X-CSRF-Token")
 		}
 		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) != 1 {
-			if r.URL.Path == "/compose" && r.Header.Get("Origin") != "" {
+			if composes(r) && r.Header.Get("Origin") != "" {
 				// Same origin, checked above: the user signed in again while
 				// this message was open. Give it back instead of losing it.
 				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), staleFormContextKey{}, true)))
@@ -141,6 +141,11 @@ func (s *Server) csrf(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// composes reports a request that carries a message somebody wrote.
+func composes(r *http.Request) bool {
+	return r.URL.Path == "/compose" || strings.HasPrefix(r.URL.Path, "/messages/") && strings.HasSuffix(r.URL.Path, "/reply")
 }
 
 func (s *Server) sameOrigin(r *http.Request) bool {
@@ -185,12 +190,19 @@ func validOpaqueToken(value string) bool {
 }
 
 func (s *Server) redirectLogin(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == pulsePath {
+		// The sign-in page refuses to be framed.
+		s.render(w, http.StatusUnauthorized, "pulse", pulsePageData{SignedOut: true})
+		return
+	}
 	next := "/mail/inbox"
 	// Only a page can be returned to; the URL of a form action cannot be opened.
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		next = safeRelative(r.URL.RequestURI(), next)
 	} else if r.URL.Path == "/compose" {
 		next = "/compose"
+	} else if composes(r) {
+		next = strings.TrimSuffix(r.URL.Path, "/reply")
 	}
 	http.Redirect(w, r, "/login?next="+url.QueryEscape(next), http.StatusSeeOther)
 }
@@ -215,17 +227,25 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 
-		// Message HTML is rendered inside a deliberately sandboxed same-origin
-		// iframe. Everything else is denied framing, including admin pages.
-		if strings.HasPrefix(r.URL.Path, "/messages/") && strings.HasSuffix(r.URL.Path, "/html") {
+		// Two pages are framed by the webmail itself: message HTML, in a
+		// deliberately sandboxed iframe, and the new-mail notice. Everything
+		// else is denied framing, including admin pages.
+		if r.URL.Path == pulsePath {
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'")
+			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		} else if strings.HasPrefix(r.URL.Path, "/messages/") && strings.HasSuffix(r.URL.Path, "/html") {
 			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		} else {
 			w.Header().Set("X-Frame-Options", "DENY")
 		}
 
-		if strings.HasPrefix(r.URL.Path, "/assets/") {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/assets/") && (r.URL.Query().Has("v") || strings.HasPrefix(r.URL.Path, fontPath)):
+			// The address names the content, so it never needs to be asked for again.
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		case strings.HasPrefix(r.URL.Path, "/assets/"):
 			w.Header().Set("Cache-Control", "public, max-age=3600")
-		} else {
+		default:
 			// Mailbox/admin responses may contain private message or account data.
 			// Keep them out of shared caches and browser back/forward disk caches.
 			w.Header().Set("Cache-Control", "no-store")
@@ -346,7 +366,7 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			return
 		}
 		if !enabled {
-			http.Redirect(w, r, "/settings?mfa_required=1", http.StatusSeeOther)
+			http.Redirect(w, r, "/settings/security?mfa_required=1", http.StatusSeeOther)
 			return
 		}
 		next.ServeHTTP(w, r)

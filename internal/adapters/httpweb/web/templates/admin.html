@@ -1,99 +1,342 @@
-{{define "admin-nav"}}
-<header class="topbar">
-  <a class="brand" href="/admin">
-    {{template "brand-mark"}}
-    <span class="brand-text"><strong>{{brand.Name}}</strong><small>Administration</small></span>
-  </a>
-  <nav class="pills" aria-label="Administration">
-    <a {{if eq .Section "dashboard"}}class="active" aria-current="page"{{end}} href="/admin"><span>Overview</span></a>
-    <a {{if eq .Section "accounts"}}class="active" aria-current="page"{{end}} href="/admin/accounts"><span>Accounts</span></a>
-    <a {{if eq .Section "addresses"}}class="active" aria-current="page"{{end}} href="/admin/addresses"><span>Addresses</span></a>
-    <a {{if eq .Section "queue"}}class="active" aria-current="page"{{end}} href="/admin/queue"><span>Delivery queue</span></a>
-    <a {{if eq .Section "diagnostics"}}class="active" aria-current="page"{{end}} href="/admin/diagnostics"><span>Diagnostics</span></a>
-    <a {{if eq .Section "logs"}}class="active" aria-current="page"{{end}} href="/admin/logs"><span>Recent logs</span></a>
-  </nav>
-  <div class="topbar-end">
-    <a class="btn" href="/mail/inbox">{{template "icon" "back"}}<span>Webmail</span></a>
-  </div>
-</header>
-{{end}}
-
 {{define "admin-flash"}}
-  {{if .Flash}}<div class="flash success" role="status">{{.Flash}}</div>{{end}}
-  {{if .Error}}<div class="flash error" role="alert">{{.Error}}</div>{{end}}
+  {{if .Flash}}<div class="flash" role="status">{{template "icon" "check"}}<span>{{.Flash}}</span></div>{{end}}
+  {{if .Error}}<div class="alert" role="alert">{{template "icon" "alert"}}<span>{{.Error}}</span></div>{{end}}
 {{end}}
 
 {{define "admin-dashboard"}}
-<!doctype html><html lang="en"><head>{{template "head" "Admin"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main">
-<header class="admin-header"><div><h1>Overview</h1></div><span class="muted">Uptime {{formatDuration .Summary.Uptime}}</span></header>
-{{template "admin-flash" .}}
-<section class="stat-grid">
-  <div class="stat"><span>Active accounts</span><strong>{{.Summary.AccountsActive}}</strong><small>{{.Summary.AccountsDisabled}} disabled</small></div>
-  <div class="stat"><span>Addresses</span><strong>{{.Summary.AddressesEnabled}}</strong><small>{{.Summary.AddressesTotal}} total</small></div>
-  <div class="stat"><span>Messages</span><strong>{{.Summary.MessagesTotal}}</strong><small>{{.Summary.MessagesInbound}} inbound · {{.Summary.MessagesOutbound}} outbound</small></div>
-  <div class="stat"><span>Queue attention</span><strong>{{.Summary.QueueDeferred}}</strong><small>{{.Summary.QueueFailed}} failed · {{.Summary.QueueExpired}} expired · {{.Summary.QueueProcessing}} processing</small></div>
-  <div class="stat"><span>Longest overdue</span><strong>{{with .Summary.OldestDueSeconds}}{{formatDuration (seconds .)}}{{else}}None{{end}}</strong><small>{{if .Summary.OldestDueSeconds}}application mail {{formatDuration (seconds .Summary.OldestDueTransactionalSeconds)}} · other mail {{formatDuration (seconds .Summary.OldestDueStandardSeconds)}}{{else}}no mail is late{{end}}</small></div>
-</section>
-<div class="admin-grid two">
-<section class="admin-card"><div class="card-head"><h2>Storage</h2></div><dl class="kv"><div><dt>PostgreSQL database</dt><dd>{{formatBytes .Summary.DatabaseBytes}}</dd></div><div><dt>Logical mail storage</dt><dd>{{formatBytes .Summary.LogicalMailStorageBytes}}</dd></div><div><dt>Raw messages</dt><dd>{{formatBytes .Summary.RawMessageBytes}}</dd></div><div><dt>Attachments</dt><dd>{{formatBytes .Summary.AttachmentBytes}}</dd></div><div><dt>Active sessions</dt><dd>{{.Summary.SessionsActive}}</dd></div></dl></section>
-<section class="admin-card"><div class="card-head"><h2>Mail configuration</h2></div><dl class="kv"><div><dt>Outbound</dt><dd>direct MX</dd></div><div><dt>DKIM</dt><dd>enabled · {{.DKIMSelector}}</dd></div><div><dt>Catch-all</dt><dd>{{if .CatchAllEnabled}}{{.CatchAllAccount}}{{else}}off{{end}}</dd></div><div><dt>Spam last 24h</dt><dd>{{.Summary.SecurityLast24h.Spam}} / {{.Summary.SecurityLast24h.Evaluated}}</dd></div></dl></section>
-</div>
-<section class="admin-card"><div class="card-head"><h2>Authentication last 24 hours</h2><a href="/admin/diagnostics">Run diagnostics</a></div><div class="stat-strip"><div><span>DMARC pass</span><b>{{.Summary.SecurityLast24h.DMARCPass}}</b></div><div><span>DMARC fail</span><b>{{.Summary.SecurityLast24h.DMARCFail}}</b></div><div><span>SPF fail</span><b>{{.Summary.SecurityLast24h.SPFFail}}</b></div><div><span>DKIM fail</span><b>{{.Summary.SecurityLast24h.DKIMFail}}</b></div><div><span>Temp errors</span><b>{{.Summary.SecurityLast24h.AuthErrors}}</b></div></div></section>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Administration"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>Overview</h1><span class="hint">Running for {{formatDuration .Summary.Uptime}}</span></header>
+    <div class="content wide">
+      {{template "admin-flash" .}}
+      {{range .Notices}}<div class="{{if eq .Class "bad"}}alert{{else}}flash warn{{end}}" role="status">{{template "icon" "alert"}}<span>{{.Text}}</span><a class="btn" href="{{.URL}}">{{.Link}}</a></div>
+      {{else}}<div class="flash" role="status">{{template "icon" "check"}}<span>Mail is flowing. Nothing is waiting or being retried.</span></div>{{end}}
+
+      <section class="tiles" aria-label="Numbers">
+        <a class="tile" href="/admin/accounts"><span>Accounts</span><strong>{{.Summary.AccountsActive}}</strong><small>{{if .Summary.AccountsDisabled}}{{.Summary.AccountsDisabled}} disabled{{else}}all active{{end}}</small></a>
+        <a class="tile" href="/admin/addresses"><span>Addresses</span><strong>{{.Summary.AddressesEnabled}}</strong><small>of {{.Summary.AddressesTotal}} accept mail</small></a>
+        <a class="tile" href="/admin/queue"><span>In the queue</span><strong>{{add64 .Summary.QueuePending .Summary.QueueProcessing .Summary.QueueDeferred}}</strong><small>{{if .Summary.OldestDueSeconds}}oldest {{formatDuration (seconds .Summary.OldestDueSeconds)}} late{{else}}none late{{end}}</small></a>
+        <a class="tile" href="/admin/queue?status=failed"><span>Failed deliveries</span><strong>{{.Summary.QueueFailed}}</strong><small>in the kept history{{if .Summary.QueueExpired}}, {{.Summary.QueueExpired}} expired{{end}}</small></a>
+      </section>
+
+      <div class="columns">
+        <section class="card">
+          <h2>Mail received in 24 hours</h2>
+          <p class="figure"><strong>{{.Summary.SecurityLast24h.Evaluated}}</strong> {{if eq .Summary.SecurityLast24h.Evaluated 1}}message{{else}}messages{{end}}</p>
+          <dl class="shares">
+            {{template "share" (share "Went to Spam" .Summary.SecurityLast24h.Spam .Summary.SecurityLast24h.Evaluated)}}
+            {{template "share" (share "Sender verified (DMARC)" .Summary.SecurityLast24h.DMARCPass .Summary.SecurityLast24h.Evaluated)}}
+            {{template "share" (share "Sender check failed (DMARC)" .Summary.SecurityLast24h.DMARCFail .Summary.SecurityLast24h.Evaluated)}}
+            {{template "share" (share "Could not be checked" .Summary.SecurityLast24h.AuthErrors .Summary.SecurityLast24h.Evaluated)}}
+          </dl>
+        </section>
+        <section class="card">
+          <h2>Storage</h2>
+          <p class="figure"><strong>{{formatBytes .Summary.LogicalMailStorageBytes}}</strong>{{if .StorageLimit}} of {{formatBytes .StorageLimit}}{{end}}</p>
+          {{if .StorageLimit}}{{template "bar" (percentOf .Summary.LogicalMailStorageBytes .StorageLimit)}}{{end}}
+          <dl class="facts">
+            <div><dt>Messages kept</dt><dd>{{.Summary.MessagesTotal}}</dd></div>
+            <div><dt>Attachments</dt><dd>{{formatBytes .Summary.AttachmentBytes}}</dd></div>
+            <div><dt>Database on disk</dt><dd>{{formatBytes .Summary.DatabaseBytes}}</dd></div>
+          </dl>
+        </section>
+        <section class="card">
+          <h2>Setup</h2>
+          <dl class="facts">
+            <div><dt>Domain</dt><dd>{{.Domain}}</dd></div>
+            <div><dt>Outgoing mail</dt><dd>Straight to the recipient's server</dd></div>
+            <div><dt>DKIM selector</dt><dd>{{.DKIMSelector}}</dd></div>
+            <div><dt>Unknown addresses</dt><dd>{{if .CatchAllEnabled}}Go to {{.CatchAllAccount}}{{else}}Are refused{{end}}</dd></div>
+            <div><dt>Signed-in sessions</dt><dd>{{.Summary.SessionsActive}}</dd></div>
+          </dl>
+          <a class="btn" href="/admin/diagnostics">{{template "icon" "pulse"}}<span>Run diagnostics</span></a>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
 {{end}}
+
+{{define "share"}}<div><dt>{{.Label}}</dt><dd>{{.Count}}{{if .Of}} <span class="muted">{{.Percent}}%</span>{{end}}</dd>{{if .Of}}{{template "plain-bar" .Percent}}{{end}}</div>{{end}}
+{{define "plain-bar"}}<svg class="bar" aria-hidden="true" preserveAspectRatio="none"><rect width="100%" height="100%"/><rect class="fill" width="{{.}}%" height="100%"/></svg>{{end}}
 
 {{define "admin-accounts"}}
-<!doctype html><html lang="en"><head>{{template "head" "Accounts"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main"><header class="admin-header"><div><h1>Accounts</h1></div></header>{{template "admin-flash" .}}
-<section class="admin-card"><div class="card-head"><h2>Create account</h2></div><form class="admin-form form-grid" method="post" action="/admin/accounts"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><label>Username<input name="username" required maxlength="64"></label><label>Display name<input name="display_name" required maxlength="200"></label><label>Initial address<input name="address" placeholder="alice@{{.Domain}}" required></label><label>Role<select name="role"><option value="user">User</option><option value="admin">Administrator</option></select></label><label class="wide">Temporary password<input type="password" name="password" minlength="12" required autocomplete="new-password"></label><div class="form-action"><button class="btn primary" type="submit">Create account</button></div></form></section>
-<section class="admin-card"><div class="card-head"><div><h2>Create application account</h2><small>For software that sends mail, such as no-reply@. It gets credentials instead of a password, has no mailbox copy and sends no bounces.</small></div></div><form class="admin-form form-grid" method="post" action="/admin/application-accounts"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><label>Name<input name="username" placeholder="billing" required maxlength="64"></label><label>Display name<input name="display_name" placeholder="Billing system" maxlength="200"></label><label>Sender address<input name="address" placeholder="no-reply@{{.Domain}}" required></label><label>Message lifetime<input name="message_ttl" placeholder="optional, e.g. 10m"></label><div class="form-action"><button class="btn primary" type="submit">Create application account</button></div></form></section>
-<section class="admin-card"><div class="table-wrap"><table class="admin-table"><thead><tr><th>Account</th><th>Role</th><th>Kind</th><th>Status</th><th>Created</th><th>Actions</th></tr></thead><tbody>{{range .Accounts}}<tr><td><strong>{{.DisplayName}}</strong><small>{{.Username}}</small></td><td>{{.Role}}</td><td>{{if eq (printf "%s" .Kind) "application"}}application{{if .MessageTTL}} <small>expires after {{formatDuration .MessageTTL}}</small>{{end}}{{else}}person{{end}}</td><td><span class="status {{statusClass .Status}}">{{.Status}}</span></td><td>{{formatTime .CreatedAt $.Zone}}</td><td class="actions">{{if eq (printf "%s" .Kind) "application"}}<a class="btn" href="/admin/accounts/{{.Username}}/credentials">Credentials</a>{{end}}{{if eq .Username $.Username}}<a class="btn" href="/settings">Your settings</a>{{else}}<form method="post" action="/admin/accounts/{{.Username}}/status"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="status" value="{{if eq .Status "active"}}disabled{{else}}active{{end}}"><button class="btn" type="submit">{{if eq .Status "active"}}Disable{{else}}Enable{{end}}</button></form>{{if ne (printf "%s" .Kind) "application"}}<details><summary>Reset password</summary><form class="inline-reset" method="post" action="/admin/accounts/{{.Username}}/password"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="password" name="password" minlength="12" required placeholder="New password"><button class="btn" type="submit">Reset</button></form></details>{{end}}{{end}}</td></tr>{{end}}</tbody></table></div></section>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Accounts"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>Accounts</h1>
+      <button class="btn" type="button" popovertarget="new-application">{{template "icon" "plus"}}<span>Application</span></button>
+      <button class="btn primary" type="button" popovertarget="new-person">{{template "icon" "plus"}}<span>Person</span></button>
+    </header>
+    <div class="content wide">
+      {{template "admin-flash" .}}
+
+      {{/* A refused form is shown on the page; the CSP allows no script that could reopen a dialog. */}}
+      <section id="new-person" class="dialog" role="dialog" aria-labelledby="new-person-title"{{if ne .Form.Name "person"}} popover{{end}}>
+        <h2 id="new-person-title">New person</h2>
+        <form method="post" action="/admin/accounts">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <label>Name<input name="display_name" value="{{.Form.Value "person" "display_name" ""}}" required maxlength="200" dir="auto" autofocus></label>
+          <label>Username<input name="username" value="{{.Form.Value "person" "username" ""}}" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false"><small>What they sign in with.</small></label>
+          <label>Address<input name="address" value="{{.Form.Value "person" "address" ""}}" placeholder="alice@{{.Domain}}" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+          <label>First password<input type="password" name="password" minlength="12" required autocomplete="new-password"><small>At least 12 characters. Ask them to change it.</small></label>
+          <label>Role<select name="role"><option value="user">User</option><option value="admin"{{if eq (.Form.Value "person" "role" "") "admin"}} selected{{end}}>Administrator</option></select></label>
+          {{template "dialog-end" "Create account"}}
+        </form>
+      </section>
+      <section id="new-application" class="dialog" role="dialog" aria-labelledby="new-application-title"{{if ne .Form.Name "application"}} popover{{end}}>
+        <h2 id="new-application-title">New application account</h2>
+        <p class="hint">For software that sends mail. It signs in with credentials you create next, keeps no copies and gets no bounces.</p>
+        <form method="post" action="/admin/application-accounts">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <label>Name<input name="username" value="{{.Form.Value "application" "username" ""}}" placeholder="billing" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" autofocus></label>
+          <label>Shown as<input name="display_name" value="{{.Form.Value "application" "display_name" ""}}" placeholder="Billing system" maxlength="200" dir="auto"></label>
+          <label>Sends from<input name="address" value="{{.Form.Value "application" "address" ""}}" placeholder="no-reply@{{.Domain}}" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+          <label>Give up after<input name="message_ttl" value="{{.Form.Value "application" "message_ttl" ""}}" placeholder="10m"><small>Optional. For codes and links that are worthless when late.</small></label>
+          {{template "dialog-end" "Create application account"}}
+        </form>
+      </section>
+
+      <table class="table">
+        <thead><tr><th>Account</th><th>Addresses</th><th>Role</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+        <tbody>{{range .Accounts}}{{$self := eq .Username $.Username}}
+          <tr>
+            <td class="who">{{if .Application}}<span class="avatar">{{template "icon" "settings"}}</span>{{else}}{{template "avatar" .DisplayName}}{{end}}<div><strong dir="auto">{{.DisplayName}}</strong>{{if $self}} <span class="status">You</span>{{end}}<small>{{.Username}}</small></div></td>
+            <td data-label="Addresses">{{range $i, $a := .Addresses}}{{if $i}}, {{end}}{{$a}}{{else}}<span class="muted">none</span>{{end}}</td>
+            <td data-label="Role">{{if .Application}}Application{{if .MessageTTL}}<small>gives up after {{formatDuration .MessageTTL}}</small>{{end}}{{else if eq .Role "admin"}}Administrator{{else}}User{{end}}</td>
+            <td data-label="Status"><span class="status {{statusClass .Status}}">{{.Status}}</span></td>
+            <td class="actions">
+              {{if $self}}<a class="btn" href="/settings">Your settings</a>{{else}}
+              {{if .Application}}<a class="btn" href="/admin/accounts/{{.Username}}/credentials">Credentials</a>
+              {{else}}<button class="btn" type="button" popovertarget="password-{{.Username}}">Reset password</button>{{end}}
+              <form method="post" action="/admin/accounts/{{.Username}}/status"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="status" value="{{if eq .Status "active"}}disabled{{else}}active{{end}}"><button class="btn{{if eq .Status "active"}} danger{{end}}" type="submit">{{if eq .Status "active"}}Disable{{else}}Enable{{end}}</button></form>
+              {{if not .Application}}
+              <section id="password-{{.Username}}" class="dialog" role="dialog" aria-labelledby="password-{{.Username}}-title" popover>
+                <h2 id="password-{{.Username}}-title">New password for {{.DisplayName}}</h2>
+                <p class="hint">They are signed out everywhere and sign in with this one.</p>
+                <form method="post" action="/admin/accounts/{{.Username}}/password"><input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+                  <label>Password<input type="password" name="password" minlength="12" required autocomplete="new-password" autofocus><small>At least 12 characters.</small></label>
+                  {{template "dialog-end" "Set password"}}
+                </form>
+              </section>{{end}}{{end}}
+            </td>
+          </tr>{{end}}
+        </tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>
 {{end}}
 
+{{define "dialog-end"}}<div class="dialog-end"><button class="btn primary" type="submit">{{.}}</button></div>{{end}}
+
 {{define "admin-addresses"}}
-<!doctype html><html lang="en"><head>{{template "head" "Addresses"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main"><header class="admin-header"><div><h1>Addresses</h1></div></header>{{template "admin-flash" .}}
-<section class="admin-card"><div class="card-head"><h2>Add an address</h2></div><form class="admin-form form-grid" method="post" action="/admin/addresses"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><label>Address<input name="address" placeholder="info@{{.Domain}}" required></label><label>Deliver to account<select name="username"><option value="">Not assigned yet</option>{{range .Accounts}}<option value="{{.Username}}">{{.Username}}{{if eq (printf "%s" .Kind) "application"}} (application){{end}}</option>{{end}}</select></label><label class="check"><input type="checkbox" name="receive" checked> Receive</label><label class="check"><input type="checkbox" name="send" checked> Send</label><label class="check"><input type="checkbox" name="default"> Default sender</label><div class="form-action"><button class="btn primary" type="submit">Add address</button></div></form></section>
-<section class="admin-card"><div class="table-wrap"><table class="admin-table"><thead><tr><th>Address</th><th>Account</th><th>Receive</th><th>Send</th><th>Default</th><th>Actions</th></tr></thead><tbody>{{range .Bindings}}<tr><td><strong>{{.Address.LocalPart}}@{{$.Domain}}</strong><small>{{if .Address.Enabled}}enabled{{else}}disabled{{end}}</small></td><td>{{if .AccountUsername}}{{.AccountUsername}}{{else}}<span class="muted">unassigned</span>{{end}}</td><td>{{if .CanReceive}}yes{{else}}—{{end}}</td><td>{{if .CanSend}}yes{{else}}—{{end}}</td><td>{{if .IsDefaultSender}}yes{{else}}—{{end}}</td><td class="actions"><form method="post" action="/admin/addresses/{{.Address.LocalPart}}@{{$.Domain}}/status"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="enabled" value="{{if .Address.Enabled}}false{{else}}true{{end}}"><button class="btn" type="submit">{{if .Address.Enabled}}Disable{{else}}Enable{{end}}</button></form>{{if .AccountUsername}}<form method="post" action="/admin/addresses/{{.Address.LocalPart}}@{{$.Domain}}/unassign"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="username" value="{{.AccountUsername}}"><button class="btn" type="submit">Unassign</button></form>{{else}}<form method="post" action="/admin/addresses/{{.Address.LocalPart}}@{{$.Domain}}/delete"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn danger" type="submit">Delete</button></form>{{end}}</td></tr>{{end}}</tbody></table></div></section>
-<section class="admin-card"><div class="card-head"><h2>Assign an existing address</h2></div><form class="admin-form form-grid" method="post" action="/admin/address-assign"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><label>Address<select name="address" required>{{range .Bindings}}<option value="{{.Address.LocalPart}}@{{$.Domain}}">{{.Address.LocalPart}}@{{$.Domain}}</option>{{end}}</select></label><label>Account<select name="username" required>{{range .Accounts}}<option value="{{.Username}}">{{.Username}}</option>{{end}}</select></label><label class="check"><input type="checkbox" name="receive" checked> Receive</label><label class="check"><input type="checkbox" name="send" checked> Send</label><label class="check"><input type="checkbox" name="default"> Default sender</label><div class="form-action"><button class="btn primary" type="submit">Save assignment</button></div></form><p class="muted small">Give another account access to an existing address, or change who can send from it.</p></section>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Addresses"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>Addresses</h1>
+      <button class="btn" type="button" popovertarget="give-access">{{template "icon" "users"}}<span>Give access</span></button>
+      <button class="btn primary" type="button" popovertarget="new-address">{{template "icon" "plus"}}<span>Address</span></button>
+    </header>
+    <div class="content wide">
+      {{template "admin-flash" .}}
+      <section id="new-address" class="dialog" role="dialog" aria-labelledby="new-address-title"{{if ne .Form.Name "address"}} popover{{end}}>
+        <h2 id="new-address-title">New address</h2>
+        <form method="post" action="/admin/addresses">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <label>Address<input name="address" value="{{.Form.Value "address" "address" ""}}" placeholder="info@{{.Domain}}" required autocomplete="off" autocapitalize="none" spellcheck="false" autofocus></label>
+          <label>Who uses it<select name="username"><option value="">Nobody yet</option>{{range .Accounts}}<option value="{{.Username}}"{{if eq .Username ($.Form.Value "address" "username" "")}} selected{{end}}>{{.DisplayName}}{{if .Application}} (application){{end}}</option>{{end}}</select></label>
+          {{template "access-boxes" (boxes .Form "address")}}
+          {{template "dialog-end" "Add address"}}
+        </form>
+      </section>
+      <section id="give-access" class="dialog" role="dialog" aria-labelledby="give-access-title"{{if ne .Form.Name "access"}} popover{{end}}>
+        <h2 id="give-access-title">Give access to an address</h2>
+        <p class="hint">Several people can share one address: each gets a copy of its mail. Choosing someone who has it already changes what they can do.</p>
+        <form method="post" action="/admin/address-assign">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <label>Address<select name="address" required>{{range .Addresses}}{{$full := printf "%s@%s" .LocalPart $.Domain}}<option value="{{$full}}"{{if eq $full ($.Form.Value "access" "address" "")}} selected{{end}}>{{$full}}</option>{{end}}</select></label>
+          <label>Account<select name="username" required>{{range .Accounts}}<option value="{{.Username}}"{{if eq .Username ($.Form.Value "access" "username" "")}} selected{{end}}>{{.DisplayName}}{{if .Application}} (application){{end}}</option>{{end}}</select></label>
+          {{template "access-boxes" (boxes .Form "access")}}
+          {{template "dialog-end" "Save access"}}
+        </form>
+      </section>
+
+      <table class="table">
+        <thead><tr><th>Address</th><th>Used by</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+        <tbody>{{range .Addresses}}{{$full := printf "%s@%s" .LocalPart $.Domain}}
+          <tr>
+            <td class="who"><div><strong>{{.LocalPart}}</strong><small>@{{$.Domain}}</small></div></td>
+            <td data-label="Used by">{{range .Users}}
+              <div class="use"><span><strong>{{.AccountUsername}}</strong> <small>{{if and .CanReceive .CanSend}}receives and sends{{else if .CanReceive}}receives only{{else}}sends only{{end}}{{if .IsDefaultSender}}, default sender{{end}}</small></span>
+                <form method="post" action="/admin/addresses/{{$full}}/unassign"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="username" value="{{.AccountUsername}}"><button class="btn icon-btn ghost" type="submit" title="Remove access for {{.AccountUsername}}" aria-label="Remove access for {{.AccountUsername}}">{{template "icon" "close"}}</button></form></div>
+              {{else}}<span class="status warn">Nobody</span> <small>mail to it is refused</small>{{end}}</td>
+            <td data-label="Status"><span class="status {{if .Enabled}}good{{else}}bad{{end}}">{{if .Enabled}}active{{else}}disabled{{end}}</span></td>
+            <td class="actions">
+              <form method="post" action="/admin/addresses/{{$full}}/status"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><input type="hidden" name="enabled" value="{{if .Enabled}}false{{else}}true{{end}}"><button class="btn" type="submit">{{if .Enabled}}Disable{{else}}Enable{{end}}</button></form>
+              {{if not .Users}}<form method="post" action="/admin/addresses/{{$full}}/delete"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn danger" type="submit">Delete</button></form>{{end}}
+            </td>
+          </tr>{{end}}
+        </tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>
+{{end}}
+
+{{define "access-boxes"}}
+<fieldset class="boxes"><legend>What they can do</legend>
+  <label class="check"><input type="checkbox" name="receive"{{if .Receive}} checked{{end}}> Receive its mail</label>
+  <label class="check"><input type="checkbox" name="send"{{if .Send}} checked{{end}}> Send from it</label>
+  <label class="check"><input type="checkbox" name="default"{{if .Default}} checked{{end}}> Send from it by default</label>
+</fieldset>
 {{end}}
 
 {{define "admin-credentials"}}
-<!doctype html><html lang="en"><head>{{template "head" "Credentials"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main"><header class="admin-header"><div><a class="back-link" href="/admin/accounts">{{template "icon" "back"}}<span>Accounts</span></a><h1>Credentials for {{.Account}}</h1></div></header>{{template "admin-flash" .}}
-{{if .NewToken}}<div class="flash success" role="status"><strong>Copy this credential now. It is shown only once.</strong><code class="copy-value">{{.NewToken}}</code><p class="small">Use it as the SMTP password (username <code>{{.Account}}</code>) or as a Bearer token for the status API.</p></div>{{end}}
-<section class="admin-card"><div class="card-head"><h2>New credential</h2></div><form class="compact-create" method="post" action="/admin/accounts/{{.Account}}/credentials"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><input name="label" placeholder="Label, for example production" required maxlength="100"><button class="btn primary" type="submit">Create credential</button></form></section>
-<section class="admin-card"><div class="table-wrap"><table class="admin-table"><thead><tr><th>Label</th><th>Key</th><th>Created</th><th>Last used</th><th>State</th><th></th></tr></thead><tbody>{{range .Credentials}}<tr><td>{{.Label}}</td><td><code>{{.KeyID}}</code></td><td>{{formatTime .CreatedAt $.Zone}}</td><td>{{if .LastUsedAt}}{{formatTime .LastUsedAt $.Zone}}{{else}}never{{end}}</td><td>{{if .RevokedAt}}<span class="status bad">revoked</span>{{else}}<span class="status good">active</span>{{end}}</td><td class="actions">{{if not .RevokedAt}}<form method="post" action="/admin/accounts/{{$.Account}}/credentials/{{.KeyID}}/revoke"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn danger" type="submit">Revoke</button></form>{{end}}</td></tr>{{else}}<tr><td colspan="6" class="empty-cell">No credentials yet.</td></tr>{{end}}</tbody></table></div></section>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Credentials"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<a class="btn icon-btn ghost" href="/admin/accounts" title="Back to Accounts" aria-label="Back to Accounts">{{template "icon" "back"}}</a><h1>Credentials for {{.Account}}</h1></header>
+    <div class="content">
+      {{template "admin-flash" .}}
+      {{if .NewToken}}<div class="codes" role="status"><strong>Copy this credential now</strong><p>It is not shown again. Use it as the SMTP password with the username <code>{{.Account}}</code>, or as the Bearer token of the status API.</p><code class="copy-value">{{.NewToken}}</code></div>{{end}}
+      <form class="inline-form" method="post" action="/admin/accounts/{{.Account}}/credentials"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
+        <label>Where it is used<input name="label" placeholder="Production server" required maxlength="100"></label><button class="btn primary" type="submit">Create credential</button></form>
+      <table class="table">
+        <thead><tr><th>Used in</th><th>Created</th><th>Last used</th><th>Status</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+        <tbody>{{range .Credentials}}
+          <tr><td class="who"><div><strong>{{.Label}}</strong><small><code>{{.KeyID}}</code></small></div></td>
+            <td data-label="Created">{{formatTime .CreatedAt $.Zone}}</td><td data-label="Last used">{{if .LastUsedAt}}{{formatTime .LastUsedAt $.Zone}}{{else}}<span class="muted">never</span>{{end}}</td>
+            <td data-label="Status">{{if .RevokedAt}}<span class="status bad">revoked</span>{{else}}<span class="status good">active</span>{{end}}</td>
+            <td class="actions">{{if not .RevokedAt}}<form method="post" action="/admin/accounts/{{$.Account}}/credentials/{{.KeyID}}/revoke"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn danger" type="submit">Revoke</button></form>{{end}}</td></tr>
+          {{else}}<tr><td colspan="5" class="empty-cell">No credentials yet. The application cannot send until it has one.</td></tr>{{end}}
+        </tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>
 {{end}}
 
 {{define "admin-queue"}}
-<!doctype html><html lang="en"><head>{{template "head" "Delivery queue"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main"><header class="admin-header"><div><h1>Delivery queue</h1></div><form class="inline-filter" method="get" action="/admin/queue"><select name="status"><option value="">All statuses</option>{{range $v := (slice "pending" "processing" "deferred" "delivered" "failed" "expired")}}<option value="{{$v}}" {{if eq $.Status $v}}selected{{end}}>{{$v}}</option>{{end}}</select><button class="btn" type="submit">Apply</button></form></header>{{template "admin-flash" .}}
-<section class="admin-card"><div class="table-wrap"><table class="admin-table"><thead><tr><th>Recipient</th><th>Subject</th><th>Status</th><th>Attempts</th><th>Updated</th></tr></thead><tbody>{{range .Jobs}}<tr><td><a href="/admin/queue/{{.ID}}"><strong>{{.Recipient}}</strong><small>{{.Sender}}</small></a></td><td>{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</td><td><span class="status {{statusClass .Status}}">{{.Status}}</span></td><td>{{.AttemptCount}} <small>gen {{.RetryGeneration}}</small></td><td>{{formatTime .UpdatedAt $.Zone}}</td></tr>{{else}}<tr><td colspan="5" class="empty-cell">No delivery jobs matched.</td></tr>{{end}}</tbody></table></div></section>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Delivery queue"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>Delivery queue</h1></header>
+    <nav class="tabs" aria-label="Status">{{range .Tabs}}<a href="/admin/queue{{if .Status}}?status={{.Status}}{{end}}"{{if eq .Status $.Status}} class="active" aria-current="page"{{end}}>{{.Label}}{{if .Count}} <span class="count">{{.Count}}</span>{{end}}</a>{{end}}</nav>
+    <div class="content wide">
+      {{template "admin-flash" .}}
+      {{if .Jobs}}
+      <table class="table">
+        <thead><tr><th>To</th><th>Subject</th><th>Status</th><th>Attempts</th><th>Last change</th></tr></thead>
+        <tbody>{{range .Jobs}}
+          <tr class="linked"><td class="who"><div><a href="/admin/queue/{{.ID}}"><strong>{{.Recipient}}</strong></a><small>from {{if .Sender}}{{.Sender}}{{else}}the mail system{{end}}</small></div></td>
+            <td data-label="Subject" dir="auto">{{if .Subject}}{{.Subject}}{{else}}<span class="muted">(no subject)</span>{{end}}{{if .LastError}}<small class="reason">{{.LastError}}</small>{{end}}</td>
+            <td data-label="Status"><span class="status {{statusClass .Status}}">{{jobLabel .Status}}</span></td>
+            <td data-label="Attempts">{{.AttemptCount}}</td><td data-label="Last change">{{formatTime .UpdatedAt $.Zone}}</td></tr>{{end}}
+        </tbody>
+      </table>
+      {{else}}<div class="empty"><span class="empty-icon">{{template "icon" "queue"}}</span><h2>Nothing here</h2><p>{{if .Status}}No delivery has this status.{{else}}Mail sent to other domains shows up here.{{end}}</p></div>{{end}}
+    </div>
+  </main>
+</body>
+</html>
 {{end}}
 
 {{define "admin-queue-detail"}}
-<!doctype html><html lang="en"><head>{{template "head" "Delivery job"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main"><header class="admin-header"><div><a class="back-link" href="/admin/queue">{{template "icon" "back"}}<span>Queue</span></a><h1>{{.Detail.Job.Recipient}}</h1></div>{{if or (eq .Detail.Job.Status "failed") (eq .Detail.Job.Status "deferred")}}<form method="post" action="/admin/queue/{{.Detail.Job.ID}}/retry"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="btn primary" type="submit">Retry now</button></form>{{end}}</header>{{template "admin-flash" .}}
-<section class="admin-card"><dl class="kv"><div><dt>Status</dt><dd><span class="status {{statusClass .Detail.Job.Status}}">{{.Detail.Job.Status}}</span></dd></div><div><dt>Sender</dt><dd>{{.Detail.Job.Sender}}</dd></div><div><dt>Subject</dt><dd>{{.Detail.Job.Subject}}</dd></div><div><dt>Trace</dt><dd><code>{{.Detail.Job.TraceID}}</code></dd></div><div><dt>Attempts</dt><dd>{{.Detail.Job.AttemptCount}} · generation {{.Detail.Job.RetryGeneration}}</dd></div><div><dt>Last error</dt><dd>{{if .Detail.Job.LastError}}{{.Detail.Job.LastError}}{{else}}—{{end}}</dd></div></dl></section>
-<section class="admin-card"><div class="card-head"><h2>Attempt history</h2></div><div class="table-wrap"><table class="admin-table"><thead><tr><th>Generation</th><th>Attempt</th><th>Outcome</th><th>Remote</th><th>SMTP</th><th>Finished</th></tr></thead><tbody>{{range .Detail.Attempts}}<tr><td>{{.Generation}}</td><td>{{.AttemptNumber}}</td><td>{{.Outcome}}</td><td>{{.RemoteHost}}</td><td>{{if .SMTPCode}}{{.SMTPCode}}{{else}}—{{end}}</td><td>{{formatTime .FinishedAt $.Zone}}</td></tr>{{else}}<tr><td colspan="6" class="empty-cell">No attempts recorded yet.</td></tr>{{end}}</tbody></table></div></section>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Delivery"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<a class="btn icon-btn ghost" href="/admin/queue" title="Back to Delivery queue" aria-label="Back to Delivery queue">{{template "icon" "back"}}</a><h1>{{.Detail.Job.Recipient}}</h1>
+      {{if or (eq .Detail.Job.Status "failed") (eq .Detail.Job.Status "deferred")}}<form method="post" action="/admin/queue/{{.Detail.Job.ID}}/retry"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="btn primary" type="submit">{{template "icon" "refresh"}}<span>Try again now</span></button></form>{{end}}
+    </header>
+    <div class="content">
+      {{template "admin-flash" .}}
+      <section class="card">
+        <dl class="facts">
+          <div><dt>Status</dt><dd><span class="status {{statusClass .Detail.Job.Status}}">{{jobLabel .Detail.Job.Status}}</span></dd></div>
+          <div><dt>To</dt><dd>{{.Detail.Job.Recipient}}</dd></div>
+          <div><dt>Subject</dt><dd dir="auto">{{if .Detail.Job.Subject}}{{.Detail.Job.Subject}}{{else}}(no subject){{end}}</dd></div>
+          <div><dt>From</dt><dd>{{if .Detail.Job.Sender}}{{.Detail.Job.Sender}}{{else}}The mail system{{end}}</dd></div>
+          <div><dt>Queued</dt><dd>{{formatTime .Detail.Job.CreatedAt .Zone}}</dd></div>
+          {{if eq .Detail.Job.Status "pending" "deferred"}}<div><dt>Next attempt</dt><dd>{{formatTime .Detail.Job.NextAttemptAt .Zone}}</dd></div>{{end}}
+          <div><dt>Trace</dt><dd><code>{{.Detail.Job.TraceID}}</code></dd></div>
+        </dl>
+        {{if .Detail.Job.LastError}}<p class="reason"><code>{{.Detail.Job.LastError}}</code></p>{{end}}
+      </section>
+      <h2 class="section-title">Attempts</h2>
+      <ol class="attempts">{{range .Detail.Attempts}}
+        <li>{{with attemptOutcome .Outcome}}<span class="status {{.Class}}">{{.Label}}</span>{{end}}<div><strong>{{if .RemoteHost}}{{.RemoteHost}}{{else}}No server reached{{end}}</strong><small>{{formatTime .FinishedAt $.Zone}}, attempt {{.AttemptNumber}}{{if .Generation}} after {{.Generation}} manual {{if eq .Generation 1}}retry{{else}}retries{{end}}{{end}}</small>{{if or .Response .ErrorText}}<code>{{if .SMTPCode}}{{.SMTPCode}} {{end}}{{if .Response}}{{.Response}}{{else}}{{.ErrorText}}{{end}}</code>{{end}}</div></li>
+        {{else}}<li class="muted">Not tried yet.</li>{{end}}
+      </ol>
+    </div>
+  </main>
+</body>
+</html>
 {{end}}
 
 {{define "admin-diagnostics"}}
-<!doctype html><html lang="en"><head>{{template "head" "Diagnostics"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main"><header class="admin-header"><div><h1>Diagnostics</h1></div><a class="btn" href="/admin/diagnostics">Run again</a></header><p class="muted">Checks run from this server against the public hostname. A NAT/firewall hairpin can make an otherwise public endpoint appear unreachable here.</p>
-<div class="check-list">{{range .Report.Checks}}<section class="check-row"><span class="check-icon {{statusClass .Status}}">{{if eq .Status "pass"}}✓{{else if eq .Status "warn"}}!{{else}}×{{end}}</span><div><div class="check-title"><strong>{{.Name}}</strong><span>{{formatDuration .Duration}}</span></div><p>{{.Summary}}</p>{{if .Detail}}<small>{{.Detail}}</small>{{end}}</div></section>{{end}}</div>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Diagnostics"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>Diagnostics</h1><a class="btn" href="/admin/diagnostics">{{template "icon" "refresh"}}<span>Run again</span></a></header>
+    <div class="content">
+      {{if .Fail}}<div class="alert" role="status">{{template "icon" "alert"}}<span><strong>{{.Fail}} of {{len .Report.Checks}} checks failed.</strong> Mail may not arrive, or may be taken for spam, until they are fixed.</span></div>
+      {{else if .Warn}}<div class="flash warn" role="status">{{template "icon" "alert"}}<span><strong>Mail works, but {{.Warn}} {{if eq .Warn 1}}thing needs{{else}}things need{{end}} attention.</strong></span></div>
+      {{else}}<div class="flash" role="status">{{template "icon" "check"}}<span><strong>All {{.Pass}} checks passed.</strong></span></div>{{end}}
+      <ul class="checks">{{range .Report.Checks}}
+        <li><span class="check-icon {{statusClass .Status}}">{{template "icon" (or (and (eq .Status "pass") "check") (and (eq .Status "warn") "alert") "close")}}</span>
+          <div><h2>{{.Name}}</h2><p>{{.Summary}}</p>{{if .Detail}}<small>{{.Detail}}</small>{{end}}</div></li>{{end}}
+      </ul>
+      <p class="hint">The checks run from this server. Some networks do not let a server reach its own public address, which looks like a failed connection here although others can connect.</p>
+    </div>
+  </main>
+</body>
+</html>
 {{end}}
 
 {{define "admin-logs"}}
-<!doctype html><html lang="en"><head>{{template "head" "Recent logs"}}</head>
-<body><a class="skip-link" href="#main">Skip to content</a>{{template "admin-nav" .}}<main id="main" tabindex="-1" class="admin-main"><header class="admin-header"><div><h1>Recent logs</h1></div></header><p class="muted">This is a bounded convenience view. Structured process output remains the durable log source.</p><section class="log-list">{{range .Entries}}<article class="log-row"><time>{{formatTime .Time $.Zone}}</time><span class="log-level {{statusClass .Level}}">{{.Level}}</span><div><strong>{{.Message}}</strong>{{if .Attributes}}<p>{{range .Attributes}}<code>{{.Key}}={{.Value}}</code> {{end}}</p>{{end}}</div></article>{{else}}<div class="empty-state"><p>No recent log entries.</p></div>{{end}}</section>
-</main></body></html>
+<!doctype html>
+<html lang="en">
+<head>{{template "head" "Recent logs"}}</head>
+<body class="app">
+  {{template "admin-sidebar" .}}
+  <main id="main" tabindex="-1" class="page">
+    <header class="page-head">{{template "menu-button"}}<h1>Recent logs</h1><a class="btn" href="/admin/logs{{if .Problems}}?show=problems{{end}}">{{template "icon" "refresh"}}<span>Refresh</span></a></header>
+    <nav class="tabs" aria-label="Level"><a href="/admin/logs"{{if not .Problems}} class="active" aria-current="page"{{end}}>Everything</a><a href="/admin/logs?show=problems"{{if .Problems}} class="active" aria-current="page"{{end}}>Warnings and errors</a></nav>
+    <div class="content wide">
+      {{if .Entries}}<ol class="log">{{range .Entries}}
+        <li class="{{statusClass .Level}}"><time datetime="{{isoTime .Time}}">{{formatTime .Time $.Zone}}</time><span class="level">{{.Level}}</span><div><strong>{{.Message}}</strong>{{if .Attributes}}<p>{{range .Attributes}}<span><b>{{.Key}}</b> {{.Value}}</span> {{end}}</p>{{end}}</div></li>{{end}}
+      </ol>
+      <p class="hint">Only the latest entries are kept here. The process output is the full log.</p>
+      {{else}}<div class="empty"><span class="empty-icon">{{template "icon" "log"}}</span><h2>Nothing logged</h2><p>{{if .Problems}}No warnings or errors since the server started.{{else}}Entries show up here as things happen.{{end}}</p></div>{{end}}
+    </div>
+  </main>
+</body>
+</html>
 {{end}}

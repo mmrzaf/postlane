@@ -53,8 +53,8 @@ const (
 	// darkSurface and darkText are the webmail's dark-scheme card and text
 	// colours (app.css); minAccentOnDark is what the dark accent must reach
 	// against the surface.
-	darkSurface     = "#171a20"
-	darkText        = "#e8eaef"
+	darkSurface     = "#15171c"
+	darkText        = "#e9ebef"
 	minAccentOnDark = 4.5
 	// neutralChroma is the largest channel spread still read as grey.
 	neutralChroma = 24

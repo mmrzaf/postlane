@@ -2,46 +2,52 @@
 <!doctype html>
 <html lang="en">
 <head>{{template "head" .Title}}</head>
-<body>
-  <a class="skip-link" href="#main">Skip to content</a>
-      {{template "topbar" .}}
-    <main id="main" tabindex="-1" class="main-panel compose-panel">
-      <header class="page-header">
+<body class="app">
+  {{template "sidebar" .}}
+  <main id="main" tabindex="-1" class="page compose-page">
+    <form class="compose" method="post" action="/compose" enctype="multipart/form-data">
+      <header class="page-head">
+        {{template "menu-button"}}
         <h1>{{.Title}}</h1>
-        <a class="btn" href="/mail/inbox">Discard</a>
+        <a class="btn ghost" href="{{.ReturnTo}}" title="Discard">{{template "icon" "close"}}<span>Discard</span></a>
+        <button class="btn primary" type="submit">{{template "icon" "sent"}}<span>Send</span></button>
       </header>
 
-      {{if .Error}}<div class="alert" role="alert">{{.Error}}</div>{{end}}
-      <form method="post" action="/compose" enctype="multipart/form-data" class="compose-form">
-        <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-        <input type="hidden" name="in_reply_to" value="{{.InReplyTo}}">
-        <input type="hidden" name="references" value="{{.References}}">
-        <input type="hidden" name="forward_message_id" value="{{.ForwardMessageID}}">
-        <input type="hidden" name="submission_key" value="{{.SubmissionKey}}">
+      {{if .Error}}<div class="alert" role="alert">{{template "icon" "alert"}}<span>{{.Error}}</span></div>{{end}}
+      <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+      <input type="hidden" name="in_reply_to" value="{{.InReplyTo}}">
+      <input type="hidden" name="references" value="{{.References}}">
+      <input type="hidden" name="forward_message_id" value="{{.ForwardMessageID}}">
+      <input type="hidden" name="submission_key" value="{{.SubmissionKey}}">
+      <input type="hidden" name="return_to" value="{{.ReturnTo}}">
 
-        <div class="compose-row">
+      <div class="compose-fields">
+        {{if eq (len .Senders) 1}}{{range .Senders}}<input type="hidden" name="from" value="{{.Address}}">{{end}}
+        {{else}}
+        <div class="field">
           <label for="from">From</label>
           <select id="from" name="from" required>
-            {{range .Senders}}<option value="{{.Address}}" {{if eq $.From .Address}}selected{{end}}>{{.Name}} &lt;{{.Address}}&gt;</option>{{end}}
+            {{range .Senders}}<option value="{{.Address}}"{{if eq $.From .Address}} selected{{end}}>{{.Name}} &lt;{{.Address}}&gt;</option>{{end}}
           </select>
         </div>
-        <div class="compose-row"><label for="to">To</label><input id="to" name="to" value="{{.To}}" list="people" {{if not .To}}autofocus{{end}} required placeholder="person@example.com"></div>
-        <details class="cc-toggle" {{if or .CC .BCC}}open{{end}}>
+        {{end}}
+        <div class="field"><label for="to">To</label><input id="to" name="to" value="{{.To}}" list="people"{{if not .To}} autofocus{{end}} required autocomplete="off" placeholder="Separate several addresses with commas"></div>
+        <details class="more-recipients"{{if or .CC .BCC}} open{{end}}>
           <summary>Cc and Bcc</summary>
-          <div class="compose-row"><label for="cc">Cc</label><input id="cc" name="cc" value="{{.CC}}" list="people"></div>
-          <div class="compose-row"><label for="bcc">Bcc</label><input id="bcc" name="bcc" value="{{.BCC}}" list="people"></div>
+          <div class="field"><label for="cc">Cc</label><input id="cc" name="cc" value="{{.CC}}" list="people" autocomplete="off"></div>
+          <div class="field"><label for="bcc">Bcc</label><input id="bcc" name="bcc" value="{{.BCC}}" list="people" autocomplete="off"></div>
         </details>
         <datalist id="people">{{range .People}}<option value="{{.}}"></option>{{end}}</datalist>
-        <div class="compose-row"><label for="subject">Subject</label><input id="subject" name="subject" dir="auto" value="{{.Subject}}" maxlength="998"></div>
-        <div class="compose-body"><textarea name="body" dir="auto" aria-label="Message body" placeholder="Write your message" {{if .To}}autofocus{{end}}>{{/* HTML drops the first line break of a textarea. */}}
-{{.Body}}</textarea></div>
-        {{if .ForwardAttachments}}<div class="forwarded-attachments"><strong>Forwarding attachments:</strong> {{range .ForwardAttachments}}<span>{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span>{{end}}</div>{{end}}
-        <div class="compose-footer">
-          <label class="attachment-picker"><span>Attachments</span><input type="file" name="attachments" multiple></label>
-          <button class="btn primary send-button" type="submit">{{template "icon" "sent"}}<span>Send</span></button>
-        </div>
-      </form>
-    </main>
+        <div class="field"><label for="subject">Subject</label><input id="subject" name="subject" dir="auto" value="{{.Subject}}" maxlength="998" autocomplete="off"></div>
+      </div>
+      <textarea class="compose-body" name="body" dir="auto" aria-label="Message" placeholder="Write your message"{{if .To}} autofocus{{end}}>{{/* HTML drops the first line break of a textarea. */}}
+{{.Body}}</textarea>
+      <footer class="compose-foot">
+        {{if .ForwardAttachments}}<p class="forwarded">{{template "icon" "clip"}}<span>Forwarding {{range $i, $a := .ForwardAttachments}}{{if $i}}, {{end}}<strong>{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</strong>{{end}}</span></p>{{end}}
+        <label class="file-drop"><span class="visually-hidden">Attach files</span><input type="file" name="attachments" multiple><span class="hint">or drop files here</span></label>
+      </footer>
+    </form>
+  </main>
 </body>
 </html>
 {{end}}

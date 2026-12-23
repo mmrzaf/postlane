@@ -92,6 +92,21 @@ func (s *Server) handleThemeCSS(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(s.brand.themeCSS)
 }
 
+// fontPath holds the typefaces the interface ships with. Their file names carry
+// the version, so they are cached for good.
+const fontPath = "/assets/fonts/"
+
+func (s *Server) handleFont(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	data, err := webFiles.ReadFile("web/static/fonts/" + name)
+	if err != nil || !strings.HasSuffix(name, ".woff2") {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "font/woff2")
+	_, _ = w.Write(data)
+}
+
 // brandImage serves an operator-supplied image. The file is read at startup and
 // sniffed from its bytes. The CSP makes even a hostile SVG inert if someone
 // navigates to it directly: no script, no network, no same-origin access.

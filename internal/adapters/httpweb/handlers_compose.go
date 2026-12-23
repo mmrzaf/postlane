@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,7 +37,9 @@ type composePageData struct {
 	ForwardMessageID   string
 	ForwardAttachments []mailbox.AttachmentMeta
 	SubmissionKey      string
-	Error              string
+	// ReturnTo is where Discard and a sent message lead.
+	ReturnTo string
+	Error    string
 }
 
 func (s *Server) handleComposePage(w http.ResponseWriter, r *http.Request) {
@@ -89,8 +92,79 @@ func (s *Server) handleComposePage(w http.ResponseWriter, r *http.Request) {
 		}
 		populateUnsubscribe(&data, message, leave)
 	}
+	if to := strings.TrimSpace(r.URL.Query().Get("to")); to != "" && data.To == "" {
+		data.To = to
+	}
 	s.render(w, http.StatusOK, "compose", data)
 }
+
+// replyForm prepares the reply under an open message, or nil when there is
+// nobody to answer or nothing to answer from.
+func (s *Server) replyForm(r *http.Request, message mailbox.MessageDetail) (*replyForm, error) {
+	if message.Folder == mailbox.FolderTrash || message.Folder == mailbox.FolderSpam {
+		return nil, nil
+	}
+	session := sessionFromContext(r.Context())
+	senders, err := s.submission.ListSenders(r.Context(), session.Account.ID)
+	if err != nil {
+		return nil, err
+	}
+	data := composePageData{chrome: chrome{Zone: s.zone(session.Account)}, Senders: senders}
+	populateReplyAll(&data, message)
+	to := mailboxAddresses(data.To)
+	if len(senders) == 0 || len(to) == 0 {
+		return nil, nil
+	}
+	form := &replyForm{To: senderName(data.To), Others: len(mailboxAddresses(data.CC))}
+	if len(to) > 1 {
+		form.To = strconv.Itoa(len(to)) + " people"
+	}
+	form.SubmissionKey, err = newSubmissionKey()
+	return form, err
+}
+
+// handleReply sends the reply written under a message, or opens it in the full
+// form when asked to or when it cannot be sent as it is.
+func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	message, err := s.mailbox.Open(r.Context(), session.Account.ID, r.PathValue("id"))
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	data, err := s.newComposePageData(r)
+	if err != nil {
+		s.logger.Error("prepare reply", "error", err, "account_id", session.Account.ID)
+		s.errorPage(w, r, http.StatusInternalServerError, "")
+		return
+	}
+	action := r.Form.Get("action")
+	if action == "all" || r.Form.Get("everyone") != "" {
+		populateReplyAll(&data, message)
+	} else {
+		populateReply(&data, message)
+	}
+	data.ReturnTo = safeRelative(r.Form.Get("return_to"), data.ReturnTo)
+	if key := strings.TrimSpace(r.Form.Get("submission_key")); submissionKeyPattern.MatchString(key) {
+		data.SubmissionKey = key
+	}
+	text := strings.TrimRight(r.Form.Get("body"), " \t\r\n")
+	data.Body = text + data.Body
+	switch {
+	case staleForm(r.Context()):
+		data.Error = staleComposeText
+		s.render(w, http.StatusConflict, "compose", data)
+	case action == "open":
+		s.render(w, http.StatusOK, "compose", data)
+	case strings.TrimSpace(text) == "":
+		data.Error = "Write something before sending."
+		s.render(w, http.StatusBadRequest, "compose", data)
+	default:
+		s.submitCompose(w, r, data, nil)
+	}
+}
+
+const staleComposeText = "You signed in again after opening this form, so nothing was sent. Check the message, add any attachments again, and send it."
 
 func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
@@ -112,12 +186,13 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 	data.InReplyTo = strings.TrimSpace(r.Form.Get("in_reply_to"))
 	data.References = strings.TrimSpace(r.Form.Get("references"))
 	data.ForwardMessageID = strings.TrimSpace(r.Form.Get("forward_message_id"))
+	data.ReturnTo = safeRelative(r.Form.Get("return_to"), data.ReturnTo)
 	if key := strings.TrimSpace(r.Form.Get("submission_key")); submissionKeyPattern.MatchString(key) {
 		data.SubmissionKey = key
 	}
 
 	if staleForm(r.Context()) {
-		data.Error = "You signed in again after opening this form, so nothing was sent. Check the message, add any attachments again, and send it."
+		data.Error = staleComposeText
 		s.render(w, http.StatusConflict, "compose", data)
 		return
 	}
@@ -145,7 +220,13 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 		data.ForwardAttachments = metas
 		attachments = append(forwarded, attachments...)
 	}
+	s.submitCompose(w, r, data, attachments)
+}
 
+// submitCompose sends the message, or shows the form again with the reason it
+// could not be sent.
+func (s *Server) submitCompose(w http.ResponseWriter, r *http.Request, data composePageData, attachments []submission.AttachmentInput) {
+	session := sessionFromContext(r.Context())
 	html := ""
 	if strings.TrimSpace(data.Body) != "" {
 		html = messageHTML(data.Body, data.SignOff, s.cfg.Brand.Accent)
@@ -208,7 +289,7 @@ func (s *Server) handleComposeSubmit(w http.ResponseWriter, r *http.Request) {
 		sent.IDs = []string{result.SentCopyID}
 	}
 	s.setFlash(w, sent)
-	http.Redirect(w, r, "/mail/sent", http.StatusSeeOther)
+	http.Redirect(w, r, data.ReturnTo, http.StatusSeeOther)
 }
 
 func (s *Server) newComposePageData(r *http.Request) (composePageData, error) {
@@ -217,7 +298,7 @@ func (s *Server) newComposePageData(r *http.Request) (composePageData, error) {
 	if err != nil {
 		return composePageData{}, err
 	}
-	page, err := s.pageChrome(r, "Compose", "")
+	page, err := s.pageChrome(r, "New message", "")
 	if err != nil {
 		return composePageData{}, err
 	}
@@ -232,6 +313,7 @@ func (s *Server) newComposePageData(r *http.Request) (composePageData, error) {
 		return composePageData{}, err
 	}
 	data.SubmissionKey = key
+	data.ReturnTo = "/mail/sent"
 	for _, sender := range senders {
 		if data.From == "" || sender.Default {
 			data.From = sender.Address
@@ -245,6 +327,7 @@ func (s *Server) newComposePageData(r *http.Request) (composePageData, error) {
 
 func populateReply(data *composePageData, message mailbox.MessageDetail) {
 	data.Title = "Reply"
+	data.ReturnTo = "/messages/" + message.MailboxID
 	if message.Folder == mailbox.FolderSent {
 		// Replying to one's own message continues it to the same people.
 		data.From = preferredReplySender(data.Senders, mailboxAddress(message.From), data.From)
@@ -297,6 +380,7 @@ func populateReplyAll(data *composePageData, message mailbox.MessageDetail) {
 
 func populateForward(data *composePageData, message mailbox.MessageDetail) {
 	data.Title = "Forward"
+	data.ReturnTo = "/messages/" + message.MailboxID
 	data.Subject = prefixedSubject(message.Subject, "Fwd:")
 	data.ForwardMessageID = message.MailboxID
 	data.ForwardAttachments = append([]mailbox.AttachmentMeta(nil), message.Attachments...)
@@ -309,6 +393,7 @@ func populateForward(data *composePageData, message mailbox.MessageDetail) {
 // out from the subscribed address and says only what the list asked for.
 func populateUnsubscribe(data *composePageData, message mailbox.MessageDetail, leave domainmail.Unsubscribe) {
 	data.Title = "Unsubscribe"
+	data.ReturnTo = "/messages/" + message.MailboxID
 	data.From = preferredReplySender(data.Senders, message.EnvelopeRecipient, data.From)
 	data.To = leave.Address
 	data.Subject = nonemptyString(leave.Subject, "unsubscribe")

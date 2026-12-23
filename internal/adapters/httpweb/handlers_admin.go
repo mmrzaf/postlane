@@ -20,6 +20,7 @@ type adminBaseData struct {
 	Domain      string
 	Username    string
 	DisplayName string
+	IsAdmin     bool
 	CSRF        string
 	Zone        *time.Location
 	Section     string
@@ -30,6 +31,8 @@ type adminBaseData struct {
 type adminDashboardData struct {
 	adminBaseData
 	Summary         operations.Summary
+	Notices         []notice
+	StorageLimit    int64
 	DKIMSelector    string
 	CatchAllEnabled bool
 	CatchAllAccount string
@@ -37,7 +40,8 @@ type adminDashboardData struct {
 
 type adminAccountsData struct {
 	adminBaseData
-	Accounts []domainidentity.Account
+	Accounts []accountRow
+	Form     submittedForm
 }
 
 type adminCredentialsData struct {
@@ -49,14 +53,16 @@ type adminCredentialsData struct {
 
 type adminAddressesData struct {
 	adminBaseData
-	Bindings []domainidentity.AddressBinding
-	Accounts []domainidentity.Account
+	Addresses []addressRow
+	Accounts  []accountRow
+	Form      submittedForm
 }
 
 type adminQueueData struct {
 	adminBaseData
 	Jobs   []operations.QueueJob
 	Status string
+	Tabs   []queueTab
 }
 
 type adminQueueDetailData struct {
@@ -66,19 +72,21 @@ type adminQueueDetailData struct {
 
 type adminDiagnosticsData struct {
 	adminBaseData
-	Report appdiagnostics.Report
+	Report           appdiagnostics.Report
+	Pass, Warn, Fail int
 }
 
 type adminLogsData struct {
 	adminBaseData
-	Entries []operations.LogEntry
+	Entries  []operations.LogEntry
+	Problems bool
 }
 
 func (s *Server) adminBase(r *http.Request, title, section string) adminBaseData {
 	session := sessionFromContext(r.Context())
 	return adminBaseData{
 		Title: title, Domain: s.cfg.Domain, Username: session.Account.Username,
-		DisplayName: session.Account.DisplayName, CSRF: csrfFromContext(r.Context()), Zone: s.zone(session.Account), Section: section,
+		DisplayName: session.Account.DisplayName, IsAdmin: true, CSRF: csrfFromContext(r.Context()), Zone: s.zone(session.Account), Section: section,
 		Flash: adminNotices[r.URL.Query().Get("done")],
 	}
 }
@@ -91,18 +99,45 @@ func (s *Server) handleAdminDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, http.StatusOK, "admin-dashboard", adminDashboardData{
 		adminBaseData: s.adminBase(r, "Admin", "dashboard"), Summary: summary,
+		Notices: overviewNotices(summary, s.cfg.SystemStorageBytes), StorageLimit: s.cfg.SystemStorageBytes,
 		DKIMSelector:    s.cfg.DKIMSelector,
 		CatchAllEnabled: s.cfg.CatchAllEnabled, CatchAllAccount: s.cfg.CatchAllAccount,
 	})
 }
 
 func (s *Server) handleAdminAccounts(w http.ResponseWriter, r *http.Request) {
-	accounts, err := s.identity.ListAccounts(r.Context())
+	s.renderAdminAccounts(w, r, http.StatusOK, "", submittedForm{})
+}
+
+func (s *Server) renderAdminAccounts(w http.ResponseWriter, r *http.Request, status int, problem string, form submittedForm) {
+	accounts, bindings, err := s.directory(r)
 	if err != nil {
 		s.adminError(w, r, "list accounts", err)
 		return
 	}
-	s.render(w, http.StatusOK, "admin-accounts", adminAccountsData{adminBaseData: s.adminBase(r, "Accounts", "accounts"), Accounts: accounts})
+	base := s.adminBase(r, "Accounts", "accounts")
+	base.Error = problem
+	s.render(w, status, "admin-accounts", adminAccountsData{adminBaseData: base, Accounts: accountRows(accounts, bindings), Form: form})
+}
+
+// directory lists every account and who uses which address.
+func (s *Server) directory(r *http.Request) ([]domainidentity.Account, []domainidentity.AddressBinding, error) {
+	accounts, err := s.identity.ListAccounts(r.Context())
+	if err != nil {
+		return nil, nil, err
+	}
+	bindings, err := s.identity.ListAddressBindings(r.Context())
+	return accounts, bindings, err
+}
+
+// refuseAdminForm shows the page again with the form as it was sent, when what
+// was typed is the reason.
+func (s *Server) refuseAdminForm(w http.ResponseWriter, r *http.Request, err error, form string, render func(http.ResponseWriter, *http.Request, int, string, submittedForm)) {
+	if !isAdminValidationError(err) {
+		s.adminMutationError(w, r, err)
+		return
+	}
+	render(w, r, http.StatusBadRequest, sentence(err), submitted(r, form))
 }
 
 func (s *Server) handleAdminAccountCreate(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +150,7 @@ func (s *Server) handleAdminAccountCreate(w http.ResponseWriter, r *http.Request
 		Password: r.Form.Get("password"), Role: role,
 	})
 	if err != nil {
-		s.renderAdminAccountsError(w, r, err)
+		s.refuseAdminForm(w, r, err, "person", s.renderAdminAccounts)
 		return
 	}
 	s.logger.Info("admin created account", "component", "admin", "actor", sessionFromContext(r.Context()).Account.Username, "target", strings.TrimSpace(r.Form.Get("username")))
@@ -149,7 +184,7 @@ func (s *Server) handleAdminAccountPassword(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if err := s.identity.SetPassword(r.Context(), target, r.Form.Get("password")); err != nil {
-		s.adminMutationError(w, r, err)
+		s.refuseAdminForm(w, r, err, "", s.renderAdminAccounts)
 		return
 	}
 	s.logger.Info("admin reset account password", "component", "admin", "actor", actor, "target", target)
@@ -158,23 +193,26 @@ func (s *Server) handleAdminAccountPassword(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleAdminAddresses(w http.ResponseWriter, r *http.Request) {
-	bindings, err := s.identity.ListAddressBindings(r.Context())
+	s.renderAdminAddresses(w, r, http.StatusOK, "", submittedForm{})
+}
+
+func (s *Server) renderAdminAddresses(w http.ResponseWriter, r *http.Request, status int, problem string, form submittedForm) {
+	accounts, bindings, err := s.directory(r)
 	if err != nil {
 		s.adminError(w, r, "list addresses", err)
 		return
 	}
-	accounts, err := s.identity.ListAccounts(r.Context())
-	if err != nil {
-		s.adminError(w, r, "list accounts for addresses", err)
-		return
-	}
-	s.render(w, http.StatusOK, "admin-addresses", adminAddressesData{adminBaseData: s.adminBase(r, "Addresses", "addresses"), Bindings: bindings, Accounts: accounts})
+	base := s.adminBase(r, "Addresses", "addresses")
+	base.Error = problem
+	s.render(w, status, "admin-addresses", adminAddressesData{
+		adminBaseData: base, Addresses: addressRows(bindings), Accounts: accountRows(accounts, bindings), Form: form,
+	})
 }
 
 func (s *Server) handleAdminAddressCreate(w http.ResponseWriter, r *http.Request) {
 	address, err := s.identity.CreateAddress(r.Context(), r.Form.Get("address"))
 	if err != nil {
-		s.adminMutationError(w, r, err)
+		s.refuseAdminForm(w, r, err, "address", s.renderAdminAddresses)
 		return
 	}
 	s.adminAudit(r, "created address", r.Form.Get("address"))
@@ -202,7 +240,7 @@ func (s *Server) handleAdminAddressStatus(w http.ResponseWriter, r *http.Request
 func (s *Server) handleAdminAddressAssign(w http.ResponseWriter, r *http.Request) {
 	input := appidentity.AssignmentInput{Address: r.Form.Get("address"), Username: r.Form.Get("username"), CanReceive: r.Form.Get("receive") == "on", CanSend: r.Form.Get("send") == "on", IsDefaultSender: r.Form.Get("default") == "on"}
 	if err := s.identity.AssignAddress(r.Context(), input); err != nil {
-		s.adminMutationError(w, r, err)
+		s.refuseAdminForm(w, r, err, "access", s.renderAdminAddresses)
 		return
 	}
 	s.adminAudit(r, "assigned address", input.Address+" -> "+input.Username)
@@ -239,7 +277,12 @@ func (s *Server) handleAdminQueue(w http.ResponseWriter, r *http.Request) {
 		s.adminError(w, r, "list delivery queue", err)
 		return
 	}
-	s.render(w, http.StatusOK, "admin-queue", adminQueueData{adminBaseData: s.adminBase(r, "Delivery queue", "queue"), Jobs: jobs, Status: status})
+	summary, err := s.operations.Summary(r.Context())
+	if err != nil {
+		s.adminError(w, r, "count delivery queue", err)
+		return
+	}
+	s.render(w, http.StatusOK, "admin-queue", adminQueueData{adminBaseData: s.adminBase(r, "Delivery queue", "queue"), Jobs: jobs, Status: status, Tabs: queueTabs(summary)})
 }
 
 func (s *Server) handleAdminQueueDetail(w http.ResponseWriter, r *http.Request) {
@@ -266,11 +309,18 @@ func (s *Server) handleAdminQueueRetry(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminDiagnostics(w http.ResponseWriter, r *http.Request) {
 	report := s.diagnostics.Run(r.Context())
-	s.render(w, http.StatusOK, "admin-diagnostics", adminDiagnosticsData{adminBaseData: s.adminBase(r, "Diagnostics", "diagnostics"), Report: report})
+	data := adminDiagnosticsData{adminBaseData: s.adminBase(r, "Diagnostics", "diagnostics"), Report: report}
+	data.Pass, data.Warn, data.Fail = report.Counts()
+	data.Report.Checks = worstFirst(report.Checks)
+	s.render(w, http.StatusOK, "admin-diagnostics", data)
 }
 
 func (s *Server) handleAdminLogs(w http.ResponseWriter, r *http.Request) {
-	s.render(w, http.StatusOK, "admin-logs", adminLogsData{adminBaseData: s.adminBase(r, "Recent logs", "logs"), Entries: s.operations.RecentLogs(250)})
+	data := adminLogsData{adminBaseData: s.adminBase(r, "Recent logs", "logs"), Entries: s.operations.RecentLogs(250), Problems: r.URL.Query().Get("show") == "problems"}
+	if data.Problems {
+		data.Entries = problemsOnly(data.Entries)
+	}
+	s.render(w, http.StatusOK, "admin-logs", data)
 }
 
 func (s *Server) adminAudit(r *http.Request, action, target string) {
@@ -332,32 +382,12 @@ func isAdminValidationError(err error) bool {
 		errors.Is(err, addressing.ErrInvalidUsername)
 }
 
-func (s *Server) renderAdminAccountsError(w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, appidentity.ErrPasswordCapacity) {
-		w.Header().Set("Retry-After", "5")
-		s.errorPage(w, r, http.StatusServiceUnavailable, "")
-		return
-	}
-	if !isAdminValidationError(err) {
-		s.adminError(w, r, "create account", err)
-		return
-	}
-	accounts, listErr := s.identity.ListAccounts(r.Context())
-	if listErr != nil {
-		s.adminError(w, r, "reload accounts after validation error", listErr)
-		return
-	}
-	base := s.adminBase(r, "Accounts", "accounts")
-	base.Error = err.Error()
-	s.render(w, http.StatusBadRequest, "admin-accounts", adminAccountsData{adminBaseData: base, Accounts: accounts})
-}
-
 func (s *Server) handleAdminApplicationCreate(w http.ResponseWriter, r *http.Request) {
 	var ttl time.Duration
 	if raw := strings.TrimSpace(r.Form.Get("message_ttl")); raw != "" {
 		parsed, err := time.ParseDuration(raw)
 		if err != nil {
-			s.errorPage(w, r, http.StatusBadRequest, "Message lifetime must be a duration such as 10m or 2h.")
+			s.renderAdminAccounts(w, r, http.StatusBadRequest, "Message lifetime must be a duration such as 10m or 2h.", submitted(r, "application"))
 			return
 		}
 		ttl = parsed
@@ -371,7 +401,7 @@ func (s *Server) handleAdminApplicationCreate(w http.ResponseWriter, r *http.Req
 		Username: username, DisplayName: display, Address: r.Form.Get("address"), MessageTTL: ttl,
 	})
 	if err != nil {
-		s.adminMutationError(w, r, err)
+		s.refuseAdminForm(w, r, err, "application", s.renderAdminAccounts)
 		return
 	}
 	s.adminAudit(r, "created application account", account.Username)

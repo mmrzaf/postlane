@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"sync/atomic"
 	"testing"
+
+	domainidentity "postlane/internal/domain/identity"
 )
 
 // TestBrowserMessageIsolation exercises the real sandbox and sanitizer in
@@ -77,7 +79,8 @@ func TestBrowserUI(t *testing.T) {
 		t.Fatal("POSTLANE_PLAYWRIGHT_DIR and POSTLANE_AXE are required for browser tests")
 	}
 	webMessageHTML = `<p>Hello</p>`
-	server, handler := newWebTestServer(t)
+	server, handler := newWebTestServerFor(t, testBrand, domainidentity.RoleAdmin)
+	server.cfg.AdminMFAOptional = true
 	login, err := server.auth.Login(context.Background(), "alice", "secret-password", "", "test", "127.0.0.1")
 	if err != nil {
 		t.Fatal(err)

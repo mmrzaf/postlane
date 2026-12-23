@@ -2,28 +2,23 @@
 <!doctype html>
 <html lang="en">
 <head>{{template "head" .Title}}</head>
-<body class="auth-page">
+<body class="door">
   <a class="skip-link" href="#main">Skip to content</a>
-  <main id="main" tabindex="-1" class="auth-card">
-    <div class="brand">
-      {{template "brand-mark"}}
-      <span class="brand-text"><strong>{{brand.Name}}</strong><small>{{.Domain}}</small></span>
-    </div>
-    <div class="auth-copy">
-      <h1>Sign in</h1>
-      <p class="muted">Use your mailbox username and password.</p>
-    </div>
-    {{if .Notice}}<div class="flash success" role="status">{{.Notice}}</div>{{end}}
-    {{if .Error}}<div class="alert" role="alert">{{.Error}}</div>{{end}}
-    <form method="post" action="/login" class="stack-form">
+  <main id="main" tabindex="-1" class="door-card">
+    <div class="door-brand">{{template "brand-mark"}}</div>
+    <h1>{{if .NeedCode}}One more step{{else}}Sign in to {{brand.Name}}{{end}}</h1>
+    <p class="muted">{{if .NeedCode}}Your password is right.{{else}}Mail for {{.Domain}}{{end}}</p>
+    {{if .Notice}}<div class="flash" role="status"><span>{{.Notice}}</span></div>{{end}}
+    {{if .Error}}<div class="alert" role="alert">{{template "icon" "alert"}}<span>{{.Error}}</span></div>{{end}}
+    <form method="post" action="/login">
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <input type="hidden" name="next" value="{{.Next}}">
-      <label>Username<input name="username" value="{{.Username}}" autocomplete="username" required {{if not .NeedCode}}autofocus{{end}}></label>
+      <label>Username<input name="username" value="{{.Username}}" autocomplete="username" autocapitalize="none" spellcheck="false" required{{if not .NeedCode}} autofocus{{end}}></label>
       <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
       {{if .NeedCode}}<label>Authenticator or recovery code<input name="second_factor" autocomplete="one-time-code" maxlength="32" required autofocus></label>{{end}}
       <button class="btn primary" type="submit">Sign in</button>
     </form>
-    {{if brand.LoginNotice}}<p class="login-notice muted">{{brand.LoginNotice}}</p>{{end}}
+    {{if brand.LoginNotice}}<p class="door-notice">{{brand.LoginNotice}}</p>{{end}}
   </main>
 </body>
 </html>

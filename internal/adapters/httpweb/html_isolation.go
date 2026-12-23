@@ -2,6 +2,7 @@ package httpweb
 
 import (
 	"bytes"
+	"cmp"
 	"net/url"
 	"strings"
 
@@ -37,11 +38,13 @@ var dropTag = map[string]bool{
 // or false when the part does not exist or is not a safe raster image.
 type inlineImageResolver func(contentID string) (string, bool)
 
-// isolateMessageHTML returns message HTML as a complete, inert document. The
-// sender's text direction and language (from html or body, which are otherwise
-// dropped) are kept; without one, dir="auto" lets right-to-left mail align
-// itself. Inline images are embedded through resolve, which may be nil.
-func isolateMessageHTML(value string, resolve inlineImageResolver) string {
+// isolatedMessage is message HTML made inert, with the sender's text direction
+// and language, which come from html or body and are otherwise dropped.
+type isolatedMessage struct{ dir, lang, body string }
+
+// isolateMessageHTML makes message HTML inert. Inline images are embedded
+// through resolve, which may be nil.
+func isolateMessageHTML(value string, resolve inlineImageResolver) isolatedMessage {
 	var out strings.Builder
 	var dir, lang string
 	z := html.NewTokenizer(strings.NewReader(value))
@@ -55,7 +58,7 @@ func isolateMessageHTML(value string, resolve inlineImageResolver) string {
 				// An unterminated style would swallow the closing markup as CSS.
 				out.WriteString("</style>")
 			}
-			return messageDocument(dir, lang, out.String())
+			return isolatedMessage{dir, lang, out.String()}
 		}
 		switch tt {
 		case html.TextToken:
@@ -135,16 +138,28 @@ func isolateMessageHTML(value string, resolve inlineImageResolver) string {
 	}
 }
 
-func messageDocument(dir, lang, body string) string {
-	if dir == "" {
-		dir = "auto"
+// document is the complete page, with css before anything the sender wrote.
+// Without a direction, dir="auto" lets right-to-left mail align itself.
+func (m isolatedMessage) document(css string) string {
+	head := `<!doctype html><html dir="` + cmp.Or(m.dir, "auto") + `"`
+	if m.lang != "" {
+		head += ` lang="` + html.EscapeString(m.lang) + `"`
 	}
-	head := `<!doctype html><html dir="` + dir + `"`
-	if lang != "" {
-		head += ` lang="` + html.EscapeString(lang) + `"`
+	head += ">"
+	if css != "" {
+		head += "<head><style>" + css + "</style></head>"
 	}
-	return head + "><body>" + body + "</body></html>"
+	return head + "<body>" + m.body + "</body></html>"
 }
+
+// messageBaseCSS is what a message looks like where the sender says nothing:
+// readable text instead of the browser's serif default, and on a phone no fixed
+// table widths, which would push half of a newsletter out of sight. It comes
+// first, so the sender's own rules win except where a narrow screen needs it.
+const messageBaseCSS = `body{margin:20px;font:15px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"Noto Sans",sans-serif;color:#15171c;overflow-wrap:break-word}` +
+	`img{max-width:100%}blockquote{margin:0 0 0 2px;padding-left:14px;border-left:2px solid #cfd4db}pre{white-space:pre-wrap}` +
+	`@media(max-width:640px){body{margin:14px}img{height:auto!important}table,td,th{max-width:100%!important;min-width:0!important;box-sizing:border-box!important}` +
+	`table[width],table[style*="width"],td[width],td[style*="width"],div[style*="width"]{width:auto!important}}`
 
 func validDir(value string) bool {
 	switch strings.ToLower(strings.TrimSpace(value)) {

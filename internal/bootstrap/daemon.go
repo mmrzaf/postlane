@@ -78,7 +78,7 @@ func NewDaemon(app *App) (*Daemon, error) {
 		WriteTimeout: cfg.HTTP.WriteTimeout, TransferTimeout: cfg.HTTP.TransferTimeout, IdleTimeout: cfg.HTTP.IdleTimeout, MaxMessageBytes: cfg.Mail.MaxMessageBytes, MaxHeaderBytes: cfg.HTTP.MaxHeaderBytes,
 		MetricsToken: cfg.Operations.MetricsToken, Hostname: cfg.Server.Hostname,
 		DKIMSelector: cfg.DKIM.Selector, CatchAllEnabled: cfg.Mail.CatchAll.Enabled,
-		CatchAllAccount: cfg.Mail.CatchAll.AccountUsername, MailboxQuotaBytes: cfg.Storage.MailboxQuotaBytes, Brand: webBrand(cfg.Brand),
+		CatchAllAccount: cfg.Mail.CatchAll.AccountUsername, MailboxQuotaBytes: cfg.Storage.MailboxQuotaBytes, SystemStorageBytes: cfg.Storage.SystemMaxBytes, Brand: webBrand(cfg.Brand),
 		DefaultZone: cfg.HTTP.DefaultTimeZone,
 	}, httpweb.Dependencies{
 		Auth: app.Auth, Mailbox: app.Mailbox, Submission: app.Submission, Identity: app.Identity, MFA: app.MFA,

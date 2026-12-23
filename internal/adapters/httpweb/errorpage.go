@@ -53,6 +53,9 @@ func errorPageExit(r *http.Request) (url, label string) {
 	case "login":
 		return "/login", "Sign in"
 	case "settings":
+		if rest != "" && rest != "profile" {
+			return "/settings/security", "Back to Settings"
+		}
 		return "/settings", "Back to Settings"
 	case "admin":
 		if sessionFromContext(r.Context()).Account.Role != domainidentity.RoleAdmin {

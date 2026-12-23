@@ -1,91 +1,113 @@
 {{define "mailbox"}}
 <!doctype html>
 <html lang="en">
-<head>{{template "head" .Title}}</head>
-<body>
-  <a class="skip-link" href="#main">Skip to content</a>
-  {{template "topbar" .}}
-  <main id="main" tabindex="-1" class="main-panel">
-    <header class="page-header">
+<head>{{template "head" .WindowTitle}}</head>
+<body class="app">
+  {{template "sidebar" .}}
+  <main id="main" tabindex="-1" class="page list-page">
+    <header class="page-head">
+      {{template "menu-button"}}
       <h1>{{viewTitle .View}}</h1>
-      <div class="page-actions">
-        {{if and (eq .View "trash") (gt .Page.Total 0)}}<a class="btn danger" href="/mail/trash/empty">Empty trash</a>{{end}}
-        <form class="search" method="get" action="/mail/{{.View}}" role="search">
-          {{template "icon" "search"}}
-          <input type="search" name="q" value="{{.Query}}" placeholder="Search {{viewTitle .View}}" aria-label="Search {{viewTitle .View}}">
-        </form>
-      </div>
+      <form class="search" method="get" action="/mail/{{.View}}" role="search">
+        {{template "icon" "search"}}
+        <input type="search" name="q" value="{{.Query}}" placeholder="Search {{viewTitle .View}}" aria-label="Search {{viewTitle .View}}">
+      </form>
+      {{if and (eq .View "trash") .List.Page.Total}}<a class="btn danger" href="/mail/trash/empty">{{template "icon" "trash"}}<span>Empty trash</span></a>{{end}}
     </header>
 
     {{template "flash" .}}
 
     {{if .Query}}
     <p class="search-scope">
-      <span>{{.Page.Total}} {{if eq .Page.Total 1}}result{{else}}results{{end}} in {{viewTitle .View}}{{if .SearchAllURL}} · <a href="{{.SearchAllURL}}">Search all mail</a>{{end}}</span>
-      <span class="muted">Narrow with <code>from:</code> <code>to:</code> <code>subject:</code> <code>has:attachment</code></span>
+      <span><strong>{{.List.Page.Total}} {{if eq .List.Page.Total 1}}result{{else}}results{{end}} in {{viewTitle .View}}</strong>{{if .SearchAllURL}} <a href="{{.SearchAllURL}}">Search all mail</a>{{end}} <a href="/mail/{{.View}}">Clear search</a></span>
+      <span class="hint">Narrow with <code>from:</code> <code>to:</code> <code>subject:</code> <code>has:attachment</code></span>
     </p>
     {{end}}
 
-    {{if .Page.Messages}}
+    {{if .List.Page.Messages}}
     <form class="mail-form" method="post" action="/mail/batch">
+      {{template "enter-guard"}}
       <input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <input type="hidden" name="from" value="{{.View}}">
       <input type="hidden" name="return_to" value="{{.SelfURL}}">
-      <div class="batch-bar" role="toolbar" aria-label="Actions for selected messages">
-        {{if .SelectAll}}<a class="select-toggle" href="{{.SelfURL}}">Clear selection</a>{{else}}<a class="select-toggle" href="{{.SelectAllURL}}">Select all</a>{{end}}
-        <div class="batch-actions">
+
+      <div class="mail-body">
+      {{range .List.Groups}}
+      <section class="group" aria-label="{{.Label}}">
+        <h2>{{.Label}}</h2>
+        <ul class="rows">
+          {{range .Messages}}
+          <li class="row{{if not .IsRead}} unread{{end}}" id="m-{{.MailboxID}}">
+            <label class="pick"><input type="checkbox" name="id" value="{{.MailboxID}}"{{if $.SelectAll}} checked{{end}} aria-label="Select {{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}">{{template "avatar" .Correspondent}}</label>
+            {{template "row-link" (row $.List . $.Zone "")}}
+            <span class="row-actions">
+              {{if eq $.View "trash"}}
+              <button type="submit" name="one" value="restore:{{.MailboxID}}" title="Restore" aria-label="Restore">{{template "icon" "undo"}}</button>
+              <button type="submit" name="one" value="delete:{{.MailboxID}}" title="Delete forever" aria-label="Delete forever">{{template "icon" "trash"}}</button>
+              {{else}}
+              {{if eq .Folder "inbox"}}<button type="submit" name="one" value="archive:{{.MailboxID}}" title="Archive" aria-label="Archive">{{template "icon" "archive"}}</button>
+              {{else if eq .Folder "archive" "spam"}}<button type="submit" name="one" value="inbox:{{.MailboxID}}" title="Move to Inbox" aria-label="Move to Inbox">{{template "icon" "inbox"}}</button>{{end}}
+              <button type="submit" name="one" value="trash:{{.MailboxID}}" title="Move to Trash" aria-label="Move to Trash">{{template "icon" "trash"}}</button>
+              {{if ne .Folder "sent"}}<button type="submit" name="one" value="{{if .IsRead}}unread{{else}}read{{end}}:{{.MailboxID}}" title="Mark {{if .IsRead}}unread{{else}}read{{end}}" aria-label="Mark {{if .IsRead}}unread{{else}}read{{end}}">{{template "icon" (or (and .IsRead "unread") "read")}}</button>{{end}}
+              {{end}}
+            </span>
+            <button class="star{{if .IsStarred}} on{{end}}" type="submit" formaction="/messages/{{.MailboxID}}/star" name="starred" value="{{if .IsStarred}}false{{else}}true{{end}}" title="{{if .IsStarred}}Remove star{{else}}Star{{end}}" aria-label="{{if .IsStarred}}Remove star{{else}}Star{{end}}">{{template "icon" "star"}}</button>
+          </li>
+          {{end}}
+        </ul>
+      </section>
+      {{end}}
+
+      {{/* Below the rows in the document, so its counter has seen every checkbox. */}}
+      <div class="list-bar">
+        <div class="when-idle">
+          <a class="select-all" href="{{.SelectAllURL}}"><span class="box" aria-hidden="true"></span><span>Select all</span></a>
+          <a class="btn icon-btn ghost" href="{{.SelfURL}}" title="Refresh" aria-label="Refresh">{{template "icon" "refresh"}}</a>
+          <span class="spacer"></span>
+          {{template "pager" .List}}
+        </div>
+        <div class="when-selected" role="toolbar" aria-label="Actions for selected messages">
+          <a class="btn icon-btn ghost" href="{{.SelfURL}}" title="Clear selection" aria-label="Clear selection">{{template "icon" "close"}}</a>
+          <span class="selected-count"></span>
           {{if eq .View "trash"}}
-            <button class="btn" type="submit" name="action" value="restore">{{template "icon" "undo"}}<span>Restore</span></button>
-            <button class="btn danger" type="submit" name="action" value="delete">{{template "icon" "trash"}}<span>Delete forever</span></button>
+          <button class="btn" type="submit" name="action" value="restore">{{template "icon" "undo"}}<span>Restore</span></button>
+          <button class="btn danger" type="submit" name="action" value="delete">{{template "icon" "trash"}}<span>Delete forever</span></button>
           {{else}}
-            {{if eq .View "archive" "spam"}}<button class="btn" type="submit" name="action" value="inbox">{{template "icon" "inbox"}}<span>{{if eq .View "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
-            {{if eq .View "inbox" "all" "starred"}}<button class="btn" type="submit" name="action" value="archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
-            {{if eq .View "inbox" "archive"}}<button class="btn" type="submit" name="action" value="spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
-            <button class="btn" type="submit" name="action" value="trash">{{template "icon" "trash"}}<span>Trash</span></button>
-            {{if ne .View "sent"}}
-            <button class="btn" type="submit" name="action" value="read">{{template "icon" "check"}}<span>Mark read</span></button>
-            <button class="btn" type="submit" name="action" value="unread">{{template "icon" "unread"}}<span>Mark unread</span></button>
-            {{end}}
+          {{if eq .View "archive" "spam"}}<button class="btn" type="submit" name="action" value="inbox">{{template "icon" "inbox"}}<span>{{if eq .View "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
+          {{if eq .View "inbox" "all" "starred"}}<button class="btn" type="submit" name="action" value="archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
+          {{if eq .View "inbox" "archive"}}<button class="btn" type="submit" name="action" value="spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
+          <button class="btn" type="submit" name="action" value="trash">{{template "icon" "trash"}}<span>Trash</span></button>
+          {{if ne .View "sent"}}
+          <button class="btn" type="submit" name="action" value="read">{{template "icon" "read"}}<span>Mark read</span></button>
+          <button class="btn" type="submit" name="action" value="unread">{{template "icon" "unread"}}<span>Mark unread</span></button>
+          {{end}}
           {{end}}
         </div>
       </div>
-      <ul class="mail-list" aria-label="Messages">
-        {{range .Page.Messages}}
-        <li class="mail-row{{if not .IsRead}} unread{{end}}">
-          <input class="row-select" type="checkbox" name="id" value="{{.MailboxID}}" {{if $.SelectAll}}checked{{end}} aria-label="Select {{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}">
-          <a class="mail-row-link" href="/messages/{{.MailboxID}}">
-            <span class="avatar tone-{{avatarTone .Correspondent}}" aria-hidden="true">{{avatarInitial (senderName .Correspondent)}}</span>
-            <span class="mail-row-main">
-              <span class="mail-row-top">
-                <span class="sender" dir="auto">{{if .Correspondent}}{{senderName .Correspondent}}{{else}}Unknown correspondent{{end}}</span>
-                <time datetime="{{isoTime .ReceivedAt}}" title="{{formatTime .ReceivedAt $.Zone}}">{{shortTime .ReceivedAt $.Zone}}</time>
-              </span>
-              <span class="mail-row-bottom">
-                {{if not $.View.Folder}}<span class="folder-tag">{{folderTitle .Folder}}</span>{{end}}
-                <span class="subject" dir="auto">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</span>
-                {{if .Preview}}<span class="preview" dir="auto">{{.Preview}}</span>{{end}}
-                {{if .IsStarred}}<span class="row-flag starred">{{template "icon" "star"}}<span class="visually-hidden">Starred</span></span>{{end}}
-                {{if .HasAttachment}}<span class="row-flag">{{template "icon" "clip"}}<span class="visually-hidden">Has attachment</span></span>{{end}}
-              </span>
-            </span>
-            {{if not .IsRead}}<span class="visually-hidden">Unread</span>{{end}}
-          </a>
-        </li>
-        {{end}}
-      </ul>
+      </div>
     </form>
     {{else}}
-      <div class="empty-state"><h2>{{if .Query}}No matches{{else}}Nothing here{{end}}</h2><p>{{if .Query}}Nothing in {{viewTitle .View}} matched “{{.Query}}”.{{else}}{{if eq .View "starred"}}Star a message to find it here again.{{else}}{{viewTitle .View}} is empty.{{end}}{{end}}</p></div>
+    <div class="empty">
+      <span class="empty-icon">{{template "icon" (or (and .Query "search") (printf "%s" .View))}}</span>
+      {{if .Query}}<h2>No matches</h2><p>Nothing in {{viewTitle .View}} matched “{{.Query}}”.</p>
+      {{else if eq .View "inbox"}}<h2>You are all caught up</h2><p>New mail will show up here.</p>
+      {{else if eq .View "starred"}}<h2>No starred messages</h2><p>Star a message to find it here again.</p>
+      {{else if eq .View "spam"}}<h2>No spam</h2><p>Messages that look like spam are kept here, away from Inbox.</p>
+      {{else if eq .View "trash"}}<h2>Trash is empty</h2><p>Deleted messages stay here for a while before they are gone.</p>
+      {{else if eq .View "sent"}}<h2>Nothing sent yet</h2><p><a href="/compose">Write a message</a></p>
+      {{else}}<h2>Nothing here</h2><p>{{viewTitle .View}} is empty.</p>{{end}}
+    </div>
     {{end}}
-
-    {{if or .PrevURL .NextURL}}
-    <nav class="pagination" aria-label="Pages">
-      {{if .PrevURL}}<a class="btn" href="{{.PrevURL}}">Newer</a>{{else}}<span></span>{{end}}
-      <span class="muted">{{add .Page.Offset 1}}–{{add .Page.Offset (len .Page.Messages)}} of {{.Page.Total}}</span>
-      {{if .NextURL}}<a class="btn" href="{{.NextURL}}">Older</a>{{else}}<span></span>{{end}}
-    </nav>
-    {{end}}
+    <a class="btn primary compose-fab" href="/compose">{{template "icon" "edit"}}<span>New message</span></a>
   </main>
 </body>
 </html>
+{{end}}
+
+{{define "pager"}}
+<nav class="pager" aria-label="Pages">
+  <span>{{add .Page.Offset 1}}–{{add .Page.Offset (len .Page.Messages)}} of {{.Page.Total}}</span>
+  {{if .NewerURL}}<a class="btn icon-btn ghost" href="{{.NewerURL}}" title="Newer" aria-label="Newer messages">{{template "icon" "back"}}</a>{{else}}<span class="btn icon-btn ghost off" aria-hidden="true">{{template "icon" "back"}}</span>{{end}}
+  {{if .OlderURL}}<a class="btn icon-btn ghost" href="{{.OlderURL}}" title="Older" aria-label="Older messages">{{template "icon" "next"}}</a>{{else}}<span class="btn icon-btn ghost off" aria-hidden="true">{{template "icon" "next"}}</span>{{end}}
+</nav>
 {{end}}

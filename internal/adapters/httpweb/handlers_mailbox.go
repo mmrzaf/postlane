@@ -6,10 +6,10 @@ import (
 	"fmt"
 	stdmime "mime"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	appdelivery "postlane/internal/application/delivery"
 	"postlane/internal/application/mailbox"
@@ -19,11 +19,10 @@ import (
 
 type mailboxPageData struct {
 	chrome
-	Page       mailbox.Page
-	Query      string
-	PageNumber int
-	PrevURL    string
-	NextURL    string
+	List  listPane
+	Query string
+	// WindowTitle carries the unread count, which is all a background tab shows.
+	WindowTitle string
 	// SelfURL is this list without the selection, where actions return.
 	SelfURL      string
 	SelectAllURL string
@@ -37,13 +36,29 @@ type messagePageData struct {
 	chrome
 	Message mailbox.MessageDetail
 	// Attachments omits inline images the HTML body already shows.
-	Attachments  []mailbox.AttachmentMeta
-	To, Cc, Bcc  []string
-	Conversation []mailbox.MessageSummary
+	Attachments []mailbox.AttachmentMeta
+	To, Cc, Bcc []string
+	// Earlier and Later are the rest of the conversation around the message;
+	// Folded is the older part of a long one.
+	Folded, Earlier, Later []mailbox.MessageSummary
 	// Delivery is the per-recipient state of a message this account sent.
 	Delivery []appdelivery.RecipientStatus
 	// Unsubscribe is how to leave the mailing list the message came from.
 	Unsubscribe domainmail.Unsubscribe
+	// List is the list the message was opened from.
+	List               listPane
+	SelfURL            string
+	NewerURL, OlderURL string
+	Reply              *replyForm
+	Flash              *flash
+}
+
+// replyForm is the reply written under the message without leaving it.
+type replyForm struct {
+	To string
+	// Others counts the further people a reply to everyone would reach.
+	Others        int
+	SubmissionKey string
 }
 
 // addressees splits a message's header recipients for display. Bcc is shown
@@ -86,55 +101,48 @@ func (s *Server) handleRoot(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/mail/inbox", http.StatusSeeOther)
 }
 
-const mailboxPageSize = 50
-
 func (s *Server) handleMailbox(w http.ResponseWriter, r *http.Request) {
 	session := sessionFromContext(r.Context())
-	view := mailbox.View(strings.ToLower(r.PathValue("view")))
-	if !view.Valid() {
+	position := listPosition{
+		View: mailbox.View(strings.ToLower(r.PathValue("view"))), Query: strings.TrimSpace(r.URL.Query().Get("q")),
+		Page: parsePositiveInt(r.URL.Query().Get("page"), 1),
+	}
+	if !position.View.Valid() {
 		s.errorPage(w, r, http.StatusNotFound, "")
 		return
 	}
-	pageNumber := parsePositiveInt(r.URL.Query().Get("page"), 1)
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	list, err := s.mailbox.List(r.Context(), session.Account.ID, mailbox.ListOptions{
-		View: view, Query: query, Limit: mailboxPageSize, Offset: (pageNumber - 1) * mailboxPageSize,
-	})
+	list, err := s.loadList(r.Context(), session.Account.ID, position, s.zone(session.Account))
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	if len(list.Messages) == 0 && pageNumber > 1 {
+	if len(list.Page.Messages) == 0 && position.Page > 1 {
 		// The last page was emptied by a move or a delete.
-		last := max(1, (list.Total+mailboxPageSize-1)/mailboxPageSize)
-		http.Redirect(w, r, mailboxURL(view, query, last), http.StatusSeeOther)
+		last := max(1, (list.Page.Total+mailboxPageSize-1)/mailboxPageSize)
+		http.Redirect(w, r, position.at(last).URL(), http.StatusSeeOther)
 		return
 	}
-	page, err := s.pageChrome(r, viewTitle(view), view)
+	page, err := s.pageChrome(r, viewTitle(position.View), position.View)
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
 	data := mailboxPageData{
-		chrome: page, Page: list, Query: query, PageNumber: pageNumber,
-		SelfURL: mailboxURL(view, query, pageNumber), SelectAll: r.URL.Query().Get("select") == "all",
+		chrome: page, List: list, Query: position.Query,
+		SelfURL: position.URL(), SelectAll: r.URL.Query().Get("select") == "all",
 	}
-	if query != "" && view != mailbox.ViewAll {
-		data.SearchAllURL = mailboxURL(mailbox.ViewAll, query, 1)
+	data.WindowTitle = page.Title
+	if unread := page.Counts[position.View.Folder()]; unread > 0 {
+		data.WindowTitle = "(" + strconv.Itoa(unread) + ") " + page.Title
 	}
-	if strings.Contains(data.SelfURL, "?") {
-		data.SelectAllURL = data.SelfURL + "&select=all"
-	} else {
-		data.SelectAllURL = data.SelfURL + "?select=all"
+	if position.Query != "" && position.View != mailbox.ViewAll {
+		data.SearchAllURL = listPosition{View: mailbox.ViewAll, Query: position.Query}.URL()
 	}
+	selecting := position.values()
+	selecting.Set("select", "all")
+	data.SelectAllURL = withQuery("/mail/"+string(position.View), selecting)
 	if f, ok := s.takeFlash(w, r); ok {
 		data.Flash = &f
-	}
-	if pageNumber > 1 {
-		data.PrevURL = mailboxURL(view, query, pageNumber-1)
-	}
-	if list.Offset+len(list.Messages) < list.Total {
-		data.NextURL = mailboxURL(view, query, pageNumber+1)
 	}
 	s.render(w, http.StatusOK, "mailbox", data)
 }
@@ -151,16 +159,30 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	title := detail.Subject
-	if title == "" {
-		title = "(no subject)"
+	position := positionFrom(r.URL.Query(), detail.Folder)
+	list, err := s.loadList(r.Context(), session.Account.ID, position, s.zone(session.Account))
+	if errors.Is(err, mailbox.ErrInvalidQuery) {
+		position = listPosition{View: mailbox.View(detail.Folder), Page: 1}
+		list, err = s.loadList(r.Context(), session.Account.ID, position, s.zone(session.Account))
 	}
-	page, err := s.pageChrome(r, title, mailbox.View(detail.Folder))
 	if err != nil {
 		s.handleMailboxError(w, r, err)
 		return
 	}
-	data := messagePageData{chrome: page, Message: detail, Attachments: listedAttachments(detail), Conversation: conversation}
+	page, err := s.pageChrome(r, subjectOrNone(detail.Subject), position.View)
+	if err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	data := messagePageData{
+		chrome: page, Message: detail, Attachments: listedAttachments(detail), List: list,
+		SelfURL: position.MessageURL(detail.MailboxID, detail.Folder),
+	}
+	data.NewerURL, data.OlderURL = list.neighbours(detail.MailboxID)
+	data.Earlier, data.Later = around(conversation, detail.MessageID)
+	if n := len(data.Earlier); n > maxEarlierShown {
+		data.Folded, data.Earlier = data.Earlier[:n-2], data.Earlier[n-2:]
+	}
 	data.To, data.Cc, data.Bcc = addressees(detail)
 	if data.Unsubscribe, err = s.mailbox.Unsubscribe(r.Context(), session.Account.ID, detail); err != nil {
 		s.handleMailboxError(w, r, err)
@@ -176,7 +198,65 @@ func (s *Server) handleMessage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if data.Reply, err = s.replyForm(r, detail); err != nil {
+		s.handleMailboxError(w, r, err)
+		return
+	}
+	if f, ok := s.takeFlash(w, r); ok {
+		data.Flash = &f
+	}
 	s.render(w, http.StatusOK, "message", data)
+}
+
+// maxEarlierShown is how many earlier messages are listed before the older ones
+// are folded, so the open message stays near the top.
+const maxEarlierShown = 4
+
+// around splits a conversation at the open message. A message that is not part
+// of it, such as one in Trash, has nothing around it.
+func around(conversation []mailbox.MessageSummary, messageID string) (earlier, later []mailbox.MessageSummary) {
+	for i, message := range conversation {
+		if message.MessageID == messageID {
+			return conversation[:i], conversation[i+1:]
+		}
+	}
+	return nil, nil
+}
+
+func subjectOrNone(subject string) string {
+	if strings.TrimSpace(subject) == "" {
+		return "(no subject)"
+	}
+	return subject
+}
+
+const pulsePath = "/mail/pulse"
+
+type pulsePageData struct {
+	New       int
+	CheckedAt time.Time
+	Zone      *time.Location
+	SignedOut bool
+	Failed    bool
+}
+
+// handlePulse says in the sidebar whether mail arrived since the page around it
+// was loaded. It is a frame that asks again every minute, because the page has
+// no script and reloading all of it would drop a selection or a scroll position.
+func (s *Server) handlePulse(w http.ResponseWriter, r *http.Request) {
+	session := sessionFromContext(r.Context())
+	data := pulsePageData{CheckedAt: time.Now(), Zone: s.zone(session.Account)}
+	since, err := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	if err != nil {
+		s.errorPage(w, r, http.StatusBadRequest, "")
+		return
+	}
+	if data.New, err = s.mailbox.NewSince(r.Context(), session.Account.ID, time.UnixMilli(since)); err != nil {
+		s.logger.Warn("check for new mail", "error", err)
+		data.Failed = true
+	}
+	w.Header().Set("Refresh", "60")
+	s.render(w, http.StatusOK, "pulse", data)
 }
 
 type originalPageData struct {
@@ -242,7 +322,7 @@ func (s *Server) handleMessageHTML(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "private, no-store")
 	s.extendTransfer(w, false)
-	_, _ = fmt.Fprint(w, isolateMessageHTML(detail.HTMLBody, s.inlineImages(r, session.Account.ID, detail.Attachments)))
+	_, _ = fmt.Fprint(w, isolateMessageHTML(detail.HTMLBody, s.inlineImages(r, session.Account.ID, detail.Attachments)).document(messageBaseCSS))
 }
 
 func listedAttachments(detail mailbox.MessageDetail) []mailbox.AttachmentMeta {
@@ -356,10 +436,15 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 		from = mailbox.FolderInbox
 	}
 	returnTo := safeRelative(r.Form.Get("return_to"), "/mail/"+string(from))
+	action := r.Form.Get("action")
+	if quick, id, ok := strings.Cut(r.Form.Get("one"), ":"); ok {
+		// The button on a single row acts on that row, whatever is selected.
+		action, ids = quick, []string{id}
+	}
 
 	var result flash
 	var err error
-	switch action := r.Form.Get("action"); action {
+	switch action {
 	case "archive", "inbox", "spam", "trash":
 		var moved []mailbox.Moved
 		moved, err = s.mailbox.Move(r.Context(), accountID, ids, mailbox.Folder(action))
@@ -501,20 +586,6 @@ func parsePositiveInt(value string, fallback int) int {
 		return fallback
 	}
 	return n
-}
-
-func mailboxURL(view mailbox.View, query string, page int) string {
-	values := url.Values{}
-	if query != "" {
-		values.Set("q", query)
-	}
-	if page > 1 {
-		values.Set("page", strconv.Itoa(page))
-	}
-	if len(values) == 0 {
-		return "/mail/" + string(view)
-	}
-	return "/mail/" + string(view) + "?" + values.Encode()
 }
 
 // viewTitle names a view for people; a page without one is Inbox.
