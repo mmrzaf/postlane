@@ -32,30 +32,11 @@ func InboundHeaders(received Received, envelopeSender, authenticationResults str
 	return []byte(strings.Join(headers, "\r\n") + "\r\n")
 }
 
-func PrependInbound(raw []byte, received Received, envelopeSender, authenticationResults string) []byte {
-	// Return-Path is created by the final delivery system, not trusted from the
-	// sender. Authentication-Results from an untrusted SMTP peer is likewise not
-	// authoritative for this receiver and could spoof our own authserv-id.
-	raw = stripHeaderFields(raw, "return-path", "authentication-results")
-	headers := InboundHeaders(received, envelopeSender, authenticationResults)
-	out := make([]byte, 0, len(headers)+len(raw))
-	out = append(out, headers...)
-	out = append(out, raw...)
-	return out
-}
-
 func PrependSubmission(raw []byte, received Received) []byte {
 	// A message submission agent owns the envelope return path. Do not let a
 	// client-supplied Return-Path survive into the outgoing message.
 	raw = stripHeaderFields(raw, "return-path")
 	return prepend(raw, formatReceived(received))
-}
-
-// SanitizeSubmission removes trace metadata that belongs to the transport
-// envelope even when the submission did not arrive over the SMTP adapter (for
-// example a message composed in webmail).
-func SanitizeSubmission(raw []byte) []byte {
-	return stripHeaderFields(raw, "return-path")
 }
 
 func formatReceived(info Received) string {
