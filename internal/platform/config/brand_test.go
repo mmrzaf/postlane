@@ -31,7 +31,7 @@ func TestBrandDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if brand.Name != "Postlane" || brand.Accent != "#18181b" || brand.AccentForeground != "#ffffff" || brand.Logo != nil || brand.Favicon != nil {
+	if brand.Name != "Postlane" || brand.Named || brand.Accent != "#18181b" || brand.AccentForeground != "#ffffff" || brand.Logo != nil || brand.Favicon != nil {
 		t.Fatalf("defaults = %+v", brand)
 	}
 }
@@ -107,7 +107,7 @@ func TestBrandLoadsOperatorAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if brand.Name != "Acme Mail" || brand.LoginNotice == "" {
+	if brand.Name != "Acme Mail" || !brand.Named || brand.LoginNotice == "" {
 		t.Fatalf("brand = %+v", brand)
 	}
 	if brand.Logo == nil || brand.Logo.ContentType != "image/png" {
