@@ -184,8 +184,9 @@ summary { border-radius: 6px; }
 .mail-row-top { justify-content: space-between; }
 .sender { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mail-row-top time { flex: none; color: var(--muted); font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
-.subject { flex: none; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.preview { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 0.875rem; }
+.subject { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Right-to-left text stays beside its subject instead of moving to the far edge. */
+.preview { flex: 1 1 0; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 0.875rem; }
 .row-flag { flex: none; display: inline-flex; align-self: center; color: var(--muted); }
 .row-flag.starred { color: var(--warn); }
 .row-flag .icon { width: 16px; height: 16px; }
@@ -193,6 +194,9 @@ summary { border-radius: 6px; }
 .mail-row.unread .sender, .mail-row.unread .subject { font-weight: 650; }
 .mail-row.unread .mail-row-top time { color: var(--text); font-weight: 600; }
 .mail-row.unread::before { content: ""; position: absolute; inset-inline-start: -1px; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
+.folder-tag { flex: none; padding: 0 7px; border: 1px solid var(--border-strong); border-radius: 6px; color: var(--muted); font-size: 0.75rem; }
+.search-scope { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; margin: 0 0 14px; font-size: 0.875rem; }
+.search-scope code { font-family: var(--mono); font-size: 0.8125rem; }
 .empty-state { padding: 72px 20px; text-align: center; display: grid; gap: 6px; border: 1px dashed var(--border-strong); border-radius: 14px; }
 .empty-state p { color: var(--muted); }
 .pagination { display: flex; align-items: center; justify-content: space-between; margin-top: 20px; font-variant-numeric: tabular-nums; }
@@ -222,19 +226,32 @@ summary { border-radius: 6px; }
 .addressees dd { margin: 0; min-width: 0; }
 /* An address moves to the next line whole; only one too long for any line breaks inside. */
 .from .muted, .addressees dd span { display: inline-block; max-width: 100%; overflow-wrap: anywhere; }
+.sender-check > summary { width: fit-content; cursor: pointer; list-style-position: outside; margin-inline-start: 1em; }
+.sender-check-body { display: grid; gap: 10px; margin-top: 12px; font-size: 0.875rem; }
+.sender-check-body dl { display: flex; flex-wrap: wrap; gap: 4px 24px; margin: 0; }
+.sender-check-body dl div { display: flex; gap: 6px; }
+.sender-check-body dt { color: var(--muted); font-weight: 600; }
+.sender-check-body dd { margin: 0; }
+.sender-check-body ul { margin: 0; padding-inline-start: 20px; }
+.unsubscribe { color: var(--muted); font-size: 0.875rem; }
+.unsubscribe a, .search-scope a, .flash a { color: inherit; font-weight: 600; }
+.message-foot { padding: 12px 32px; border-top: 1px solid var(--border); font-size: 0.875rem; }
+.message-foot a { color: var(--muted); }
+.original-headers pre { margin: 0; padding: 20px 24px; overflow-x: auto; font-family: var(--mono); font-size: 0.8125rem; line-height: 1.6; }
 .message-body { padding: 24px 32px; overflow-wrap: anywhere; font-size: 1rem; }
-.message-body pre { margin: 0; white-space: pre-wrap; font: inherit; line-height: 1.7; }
+/* Each line takes its own direction, so mixed scripts keep their punctuation. */
+.message-body pre { margin: 0; white-space: pre-wrap; unicode-bidi: plaintext; font: inherit; line-height: 1.7; }
 .html-frame { padding: 14px 32px 24px; }
 .html-frame p { margin-bottom: 10px; }
 .html-frame iframe { display: block; width: 100%; height: 70vh; min-height: 360px; border: 1px solid var(--border); border-radius: 10px; background: #ffffff; color-scheme: light; }
 .text-version { border-top: 1px solid var(--border); }
 .text-version > summary { padding: 12px 32px; font-size: 0.875rem; color: var(--muted); }
-.attachments { padding: 18px 32px 24px; border-top: 1px solid var(--border); display: grid; gap: 10px; }
+.attachments { padding: 18px 32px 24px; border-top: 1px solid var(--border); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .attachments h2 .muted { font-weight: 500; }
 .attachment-list { display: flex; flex-wrap: wrap; gap: 10px; }
 .attachment-list a { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 8px 14px; border: 1px solid var(--border-strong); border-radius: 999px; text-decoration: none; font-size: 0.875rem; }
 .attachment-list a:hover { background: var(--hover); }
-.attachment-list .file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-list .file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachment-list small { color: var(--muted); }
 .delivery { padding: 18px 32px 24px; border-top: 1px solid var(--border); display: grid; gap: 10px; }
 .delivery-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
@@ -288,6 +305,7 @@ summary { border-radius: 6px; }
 .admin-form { display: grid; gap: 14px; }
 .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; align-items: start; }
 .form-grid .wide { grid-column: 1 / -1; }
+.form-grid label.check { align-self: end; min-height: 38px; }
 .form-action { display: flex; align-items: end; align-self: end; }
 .compact-create { display: flex; gap: 10px; flex-wrap: wrap; }
 .compact-create input:not([type=checkbox]):not([type=file]) { flex: 1; min-width: 220px; }
@@ -330,7 +348,7 @@ summary { border-radius: 6px; }
 .status.warn { background: var(--warn-bg); color: var(--warn); }
 .status.bad, .status.error { background: var(--bad-bg); color: var(--bad); }
 
-.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin-bottom: 16px; }
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 16px; }
 .stat { display: grid; gap: 4px; padding: 16px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .stat span { color: var(--muted); font-size: 0.8125rem; }
 .stat strong { font-size: 1.6rem; line-height: 1.2; font-variant-numeric: tabular-nums; }
@@ -369,7 +387,9 @@ summary { border-radius: 6px; }
 @media (max-width: 900px) {
   .topbar { grid-template-columns: minmax(0, 1fr) auto; padding: 10px 14px; row-gap: 10px; }
   .pills { grid-column: 1 / -1; grid-row: 2; overflow-x: auto; }
-  .pills a { padding: 4px 12px; }
+  .pills { gap: 2px; }
+  .pills a { padding: 4px 8px; }
+  .pills .pill-icon span { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .topbar-end .btn span { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .topbar-end .btn { padding: 6px 10px; }
   .main-panel, .admin-main { padding: 22px 14px 110px; }
@@ -387,13 +407,18 @@ summary { border-radius: 6px; }
   .delivery { padding-left: 16px; padding-right: 16px; }
   .sender-name { grid-template-columns: 1fr; gap: 4px; }
   .subject { max-width: none; }
+  .form-grid label.check { min-height: 0; }
   .preview { display: none; }
   .message-head, .message-body, .html-frame, .attachments { padding-left: 16px; padding-right: 16px; }
-  .text-version > summary { padding-left: 16px; padding-right: 16px; }
+  .text-version > summary, .message-foot { padding-left: 16px; padding-right: 16px; }
   .message-head h1 { font-size: 1.4rem; }
   .message-meta { flex-wrap: wrap; }
   .message-meta time { flex-basis: 100%; padding-inline-start: 48px; }
   .action-dock { overflow-x: auto; }
+  /* All eight actions fit a 360px screen, so none hides past the edge. */
+  .action-dock .btn { flex: none; padding-inline: 9px; }
+  .action-dock .btn.primary { padding-inline: 12px; }
+  .action-dock, .action-dock form { gap: 0; }
   .action-dock .btn span { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .action-dock .btn.primary span { position: static; width: auto; height: auto; margin: 0; overflow: visible; clip: auto; }
   .compose-row { grid-template-columns: 60px 1fr; padding: 0 14px; }

@@ -50,7 +50,7 @@ func TestReplyToOwnSentMessageContinuesToTheSamePeople(t *testing.T) {
 			{Address: "alice@example.com", Default: true},
 			{Address: "support@example.com"},
 		},
-		Signature: "Alice",
+		SignOff: "Alice",
 	}
 	populateReply(&data, sentMessage())
 	if data.From != "support@example.com" {

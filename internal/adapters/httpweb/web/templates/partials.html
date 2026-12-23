@@ -19,8 +19,8 @@
     <span class="brand-text"><strong>{{brand.Name}}</strong><small>{{.Domain}}</small></span>
   </a>
   <nav class="pills" aria-label="Mail folders">
-    {{range $folder := slice "inbox" "sent" "archive" "spam" "trash"}}
-      <a {{if eq (printf "%s" $.Folder) $folder}}class="active" aria-current="page"{{end}} href="/mail/{{$folder}}"><span>{{folderTitle (folder $folder)}}</span>{{if or (eq $folder "inbox") (eq $folder "archive") (eq $folder "spam")}}{{with count $.Counts $folder}}<b><span class="visually-hidden">, {{.}} unread</span><span aria-hidden="true">{{badgeCount .}}</span></b>{{end}}{{end}}</a>
+    {{range $folder := slice "inbox" "starred" "sent" "archive" "spam" "trash"}}
+      <a class="{{if eq $folder "starred"}}pill-icon{{end}}{{if eq (printf "%s" $.View) $folder}} active{{end}}" {{if eq (printf "%s" $.View) $folder}}aria-current="page"{{end}} href="/mail/{{$folder}}">{{if eq $folder "starred"}}{{template "icon" "star"}}{{end}}<span>{{folderTitle (folder $folder)}}</span>{{if or (eq $folder "inbox") (eq $folder "archive") (eq $folder "spam")}}{{with count $.Counts $folder}}<b><span class="visually-hidden">, {{.}} unread</span><span aria-hidden="true">{{badgeCount .}}</span></b>{{end}}{{end}}</a>
     {{end}}
   </nav>
   <div class="topbar-end">
@@ -43,7 +43,7 @@
 
 {{define "flash"}}{{with .Flash}}
 <div class="flash notice {{if eq (printf "%s" .Kind) "none"}}info{{else}}success{{end}}" role="status">
-  <span>{{.Text}}</span>
+  <span>{{.Text}}{{with .SentCopy}} <a href="/messages/{{.}}">See its delivery</a>{{end}}</span>
   {{if .Undoable}}
   <form method="post" action="/mail/batch">
     <input type="hidden" name="csrf_token" value="{{$.CSRF}}">

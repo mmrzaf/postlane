@@ -15,15 +15,19 @@ const pages = [
   ['login', '/login', false],
   ['inbox', '/mail/inbox', true],
   ['message', `/messages/${MESSAGE_ID}`, true],
+  ['original', `/messages/${MESSAGE_ID}/original`, true],
+  ['starred', '/mail/starred', true],
+  ['search', '/mail/inbox?q=from:alice', true],
   ['compose', '/compose', true],
   ['settings', '/settings', true],
   ['trash', '/mail/trash', true],
+  ['error', '/messages/gone', true],
 ];
 const viewports = [['desktop', { width: 1280, height: 800 }], ['mobile', { width: 390, height: 844 }]];
 const schemes = ['light', 'dark'];
 
 const browser = await chromium.launch({ executablePath: CHROMIUM || undefined });
-for (const colorScheme of schemes) for (const [vpName, viewport] of viewports) {
+async function checkAll(colorScheme, vpName, viewport) {
   // bypassCSP only lets axe be injected; the pages themselves are unchanged.
   const context = await browser.newContext({ viewport, colorScheme, bypassCSP: true });
   await context.addCookies([{ name: COOKIE_NAME, value: TOKEN, domain: new URL(BASE).hostname, path: '/', secure: true, httpOnly: true }]);
@@ -31,6 +35,8 @@ for (const colorScheme of schemes) for (const [vpName, viewport] of viewports) {
     const ctx = authed ? context : await browser.newContext({ viewport, colorScheme, bypassCSP: true });
     const page = await ctx.newPage();
     await page.goto(BASE + path);
+    // Folded sections are checked open: hidden content escapes every check.
+    await page.evaluate(() => document.querySelectorAll('details').forEach((d) => { d.open = true; }));
     const label = `${name}/${vpName}/${colorScheme}`;
 
     await page.evaluate(axeSource);
@@ -41,6 +47,13 @@ for (const colorScheme of schemes) for (const [vpName, viewport] of viewports) {
 
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow <= 0, `${label}: horizontal overflow of ${overflow}px`);
+
+    // Nothing may be cut off inside a clipping card or hide past the edge of the
+    // action dock, which the page width alone does not reveal.
+    const clipped = await page.evaluate(() => [...document.querySelectorAll('.attachment-list a, .action-dock .btn, .mail-row-main')]
+      .filter((el) => { const box = el.getBoundingClientRect(); return box.right > window.innerWidth || box.right > el.closest('.message-card, .action-dock, .mail-row').getBoundingClientRect().right; })
+      .map((el) => el.textContent.trim().slice(0, 30)));
+    expect(clipped.length === 0, `${label}: cut off: ${clipped.join(', ')}`);
 
     // Keyboard: the skip link is the first focusable element, and activating it
     // moves focus to main. (Some pages autofocus a field, so order is checked in
@@ -60,6 +73,8 @@ for (const colorScheme of schemes) for (const [vpName, viewport] of viewports) {
   }
   await context.close();
 }
+// Each combination has its own context, so they can run side by side.
+await Promise.all(schemes.flatMap((scheme) => viewports.map(([name, size]) => checkAll(scheme, name, size))));
 await browser.close();
 
 if (failures.length) {

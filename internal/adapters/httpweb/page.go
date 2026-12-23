@@ -22,11 +22,11 @@ type chrome struct {
 	IsAdmin     bool
 	CSRF        string
 	Zone        *time.Location
-	Folder      mailbox.Folder
+	View        mailbox.View
 	Counts      mailbox.FolderCounts
 }
 
-func (s *Server) pageChrome(w http.ResponseWriter, r *http.Request, title string, folder mailbox.Folder) (chrome, error) {
+func (s *Server) pageChrome(r *http.Request, title string, view mailbox.View) (chrome, error) {
 	session := sessionFromContext(r.Context())
 	counts, err := s.mailbox.Counts(r.Context(), session.Account.ID)
 	if err != nil {
@@ -35,7 +35,7 @@ func (s *Server) pageChrome(w http.ResponseWriter, r *http.Request, title string
 	return chrome{
 		Title: title, Domain: s.cfg.Domain, Username: session.Account.Username,
 		DisplayName: session.Account.DisplayName, IsAdmin: session.Account.Role == domainidentity.RoleAdmin,
-		CSRF: s.ensureCSRFCookie(w, r), Zone: s.zone(session.Account), Folder: folder, Counts: counts,
+		CSRF: csrfFromContext(r.Context()), Zone: s.zone(session.Account), View: view, Counts: counts,
 	}, nil
 }
 
@@ -66,7 +66,7 @@ type flash struct {
 	Kind   flashKind
 	Folder mailbox.Folder
 	Count  int
-	// IDs are the moved messages, for Undo.
+	// IDs are the moved messages, for Undo, or the copy of the sent one.
 	IDs []string
 }
 
@@ -81,6 +81,7 @@ const (
 	flashEmptied     flashKind = "emptied"
 	flashPartial     flashKind = "partial"
 	flashNoSelection flashKind = "none"
+	flashSent        flashKind = "sent"
 )
 
 const flashCookieName = "__Host-postlane_flash"
@@ -153,10 +154,20 @@ func (f flash) Text() string {
 		return "Trash emptied."
 	case flashPartial:
 		return "Trash was partly emptied. Run Empty trash again to finish."
+	case flashSent:
+		return "Message sent."
 	case flashNoSelection:
 		return "Select at least one message first."
 	}
 	return ""
+}
+
+// SentCopy is the message a sent notice links to, or "".
+func (f flash) SentCopy() string {
+	if f.Kind != flashSent || len(f.IDs) != 1 {
+		return ""
+	}
+	return f.IDs[0]
 }
 
 // Undoable reports whether the notice offers Undo.

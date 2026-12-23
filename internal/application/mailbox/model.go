@@ -1,6 +1,10 @@
 package mailbox
 
-import "time"
+import (
+	"time"
+
+	"postlane/internal/domain/authentication"
+)
 
 type Folder string
 
@@ -30,9 +34,33 @@ func (f Folder) UserMovable() bool {
 	}
 }
 
+// View is a list of messages: one folder, or a selection across folders.
+type View string
+
+const (
+	// ViewAll lists every folder, Spam and Trash included.
+	ViewAll View = "all"
+	// ViewStarred lists starred messages outside Spam and Trash.
+	ViewStarred View = "starred"
+)
+
+// Folder is the folder the view lists, or "" when it spans several.
+func (v View) Folder() Folder {
+	if folder := Folder(v); folder.Valid() {
+		return folder
+	}
+	return ""
+}
+
+func (v View) Valid() bool {
+	return v == ViewAll || v == ViewStarred || v.Folder() != ""
+}
+
 type ListOptions struct {
-	Folder Folder
-	Query  string
+	View  View
+	Query string
+	// Search is Query parsed; the service fills it in.
+	Search Search
 	Limit  int
 	Offset int
 }
@@ -106,6 +134,20 @@ type MessageDetail struct {
 	MessageDate    *time.Time
 	Recipients     []Recipient
 	Attachments    []AttachmentMeta
+	// Check is what the server found out about the sender when the message
+	// arrived; nil for mail that was sent from here.
+	Check *SenderCheck
+}
+
+// SenderCheck holds the authentication results of a received message.
+type SenderCheck struct {
+	// Domain is the one in the From header, which DMARC speaks for.
+	Domain string
+	SPF    authentication.Result
+	DKIM   authentication.Result
+	DMARC  authentication.Result
+	// Reasons are the signals that counted toward Spam.
+	Reasons []string
 }
 
 // RestoreFolder is where Restore sends the message from Trash.

@@ -185,16 +185,10 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 				return "neutral"
 			}
 		},
-		"folderTitle": func(v mailbox.Folder) string {
-			if v == "" {
-				return "Inbox"
-			}
-			value := string(v)
-			if value == "" {
-				return "Inbox"
-			}
-			return strings.ToUpper(value[:1]) + value[1:]
-		},
+		"folderTitle":   folderTitle,
+		"viewTitle":     viewTitle,
+		"senderVerdict": senderVerdict,
+		"checkResult":   checkResult,
 	}).ParseFS(webFiles, "web/templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("parse web templates: %w", err)
@@ -286,9 +280,11 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("POST /logout", s.requireSession(s.csrf(http.HandlerFunc(s.handleLogout))))
 	mux.Handle("GET /compose", s.requireSession(http.HandlerFunc(s.handleComposePage)))
 	mux.Handle("POST /compose", s.requireSession(s.csrf(http.HandlerFunc(s.handleComposeSubmit))))
-	mux.Handle("GET /mail/{folder}", s.requireSession(http.HandlerFunc(s.handleMailbox)))
+	mux.Handle("GET /mail/{view}", s.requireSession(http.HandlerFunc(s.handleMailbox)))
 	mux.Handle("GET /messages/{id}", s.requireSession(http.HandlerFunc(s.handleMessage)))
 	mux.Handle("GET /messages/{id}/html", s.requireSession(http.HandlerFunc(s.handleMessageHTML)))
+	mux.Handle("GET /messages/{id}/original", s.requireSession(http.HandlerFunc(s.handleOriginal)))
+	mux.Handle("GET /messages/{id}/original.eml", s.requireSession(http.HandlerFunc(s.handleOriginalDownload)))
 	mux.Handle("GET /attachments/{id}", s.requireSession(http.HandlerFunc(s.handleAttachment)))
 	mux.Handle("POST /messages/{id}/star", s.requireSession(s.csrf(http.HandlerFunc(s.handleSetStar))))
 	mux.Handle("POST /mail/batch", s.requireSession(s.csrf(http.HandlerFunc(s.handleBatch))))

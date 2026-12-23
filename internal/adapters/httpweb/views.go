@@ -3,7 +3,6 @@ package httpweb
 import (
 	"hash/fnv"
 	"html/template"
-	"net/mail"
 	"regexp"
 	"strconv"
 	"strings"
@@ -11,29 +10,41 @@ import (
 	"unicode"
 
 	appdelivery "postlane/internal/application/delivery"
+	"postlane/internal/application/mailbox"
+	"postlane/internal/domain/authentication"
+	domainmail "postlane/internal/domain/mail"
 )
 
 // senderName is what a message list shows for a correspondent: the display name
 // when there is one, otherwise the address.
 func senderName(correspondent string) string {
-	correspondent = strings.TrimSpace(correspondent)
-	if parsed, err := mail.ParseAddress(correspondent); err == nil {
-		if name := strings.TrimSpace(parsed.Name); name != "" {
-			return name
-		}
-		return parsed.Address
+	mailbox, ok := soleMailbox(correspondent)
+	switch {
+	case !ok:
+		return strings.TrimSpace(correspondent)
+	case mailbox.Name != "":
+		return mailbox.Name
+	default:
+		return mailbox.Address
 	}
-	return correspondent
 }
 
 // senderAddress returns the address part, or "" when the correspondent is
 // already a bare address or cannot be parsed.
 func senderAddress(correspondent string) string {
-	parsed, err := mail.ParseAddress(strings.TrimSpace(correspondent))
-	if err != nil || strings.TrimSpace(parsed.Name) == "" {
+	mailbox, ok := soleMailbox(correspondent)
+	if !ok || mailbox.Name == "" {
 		return ""
 	}
-	return parsed.Address
+	return mailbox.Address
+}
+
+func soleMailbox(correspondent string) (domainmail.Mailbox, bool) {
+	parsed, err := domainmail.ParseReceivedMailboxes(correspondent)
+	if err != nil || len(parsed) != 1 {
+		return domainmail.Mailbox{}, false
+	}
+	return parsed[0], true
 }
 
 // avatarInitial is the first letter or digit of the name, upper-cased.
@@ -181,6 +192,52 @@ func deliveryLabel(state appdelivery.RecipientState) string {
 		return "Expired"
 	default:
 		return "No record"
+	}
+}
+
+// verdict is what the sender check comes down to for a reader.
+type verdict struct {
+	Class  string
+	Label  string
+	Detail string
+}
+
+// senderVerdict explains a DMARC result, the only one that speaks about the
+// address people see. A verified sender can still mean harm, and the text says
+// so: a green mark must not read as "safe".
+func senderVerdict(check mailbox.SenderCheck) verdict {
+	domain := check.Domain
+	if domain == "" {
+		return verdict{"bad", "Unknown sender", "The message does not name one sender, so nothing about it could be checked."}
+	}
+	switch check.DMARC {
+	case authentication.ResultPass:
+		return verdict{"good", "Verified sender", "This message really comes from " + domain + ". That does not make its content trustworthy."}
+	case authentication.ResultFail:
+		return verdict{"bad", "Sender not verified", "This message failed the checks " + domain + " publishes. Someone else may have sent it."}
+	case authentication.ResultTempError:
+		return verdict{"warn", "Sender not checked", "The records of " + domain + " could not be read when this message arrived."}
+	default:
+		return verdict{"warn", "Sender not confirmed", domain + " does not publish a policy that would confirm who may send as it."}
+	}
+}
+
+func checkResult(result authentication.Result) string {
+	switch result {
+	case authentication.ResultPass:
+		return "Passed"
+	case authentication.ResultFail:
+		return "Failed"
+	case authentication.ResultSoftFail:
+		return "Probably failed"
+	case authentication.ResultNeutral:
+		return "No statement"
+	case authentication.ResultTempError:
+		return "Could not be checked"
+	case authentication.ResultPermError:
+		return "Broken record"
+	default:
+		return "Not present"
 	}
 }
 

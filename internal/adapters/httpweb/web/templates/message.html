@@ -27,6 +27,22 @@
           </div>
           <time class="muted" datetime="{{isoTime .Message.ReceivedAt}}">{{formatTime .Message.ReceivedAt .Zone}}</time>
         </div>
+        {{with .Message.Check}}{{$verdict := senderVerdict .}}
+        <details class="sender-check">
+          <summary><span class="status {{$verdict.Class}}">{{$verdict.Label}}</span></summary>
+          <div class="sender-check-body">
+            <p>{{$verdict.Detail}}</p>
+            <dl>
+              <div><dt>SPF</dt><dd>{{checkResult .SPF}}</dd></div>
+              <div><dt>DKIM</dt><dd>{{checkResult .DKIM}}</dd></div>
+              <div><dt>DMARC</dt><dd>{{checkResult .DMARC}}</dd></div>
+            </dl>
+            {{if .Reasons}}<p>Signals that counted toward Spam:</p><ul>{{range .Reasons}}<li>{{.}}</li>{{end}}</ul>{{end}}
+          </div>
+        </details>
+        {{end}}
+        {{if .Unsubscribe.Address}}<p class="unsubscribe">This is a mailing list. <a href="/compose?unsubscribe={{.Message.MailboxID}}">Unsubscribe by email</a></p>
+        {{else if .Unsubscribe.URL}}<p class="unsubscribe">This is a mailing list. <a href="{{.Unsubscribe.URL}}" target="_blank" rel="noopener noreferrer nofollow">Unsubscribe on the sender's site</a></p>{{end}}
       </header>
 
       {{if .Message.HTMLBody}}
@@ -65,6 +81,7 @@
         <p class="muted small">Accepted means the recipient's mail server took the message; it does not show whether it was read.</p>
       </section>
       {{end}}
+      <footer class="message-foot"><a href="/messages/{{.Message.MailboxID}}/original">Original message</a></footer>
     </article>
 
     {{if .Conversation}}

@@ -1,0 +1,20 @@
+{{define "original"}}
+<!doctype html>
+<html lang="en">
+<head>{{template "head" .Title}}</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  {{template "topbar" .}}
+  <main id="main" tabindex="-1" class="main-panel message-panel">
+    <nav class="message-toolbar" aria-label="Back">
+      <a class="back-link" href="/messages/{{.MailboxID}}">{{template "icon" "back"}}<span>Message</span></a>
+    </nav>
+    <header class="page-header">
+      <div><h1>Original message</h1><p class="muted" dir="auto">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</p></div>
+      <a class="btn" href="/messages/{{.MailboxID}}/original.eml">Download .eml</a>
+    </header>
+    <section class="message-card original-headers" aria-label="Headers"><pre tabindex="0">{{.Headers}}</pre></section>
+  </main>
+</body>
+</html>
+{{end}}

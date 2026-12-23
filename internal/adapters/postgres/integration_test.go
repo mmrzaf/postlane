@@ -232,21 +232,21 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		sent, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderSent, Limit: 50})
+		sent, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{View: "sent", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if sent.Total != 1 || len(sent.Messages) != 1 {
 			t.Fatalf("sent=%+v", sent)
 		}
-		selfInbox, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Limit: 50})
+		selfInbox, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{View: "inbox", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if selfInbox.Total != 1 || len(selfInbox.Messages) != 1 || selfInbox.Messages[0].MessageID != result.MessageID {
 			t.Fatalf("self inbox=%+v", selfInbox)
 		}
-		bobInbox, err := mailboxService.List(ctx, bob.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Limit: 50})
+		bobInbox, err := mailboxService.List(ctx, bob.ID, mailbox.ListOptions{View: "inbox", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,14 +275,14 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if !seenBCC {
 			t.Fatalf("sender Sent copy lost Bcc metadata: %+v", sentDetail.Recipients)
 		}
-		bobHiddenSearch, err := mailboxService.List(ctx, bob.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Query: "hidden@example.org", Limit: 50})
+		bobHiddenSearch, err := mailboxService.List(ctx, bob.ID, mailbox.ListOptions{View: "inbox", Query: "hidden@example.org", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
 		if bobHiddenSearch.Total != 0 {
 			t.Fatalf("local recipient inferred Bcc via search: %+v", bobHiddenSearch)
 		}
-		senderHiddenSearch, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderSent, Query: "hidden@example.org", Limit: 50})
+		senderHiddenSearch, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{View: "sent", Query: "hidden@example.org", Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -525,7 +525,7 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("mailbox.NewService(): %v", err)
 		}
-		page, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Query: "Integration", Limit: 50})
+		page, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{View: "inbox", Query: "Integration", Limit: 50})
 		if err != nil {
 			t.Fatalf("Mailbox.List(): %v", err)
 		}
@@ -781,7 +781,7 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		inbox, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Limit: 50})
+		inbox, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{View: "inbox", Limit: 50})
 		if err != nil || inbox.Total != 4 {
 			t.Fatalf("inbox = %+v, %v", inbox, err)
 		}
@@ -816,7 +816,7 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil || len(trashed) != 1 {
 			t.Fatalf("Move() to Trash = %+v, %v", trashed, err)
 		}
-		reply, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Query: "second", Limit: 5})
+		reply, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{View: "inbox", Query: "second", Limit: 5})
 		if err != nil || len(reply.Messages) != 1 {
 			t.Fatalf("search for the reply = %+v, %v", reply, err)
 		}
@@ -874,7 +874,7 @@ func TestPostgresRepositoriesIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		found, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{Folder: mailbox.FolderInbox, Query: "نشانه", Limit: 5})
+		found, err := mailboxService.List(ctx, account.ID, mailbox.ListOptions{View: "inbox", Query: "نشانه", Limit: 5})
 		if err != nil || found.Total != 1 {
 			t.Fatalf("search for the first word = %+v, %v", found, err)
 		}

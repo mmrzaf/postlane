@@ -1,12 +1,15 @@
 package mailbox
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
 
 	"postlane/internal/domain/identifier"
+	domainmail "postlane/internal/domain/mail"
+	"postlane/internal/domain/textutil"
 )
 
 var (
@@ -37,16 +40,18 @@ func (s *Service) List(ctx context.Context, accountID string, opts ListOptions) 
 	if strings.TrimSpace(accountID) == "" {
 		return Page{}, ErrMessageNotFound
 	}
-	if opts.Folder == "" {
-		opts.Folder = FolderInbox
+	if opts.View == "" {
+		opts.View = View(FolderInbox)
 	}
-	if !opts.Folder.Valid() {
+	if !opts.View.Valid() {
 		return Page{}, ErrInvalidFolder
 	}
 	opts.Query = strings.TrimSpace(opts.Query)
-	if len(opts.Query) > 500 {
+	// PostgreSQL text holds neither invalid UTF-8 nor NUL, so no message matches.
+	if len(opts.Query) > 500 || textutil.ValidText(opts.Query) != opts.Query {
 		return Page{}, ErrInvalidQuery
 	}
+	opts.Search = ParseSearch(opts.Query)
 	if opts.Limit <= 0 {
 		opts.Limit = 50
 	}
@@ -113,6 +118,98 @@ func (s *Service) Conversation(ctx context.Context, accountID string, detail Mes
 		return nil, nil
 	}
 	return messages, nil
+}
+
+// maxHeaderBytes bounds the header block shown for a message and searched for
+// how to unsubscribe.
+const maxHeaderBytes = 64 * 1024
+
+// Original returns the complete message for download.
+func (s *Service) Original(ctx context.Context, accountID, mailboxID string) ([]byte, error) {
+	return s.original(ctx, accountID, mailboxID, 0)
+}
+
+// Headers returns the message's header block, cut at maxHeaderBytes.
+func (s *Service) Headers(ctx context.Context, accountID, mailboxID string) ([]byte, error) {
+	raw, err := s.original(ctx, accountID, mailboxID, maxHeaderBytes)
+	if err != nil {
+		return nil, err
+	}
+	if end := bytes.Index(raw, []byte("\r\n\r\n")); end >= 0 {
+		return raw[:end+2], nil
+	}
+	return raw[:bytes.LastIndexByte(raw, '\n')+1], nil
+}
+
+func (s *Service) original(ctx context.Context, accountID, mailboxID string, limit int) ([]byte, error) {
+	if !identifier.ValidUUID(mailboxID) {
+		return nil, ErrMessageNotFound
+	}
+	return s.repo.Original(ctx, accountID, mailboxID, limit)
+}
+
+// Unsubscribe reads how to leave the mailing list a received message came
+// from. Spam gets none: answering it only confirms that the address is read.
+func (s *Service) Unsubscribe(ctx context.Context, accountID string, detail MessageDetail) (domainmail.Unsubscribe, error) {
+	if detail.Check == nil || detail.Folder == FolderSpam || detail.Folder == FolderTrash {
+		return domainmail.Unsubscribe{}, nil
+	}
+	headers, err := s.Headers(ctx, accountID, detail.MailboxID)
+	if err != nil {
+		return domainmail.Unsubscribe{}, err
+	}
+	header, _, err := domainmail.ReadMessage(append(headers, '\r', '\n'))
+	if err != nil && !errors.Is(err, domainmail.ErrMalformedHeader) {
+		return domainmail.Unsubscribe{}, nil
+	}
+	return domainmail.ParseUnsubscribe(header), nil
+}
+
+const (
+	// maxCorrespondents bounds the suggestions on the compose page.
+	maxCorrespondents = 200
+	// recentCorrespondence is how much recent mail suggestions are drawn from.
+	recentCorrespondence = 1000
+)
+
+// Correspondents suggests addresses for a new message: people the account
+// wrote to first, then people it heard from. Mailboxes that say they are not
+// read are left out.
+func (s *Service) Correspondents(ctx context.Context, accountID string) ([]domainmail.Mailbox, error) {
+	headers, err := s.repo.Correspondents(ctx, accountID, recentCorrespondence)
+	if err != nil {
+		return nil, fmt.Errorf("list correspondents: %w", err)
+	}
+	var people []domainmail.Mailbox
+	position := make(map[string]int)
+	for _, value := range headers {
+		parsed, err := domainmail.ParseReceivedMailboxes(value)
+		if err != nil {
+			continue
+		}
+		for _, person := range parsed {
+			key := strings.ToLower(person.Address)
+			if at, known := position[key]; known {
+				// A bare recipient address gets its name from mail it sent.
+				if people[at].Name == "" {
+					people[at].Name = person.Name
+				}
+				continue
+			}
+			if unattended(key) || len(people) == maxCorrespondents {
+				continue
+			}
+			position[key] = len(people)
+			people = append(people, person)
+		}
+	}
+	return people, nil
+}
+
+func unattended(address string) bool {
+	local, _, _ := strings.Cut(address, "@")
+	local = strings.NewReplacer("-", "", "_", "", ".", "").Replace(local)
+	return strings.Contains(local, "noreply") || strings.Contains(local, "donotreply") || strings.HasPrefix(local, "mailerdaemon")
 }
 
 func (s *Service) SetRead(ctx context.Context, accountID string, mailboxIDs []string, read bool) error {
