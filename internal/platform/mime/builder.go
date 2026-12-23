@@ -203,7 +203,7 @@ func (b *Builder) BuildFailure(input domaindelivery.BounceInput) (domaindelivery
 		body += "Original message: " + strings.TrimSpace(input.OriginalMessageID) + "\n"
 	}
 
-	from := "mailer-daemon@" + b.domain
+	from := "Mail delivery <mailer-daemon@" + b.domain + ">"
 	messageID := fmt.Sprintf("<bounce-%d@%s>", input.OccurredAt.UnixNano(), b.domain)
 	raw, err := b.Build(domainmail.BuildInput{
 		From:          from,
