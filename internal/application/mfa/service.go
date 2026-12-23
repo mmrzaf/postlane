@@ -21,6 +21,7 @@ var (
 	ErrInvalidCode    = errors.New("invalid authenticator or recovery code")
 	ErrAlreadyEnabled = errors.New("multi-factor authentication is already enabled")
 	ErrSetupChanged   = errors.New("multi-factor setup changed while confirming; start again")
+	ErrTooManyCodes   = errors.New("too many wrong authenticator or recovery codes")
 )
 
 type Protector interface {
@@ -43,6 +44,14 @@ type Repository interface {
 	// AcceptTOTPStep atomically records step as used and reports false when that
 	// step or a later one was already accepted (RFC 6238 section 5.2).
 	AcceptTOTPStep(ctx context.Context, accountID string, step int64) (bool, error)
+}
+
+// GuessLimiter bounds wrong codes. Allow refuses while key is blocked or too
+// fast, and RecordFailure reports the wrong code that starts a block.
+type GuessLimiter interface {
+	Allow(source, key string) error
+	RecordFailure(key string) bool
+	RecordSuccess(key string)
 }
 
 type Record struct {
@@ -70,19 +79,20 @@ type Setup struct {
 type Service struct {
 	repo      Repository
 	protector Protector
+	guesses   GuessLimiter
 	issuer    string
 	now       func() time.Time
 }
 
-func NewService(repo Repository, protector Protector, issuer string) (*Service, error) {
-	if repo == nil || protector == nil {
+func NewService(repo Repository, protector Protector, guesses GuessLimiter, issuer string) (*Service, error) {
+	if repo == nil || protector == nil || guesses == nil {
 		return nil, ErrNotConfigured
 	}
 	issuer = strings.TrimSpace(issuer)
 	if issuer == "" || len(issuer) > 100 {
 		return nil, errors.New("MFA issuer is required")
 	}
-	return &Service{repo: repo, protector: protector, issuer: issuer, now: func() time.Time { return time.Now().UTC() }}, nil
+	return &Service{repo: repo, protector: protector, guesses: guesses, issuer: issuer, now: func() time.Time { return time.Now().UTC() }}, nil
 }
 
 func (s *Service) Status(ctx context.Context, accountID string) (Status, error) {
@@ -185,7 +195,30 @@ func newRecoveryCodeSet() ([]string, [][]byte, error) {
 	return codes, hashes, nil
 }
 
-func (s *Service) Verify(ctx context.Context, accountID, code string) (bool, error) {
+// Verify checks an authenticator or recovery code. The caller must have
+// verified the password first: whoever gets here knows it, and may guess from
+// any number of addresses, so wrong codes are counted for the account. Each
+// scope counts alone, so someone guessing in one cannot lock the owner out of
+// another. ErrTooManyCodes refuses even a right code while the block lasts.
+func (s *Service) Verify(ctx context.Context, accountID, scope, code string) (bool, error) {
+	key := accountID + "|" + scope
+	if s.guesses.Allow(key, key) != nil {
+		return false, ErrTooManyCodes
+	}
+	ok, err := s.check(ctx, accountID, code)
+	switch {
+	case err != nil:
+		return false, err
+	case ok:
+		s.guesses.RecordSuccess(key)
+		return true, nil
+	case s.guesses.RecordFailure(key):
+		return false, ErrTooManyCodes
+	}
+	return false, nil
+}
+
+func (s *Service) check(ctx context.Context, accountID, code string) (bool, error) {
 	record, err := s.repo.Find(ctx, accountID)
 	if errors.Is(err, ErrNotEnabled) {
 		return false, nil

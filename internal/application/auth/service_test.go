@@ -208,14 +208,18 @@ func TestOpportunisticRehashCannotOverwriteConcurrentPasswordReset(t *testing.T)
 }
 
 type fakeSecondFactor struct {
-	repo *authRepo
-	code string
+	repo   *authRepo
+	code   string
+	scopes *[]string
 }
 
 func (f fakeSecondFactor) Enabled(context.Context, string) (bool, error) {
 	return f.repo.mfaRequired, nil
 }
-func (f fakeSecondFactor) Verify(_ context.Context, _ string, code string) (bool, error) {
+func (f fakeSecondFactor) Verify(_ context.Context, _, scope, code string) (bool, error) {
+	if f.scopes != nil {
+		*f.scopes = append(*f.scopes, scope)
+	}
 	return f.repo.mfaRequired && code == f.code, nil
 }
 
@@ -255,5 +259,42 @@ func TestLoginCannotSlipInWhileMFAIsEnabledConcurrently(t *testing.T) {
 	}
 	if len(repo.sessions) != 0 {
 		t.Fatalf("created %d password-only sessions", len(repo.sessions))
+	}
+}
+
+func TestCodeGuessesAreCountedPerPassword(t *testing.T) {
+	account := domainidentity.Account{ID: "acc-1", Username: "alice", Status: domainidentity.StatusActive}
+	repo := &authRepo{credentials: map[string]domainidentity.Credentials{"alice": {Account: account, PasswordHash: "hash:password", CredentialVersion: 3}}, sessions: map[string]SessionRecord{}, mfaRequired: true}
+	var scopes []string
+	service, err := NewService(repo, repo, fakePasswordVerifier{}, fakeSecondFactor{repo: repo, code: "123456", scopes: &scopes}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := func() {
+		if _, err := service.Login(context.Background(), "alice", "password", "000000", "test", "127.0.0.1"); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("wrong code: %v", err)
+		}
+	}
+	login()
+	changed := repo.credentials["alice"]
+	changed.CredentialVersion++
+	repo.credentials["alice"] = changed
+	login()
+	if len(scopes) != 2 || scopes[0] == scopes[1] {
+		t.Fatalf("scopes = %q; a password change must start a new count", scopes)
+	}
+}
+
+func TestAccountNameNeverRepeatsWhatIsNotAnAccount(t *testing.T) {
+	account := domainidentity.Account{ID: "acc-1", Username: "alice", Status: domainidentity.StatusActive}
+	repo := &authRepo{credentials: map[string]domainidentity.Credentials{"alice": {Account: account}}, sessions: map[string]SessionRecord{}}
+	service, err := NewService(repo, repo, fakePasswordVerifier{}, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for typed, want := range map[string]string{" Alice ": "alice", "my-secret-password": "(unknown)", "not a username": "(unknown)"} {
+		if got := service.AccountName(context.Background(), typed); got != want {
+			t.Errorf("AccountName(%q) = %q, want %q", typed, got, want)
+		}
 	}
 }

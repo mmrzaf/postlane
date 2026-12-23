@@ -63,6 +63,16 @@ type App struct {
 	Logs            *observability.LogStore
 }
 
+// secondFactorLimits bounds wrong authenticator and recovery codes for one
+// account. Ten guesses an hour leave a six-digit code far out of reach, and
+// nobody mistypes that often.
+var secondFactorLimits = abuse.CredentialOptions{
+	SourceAttemptRate: 10, SourceAttemptWindow: time.Minute,
+	AttemptRate: 10, AttemptWindow: time.Minute,
+	FailureLimit: 10, FailureWindow: time.Hour,
+	BlockDuration: time.Hour,
+}
+
 func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, error) {
 	if logger == nil {
 		return nil, fmt.Errorf("logger is required")
@@ -107,7 +117,11 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 	if err != nil {
 		return fail(fmt.Errorf("configure MFA secret encryption: %w", err))
 	}
-	mfaService, err := mfa.NewService(postgres.NewMFARepository(pool), mfaBox, cfg.Brand.Name)
+	codeGate, err := abuse.NewCredentialGate(secondFactorLimits)
+	if err != nil {
+		return fail(fmt.Errorf("create second-factor abuse gate: %w", err))
+	}
+	mfaService, err := mfa.NewService(postgres.NewMFARepository(pool), mfaBox, codeGate, cfg.Brand.Name)
 	if err != nil {
 		return fail(fmt.Errorf("create MFA service: %w", err))
 	}
@@ -270,7 +284,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, er
 		httpsPort = 80
 	}
 	diagnosticProbe := diagnosticsadapter.NewProbe(cfg.Operations.DiagnosticTimeout)
-	diagnosticsService, err := appdiagnostics.NewService(inboundResolver, diagnosticProbe, diagnosticsadapter.DKIMInspector{}, appdiagnostics.Options{
+	diagnosticsService, err := appdiagnostics.NewService(inboundResolver, diagnosticProbe, diagnosticsadapter.DKIMInspector{}, recipientRouter, appdiagnostics.Options{
 		Domain: cfg.Mail.Domain, Hostname: cfg.Server.Hostname,
 		DKIMSelector: cfg.DKIM.Selector, DKIMPrivateKeyFile: cfg.DKIM.PrivateKeyFile,
 		SMTPPort: cfg.Operations.DiagnosticSMTPPort, SubmissionEnabled: cfg.SMTP.Submission.Enabled,

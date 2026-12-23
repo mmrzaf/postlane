@@ -50,7 +50,7 @@ func TestAdminPagesRenderApplicationAccountsAndQueueHealth(t *testing.T) {
 	dashboard := render("admin-dashboard", adminDashboardData{adminBaseData: base, Summary: operations.Summary{
 		QueueExpired: 3, OldestDueTransactionalSeconds: 95, OldestDueStandardSeconds: 0,
 	}})
-	if !strings.Contains(dashboard, "Oldest overdue message") || !strings.Contains(dashboard, "2m0s") || !strings.Contains(dashboard, "3 expired") {
+	if !strings.Contains(dashboard, "Longest overdue") || !strings.Contains(dashboard, "2m0s") || !strings.Contains(dashboard, "3 expired") {
 		t.Fatalf("dashboard does not show queue health:\n%s", dashboard)
 	}
 }

@@ -1,0 +1,20 @@
+{{define "error"}}
+<!doctype html>
+<html lang="en">
+<head>{{template "head" .Title}}</head>
+<body class="auth-page">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <main id="main" tabindex="-1" class="auth-card">
+    <div class="brand">
+      {{template "brand-mark"}}
+      <span class="brand-text"><strong>{{brand.Name}}</strong><small>{{.Domain}}</small></span>
+    </div>
+    <div class="auth-copy">
+      <h1>{{.Title}}</h1>
+      <p>{{.Detail}}</p>
+    </div>
+    <a class="btn primary" href="{{.BackURL}}">{{.BackLabel}}</a>
+  </main>
+</body>
+</html>
+{{end}}

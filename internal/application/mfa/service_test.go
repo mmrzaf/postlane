@@ -6,6 +6,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"postlane/internal/application/abuse"
 )
 
 type mfaProtectorFake struct{}
@@ -73,9 +75,62 @@ func (r *mfaRepoFake) ConsumeRecoveryCode(_ context.Context, _ string, hash []by
 	return false, nil
 }
 
+func newGuesses(t *testing.T) *abuse.CredentialGate {
+	t.Helper()
+	gate, err := abuse.NewCredentialGate(abuse.CredentialOptions{
+		SourceAttemptRate: 100, SourceAttemptWindow: time.Minute, AttemptRate: 100, AttemptWindow: time.Minute,
+		FailureLimit: 5, FailureWindow: time.Hour, BlockDuration: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return gate
+}
+
+func TestWrongCodesBlockTheAccountOnlyWhereTheyWereTried(t *testing.T) {
+	ctx := context.Background()
+	repo := &mfaRepoFake{}
+	s, err := NewService(repo, mfaProtectorFake{}, newGuesses(t), "Postlane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	secret := []byte("0123456789abcdefghij")
+	repo.record = Record{EncryptedSecret: append([]byte("sealed:"), secret...), Enabled: true}
+	hash := recoveryHash("AAAA-BBBB-CCCC-DDDD")
+	repo.recovery = [][]byte{hash[:]}
+	right := totpCode(secret, uint64(now.Unix()/30))
+
+	for i := 1; i < 5; i++ {
+		if ok, err := s.Verify(ctx, "a1", "sign-in 1", "000000"); ok || err != nil {
+			t.Fatalf("wrong code %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	if _, err := s.Verify(ctx, "a1", "sign-in 1", "000000"); !errors.Is(err, ErrTooManyCodes) {
+		t.Fatalf("the last allowed wrong code: err=%v", err)
+	}
+	for _, code := range []string{right, "AAAA-BBBB-CCCC-DDDD"} {
+		if _, err := s.Verify(ctx, "a1", "sign-in 1", code); !errors.Is(err, ErrTooManyCodes) {
+			t.Fatalf("a right code during the block: err=%v", err)
+		}
+	}
+	// The owner is not locked out of a signed-in session, nor of a sign-in with
+	// a new password, and neither is another account.
+	if ok, err := s.Verify(ctx, "a1", "settings", right); !ok || err != nil {
+		t.Fatalf("settings: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.Verify(ctx, "a1", "sign-in 2", "AAAA-BBBB-CCCC-DDDD"); !ok || err != nil {
+		t.Fatalf("after a password change: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.Verify(ctx, "a2", "sign-in 1", "000000"); ok || err != nil {
+		t.Fatalf("another account: ok=%v err=%v", ok, err)
+	}
+}
+
 func TestSetupVerifyAndRecovery(t *testing.T) {
 	repo := &mfaRepoFake{}
-	s, err := NewService(repo, mfaProtectorFake{}, "Postlane")
+	s, err := NewService(repo, mfaProtectorFake{}, newGuesses(t), "Postlane")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,22 +152,22 @@ func TestSetupVerifyAndRecovery(t *testing.T) {
 	if len(recovery) != 10 {
 		t.Fatalf("recovery=%d", len(recovery))
 	}
-	if ok, err := s.Verify(context.Background(), "a1", code); err != nil || ok {
+	if ok, err := s.Verify(context.Background(), "a1", "sign-in", code); err != nil || ok {
 		t.Fatalf("the code that confirmed setup was accepted again at login: ok=%v err=%v", ok, err)
 	}
 	next := totpCode(secret, uint64(now.Unix()/30)+1)
-	ok, err := s.Verify(context.Background(), "a1", next)
+	ok, err := s.Verify(context.Background(), "a1", "sign-in", next)
 	if err != nil || !ok {
 		t.Fatalf("verify=%v err=%v", ok, err)
 	}
-	if ok, err := s.Verify(context.Background(), "a1", next); err != nil || ok {
+	if ok, err := s.Verify(context.Background(), "a1", "sign-in", next); err != nil || ok {
 		t.Fatalf("replayed TOTP code accepted: ok=%v err=%v", ok, err)
 	}
-	ok, err = s.Verify(context.Background(), "a1", recovery[0])
+	ok, err = s.Verify(context.Background(), "a1", "sign-in", recovery[0])
 	if err != nil || !ok {
 		t.Fatalf("recovery verify=%v err=%v", ok, err)
 	}
-	ok, _ = s.Verify(context.Background(), "a1", recovery[0])
+	ok, _ = s.Verify(context.Background(), "a1", "sign-in", recovery[0])
 	if ok {
 		t.Fatal("recovery code was reusable")
 	}
@@ -121,16 +176,16 @@ func TestSetupVerifyAndRecovery(t *testing.T) {
 	if err != nil || len(fresh) != 10 {
 		t.Fatalf("regenerate = %d codes, %v", len(fresh), err)
 	}
-	if ok, _ := s.Verify(context.Background(), "a1", recovery[1]); ok {
+	if ok, _ := s.Verify(context.Background(), "a1", "sign-in", recovery[1]); ok {
 		t.Fatal("a code from the replaced set still works")
 	}
-	if ok, err := s.Verify(context.Background(), "a1", fresh[0]); err != nil || !ok {
+	if ok, err := s.Verify(context.Background(), "a1", "sign-in", fresh[0]); err != nil || !ok {
 		t.Fatalf("new recovery code rejected: ok=%v err=%v", ok, err)
 	}
 }
 
 func TestRegenerateRecoveryCodesRequiresEnabledMFA(t *testing.T) {
-	s, err := NewService(&mfaRepoFake{}, mfaProtectorFake{}, "Postlane")
+	s, err := NewService(&mfaRepoFake{}, mfaProtectorFake{}, newGuesses(t), "Postlane")
 	if err != nil {
 		t.Fatal(err)
 	}

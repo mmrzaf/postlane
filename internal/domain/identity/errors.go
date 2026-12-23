@@ -10,7 +10,7 @@ var (
 	ErrAddressInUse             = errors.New("address is assigned to one or more accounts")
 	ErrBootstrapAlreadyComplete = errors.New("bootstrap already completed")
 	ErrBootstrapRequired        = errors.New("bootstrap must be completed first")
-	ErrInvalidPassword          = errors.New("password does not meet policy")
+	ErrInvalidPassword          = errors.New("password must be between 12 and 1024 characters")
 	ErrInvalidDisplayName       = errors.New("invalid display name")
 	ErrInvalidRole              = errors.New("invalid account role")
 	ErrInvalidAssignment        = errors.New("invalid address assignment")

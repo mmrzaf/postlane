@@ -28,8 +28,6 @@ const (
 	KindApplication Kind = "application"
 )
 
-func (k Kind) Valid() bool { return k == KindUser || k == KindApplication }
-
 type Account struct {
 	ID          string
 	Username    string
@@ -68,22 +66,6 @@ type AddressBinding struct {
 	Address         Address
 	AccountID       string
 	AccountUsername string
-	CanReceive      bool
-	CanSend         bool
-	IsDefaultSender bool
-}
-
-type CreateAccountInput struct {
-	Username    string
-	DisplayName string
-	Address     string
-	Password    string
-	Role        Role
-}
-
-type AssignmentInput struct {
-	Address         string
-	Username        string
 	CanReceive      bool
 	CanSend         bool
 	IsDefaultSender bool

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"postlane/internal/domain/addressing"
@@ -30,7 +31,7 @@ type PasswordVerifier interface {
 
 type SecondFactorVerifier interface {
 	Enabled(ctx context.Context, accountID string) (bool, error)
-	Verify(ctx context.Context, accountID, code string) (bool, error)
+	Verify(ctx context.Context, accountID, scope, code string) (bool, error)
 }
 
 type CredentialRepository interface {
@@ -156,6 +157,21 @@ func (s *Service) authenticateCredentials(ctx context.Context, username, passwor
 	return credentials, s.passwords.NeedsRehash(credentials.PasswordHash), nil
 }
 
+// AccountName returns the username as stored when such an account exists, for
+// logging a refused sign-in. Anything else typed there stays out of the logs,
+// because it is often a password.
+func (s *Service) AccountName(ctx context.Context, username string) string {
+	normalized, err := addressing.NormalizeUsername(username)
+	if err != nil {
+		return "(unknown)"
+	}
+	credentials, err := s.credentials.FindCredentialsByUsername(ctx, normalized)
+	if err != nil {
+		return "(unknown)"
+	}
+	return credentials.Account.Username
+}
+
 func (s *Service) Authenticate(ctx context.Context, username, password string) (domainidentity.Account, bool, error) {
 	credentials, needsRehash, err := s.authenticateCredentials(ctx, username, password)
 	if err != nil {
@@ -180,7 +196,10 @@ func (s *Service) Login(ctx context.Context, username, password, secondFactorCod
 			if secondFactorCode == "" {
 				return LoginResult{}, ErrSecondFactorRequired
 			}
-			ok, factorErr := s.secondFactor.Verify(ctx, account.ID, secondFactorCode)
+			// Wrong codes count against this password: once it is changed,
+			// whoever was guessing no longer gets this far.
+			scope := "sign-in " + strconv.FormatInt(credentials.CredentialVersion, 10)
+			ok, factorErr := s.secondFactor.Verify(ctx, account.ID, scope, secondFactorCode)
 			if factorErr != nil {
 				return LoginResult{}, fmt.Errorf("verify multi-factor code: %w", factorErr)
 			}
