@@ -181,7 +181,8 @@ input[type=file]::file-selector-button:hover { background: var(--hover); }
 .brand-mark { display: grid; place-items: center; flex: none; width: 32px; height: 32px; border-radius: 9px; background: var(--accent); color: var(--accent-fg); font-weight: 700; }
 .brand-logo { flex: none; width: 32px; height: 32px; border-radius: 9px; object-fit: contain; }
 .brand-text, .account-name { display: grid; min-width: 0; line-height: 1.3; }
-.brand-text strong, .brand-text small, .account-name strong, .account-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand-text small, .account-name strong, .account-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.brand-text strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 .brand-text small, .account-name small { color: var(--muted); font-size: 0.75rem; }
 .compose-button { min-height: 42px; margin: 14px 4px 16px; border-radius: 11px; }
 .nav { display: grid; gap: 1px; }
@@ -311,7 +312,8 @@ button.star:hover { background: var(--press); color: var(--text); }
 @media (min-width: 1200px) {
   .list-pane { position: fixed; inset: 0 auto 0 var(--rail-width); display: block; width: var(--pane-width); border-inline-end: 1px solid var(--line); overflow-y: auto; scrollbar-width: thin; }
   .split .page { margin-inline-start: calc(var(--rail-width) + var(--pane-width)); }
-  .split .to-list { display: none; }
+  .split .to-list, .split .toolbar .narrow { display: none; }
+  .split .toolbar .beside-list { display: flex; }
 }
 .list-pane header { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; justify-content: space-between; min-height: var(--head); padding: 0 10px 0 14px; border-bottom: 1px solid var(--line); background: var(--canvas); }
 .list-pane header a:first-child { display: flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 10px 0 4px; border-radius: 9px; font-size: 1rem; text-decoration: none; }
@@ -331,6 +333,7 @@ button.star:hover { background: var(--press); color: var(--text); }
 .reading > *:not(.toolbar) { width: 100%; max-width: 940px; margin-inline: auto; padding-inline: 32px; }
 .toolbar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 2px; min-height: var(--head); padding: 0 20px; border-bottom: 1px solid var(--line); background: var(--canvas); }
 .toolbar form { display: flex; gap: 2px; }
+.toolbar .beside-list { display: none; }
 .toolbar .btn:not(.icon-btn) { padding-inline: 11px; }
 .reading > .flash { width: auto; margin: 16px 32px 0; padding-inline: 14px; }
 .subject-line { display: flex; align-items: flex-start; gap: 12px; padding-block: 26px 16px; }

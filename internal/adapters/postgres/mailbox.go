@@ -75,12 +75,15 @@ func listFilter(accountID string, view mailbox.View, search mailbox.Search) (str
 	return where.String(), args
 }
 
-// previewSQL is the start of what a message itself says, on one line: neither
-// the signature nor the text it answers, both of which start on a line of their
-// own.
-const previewSQL = `left(regexp_replace(regexp_replace(
-                left(CASE WHEN m.text_body <> '' THEN m.text_body ELSE m.derived_text END, 600),
-                E'\\r?\\n(-- ?\\r?\\n|>|[^\\n]+:\\s*\\n>).*$', ''), E'\\s+', ' ', 'g'), 180)`
+// previewSQL is the start of what a message itself says, on one line: without
+// the text it answers, the line that introduces that, and the signature. A
+// message that is nothing else is previewed as it is.
+const previewSQL = `(
+                SELECT left(regexp_replace(COALESCE(NULLIF(btrim(regexp_replace(
+                    regexp_replace(start, E'(^|\\n)([^\\n]+:\\s*\\n)?(>[^\\n]*(\\n|$))+', E'\\n', 'g'),
+                    E'\\n-- ?\\r?\\n.*$', ''), E' \\r\\n'), ''), start), E'\\s+', ' ', 'g'), 180)
+                FROM (SELECT left(CASE WHEN m.text_body <> '' THEN m.text_body ELSE m.derived_text END, 600) AS start) body
+            )`
 
 func (r *MailboxRepository) ListMessages(ctx context.Context, accountID string, opts mailbox.ListOptions) (mailbox.Page, error) {
 	where, args := listFilter(accountID, opts.View, opts.Search)

@@ -23,22 +23,9 @@
   <main id="main" tabindex="-1" class="page reading">
     <div class="toolbar" role="toolbar" aria-label="Message actions">
       <a class="btn icon-btn ghost to-list" href="{{.List.Position.ReturnURL .Message.MailboxID}}" title="Back to {{viewTitle .View}}" aria-label="Back to {{viewTitle .View}}">{{template "icon" "back"}}</a>
-      <form method="post" action="/mail/batch">
-        <input type="hidden" name="csrf_token" value="{{.CSRF}}">
-        <input type="hidden" name="id" value="{{.Message.MailboxID}}">
-        <input type="hidden" name="from" value="{{.Message.Folder}}">
-        <input type="hidden" name="return_to" value="{{.List.Position.URL}}">
-        {{if eq .Message.Folder "trash"}}
-        <button class="btn ghost" type="submit" name="action" value="restore" title="Restore to {{folderTitle .Message.RestoreFolder}}">{{template "icon" "undo"}}<span>Restore to {{folderTitle .Message.RestoreFolder}}</span></button>
-        <button class="btn ghost danger" type="submit" name="action" value="delete" title="Delete forever">{{template "icon" "trash"}}<span>Delete forever</span></button>
-        {{else}}
-        {{if eq .Message.Folder "archive" "spam"}}<button class="btn ghost" type="submit" name="action" value="inbox" title="{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}">{{template "icon" "inbox"}}<span>{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
-        {{if eq .Message.Folder "inbox"}}<button class="btn ghost" type="submit" name="action" value="archive" title="Archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
-        {{if eq .Message.Folder "inbox" "archive"}}<button class="btn ghost" type="submit" name="action" value="spam" title="Report as spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
-        <button class="btn ghost" type="submit" name="action" value="trash" title="Move to Trash">{{template "icon" "trash"}}<span>Trash</span></button>
-        {{if ne .Message.Folder "sent"}}<button class="btn ghost" type="submit" name="action" value="unread" title="Mark unread">{{template "icon" "unread"}}<span>Mark unread</span></button>{{end}}
-        {{end}}
-      </form>
+{{/* Beside the list, an action goes on to the next message. Without the list in sight it goes back to it. */}}
+      {{template "message-actions" (actions . "narrow" .List.Position.URL)}}
+      {{template "message-actions" (actions . "beside-list" .NextURL)}}
       <span class="spacer"></span>
       {{if .NewerURL}}<a class="btn icon-btn ghost step" href="{{.NewerURL}}" title="Newer message" aria-label="Newer message">{{template "icon" "up"}}</a>{{end}}
       {{if .OlderURL}}<a class="btn icon-btn ghost step" href="{{.OlderURL}}" title="Older message" aria-label="Older message">{{template "icon" "down"}}</a>{{end}}
@@ -171,3 +158,20 @@
 {{end}}
 
 {{define "thread-row"}}<li class="{{if not .IsRead}}unread{{end}}"><a href="{{.URL}}">{{template "avatar" .Correspondent}}<strong class="sender" dir="auto">{{senderName .Correspondent}}</strong><span class="preview" dir="auto">{{.Preview}}</span><time datetime="{{isoTime .ReceivedAt}}">{{shortTime .ReceivedAt .Zone}}</time></a></li>{{end}}
+
+{{define "message-actions"}}<form class="{{.Class}}" method="post" action="/mail/batch">
+  <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+  <input type="hidden" name="id" value="{{.Message.MailboxID}}">
+  <input type="hidden" name="from" value="{{.Message.Folder}}">
+  <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+  {{if eq .Message.Folder "trash"}}
+  <button class="btn ghost" type="submit" name="action" value="restore" title="Restore to {{folderTitle .Message.RestoreFolder}}">{{template "icon" "undo"}}<span>Restore to {{folderTitle .Message.RestoreFolder}}</span></button>
+  <button class="btn ghost danger" type="submit" name="action" value="delete" title="Delete forever">{{template "icon" "trash"}}<span>Delete forever</span></button>
+  {{else}}
+  {{if eq .Message.Folder "archive" "spam"}}<button class="btn ghost" type="submit" name="action" value="inbox" title="{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}">{{template "icon" "inbox"}}<span>{{if eq .Message.Folder "spam"}}Not spam{{else}}Move to Inbox{{end}}</span></button>{{end}}
+  {{if eq .Message.Folder "inbox"}}<button class="btn ghost" type="submit" name="action" value="archive" title="Archive">{{template "icon" "archive"}}<span>Archive</span></button>{{end}}
+  {{if eq .Message.Folder "inbox" "archive"}}<button class="btn ghost" type="submit" name="action" value="spam" title="Report as spam">{{template "icon" "spam"}}<span>Spam</span></button>{{end}}
+  <button class="btn ghost" type="submit" name="action" value="trash" title="Move to Trash">{{template "icon" "trash"}}<span>Trash</span></button>
+  {{if ne .Message.Folder "sent"}}<button class="btn ghost" type="submit" name="action" value="unread" title="Mark unread">{{template "icon" "unread"}}<span>Mark unread</span></button>{{end}}
+  {{end}}
+</form>{{end}}

@@ -162,8 +162,9 @@ func fileLabel(filename, contentType string) string {
 	return map[string]string{"image": "IMG", "audio": "AUD", "video": "VID"}[kind]
 }
 
-// maxThumbnailBytes bounds the image files shown in place, which load whole.
-const maxThumbnailBytes = 5 << 20
+// maxThumbnailBytes bounds the image files shown in place. There is no smaller
+// copy to send, so a page with many photos would load all of them whole.
+const maxThumbnailBytes = 1 << 20
 
 // hasThumbnail reports an attached image a browser can show in place.
 func hasThumbnail(filename, contentType string, size int64) bool {

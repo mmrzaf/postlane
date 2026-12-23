@@ -153,6 +153,7 @@ func NewServer(cfg Config, deps Dependencies) (*Server, error) {
 		"longTime":      func(v time.Time, zone *time.Location) string { return longTimeAt(time.Now(), v, zone) },
 		"view":          func(v string) mailbox.View { return mailbox.View(v) },
 		"row":           newRowView,
+		"actions":       newMessageActions,
 		"share":         newShare,
 		"boxes":         newAccessBoxes,
 		"add64": func(values ...int64) int64 {

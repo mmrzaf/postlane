@@ -87,6 +87,12 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 
 func (s *Server) sessionUnavailable(w http.ResponseWriter, r *http.Request, err error) {
 	s.logger.Error("look up session", "error", err)
+	if r.URL.Path == pulsePath {
+		// The notice keeps asking, so it recovers with the database.
+		w.Header().Set("Refresh", pulseRefresh)
+		s.render(w, http.StatusServiceUnavailable, "pulse", pulsePageData{Failed: true})
+		return
+	}
 	w.Header().Set("Retry-After", "5")
 	s.errorPage(w, r, http.StatusServiceUnavailable, "")
 }

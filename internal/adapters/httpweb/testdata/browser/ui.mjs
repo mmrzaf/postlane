@@ -61,6 +61,12 @@ async function checkAll(colorScheme, vpName, viewport) {
       .map((el) => el.textContent.trim().slice(0, 30)));
     expect(clipped.length === 0, `${label}: cut off: ${clipped.join(', ')}`);
 
+    // The message has two sets of actions, one for each layout.
+    if (name === 'message') {
+      const shown = await page.locator('.toolbar button[value=trash]').evaluateAll((all) => all.filter((el) => el.checkVisibility()).length);
+      expect(shown === 1, `${label}: ${shown} sets of message actions are visible, want 1`);
+    }
+
     // Keyboard: the skip link is the first focusable element, and activating it
     // moves focus to main. (Some pages autofocus a field, so order is checked in
     // the DOM and the link is focused directly.)

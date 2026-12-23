@@ -63,6 +63,26 @@ func TestListRemembersWhereAMessageWasOpened(t *testing.T) {
 	}
 }
 
+func TestActionsGoOnBesideTheListAndBackWithoutIt(t *testing.T) {
+	t.Parallel()
+	list := listPosition{View: "inbox", Page: 1}
+	if got := (messagePageData{List: listPane{Position: list}, NewerURL: "/newer", OlderURL: "/older"}).NextURL(); got != "/older" {
+		t.Errorf("next = %s", got)
+	}
+	if got := (messagePageData{List: listPane{Position: list}, NewerURL: "/newer"}).NextURL(); got != "/newer" {
+		t.Errorf("next after the last = %s", got)
+	}
+	if got := (messagePageData{List: listPane{Position: list}}).NextURL(); got != "/mail/inbox" {
+		t.Errorf("next after the only one = %s", got)
+	}
+	c := signIn(t)
+	page := c.get("/messages/" + testMessageID).Body.String()
+	narrow, beside, _ := strings.Cut(page[strings.Index(page, `class="narrow"`):], `class="beside-list"`)
+	if !strings.Contains(narrow, `name="return_to" value="/mail/inbox"`) || !strings.Contains(beside, `name="return_to" value="/messages/22222222-2222-4222-8222-222222222222#m-`) {
+		t.Error("the two sets of actions do not return where they should")
+	}
+}
+
 func TestGroupByDateFollowsTheReadersClock(t *testing.T) {
 	t.Parallel()
 	zone, err := time.LoadLocation("Asia/Tehran")

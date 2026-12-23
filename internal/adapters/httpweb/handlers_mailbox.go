@@ -1,6 +1,7 @@
 package httpweb
 
 import (
+	"cmp"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -51,6 +52,24 @@ type messagePageData struct {
 	NewerURL, OlderURL string
 	Reply              *replyForm
 	Flash              *flash
+}
+
+// NextURL is where the list beside the message goes on after an action moved
+// the message away: the older neighbour, else the newer one, else the list.
+func (d messagePageData) NextURL() string {
+	return cmp.Or(d.OlderURL, d.NewerURL, d.List.Position.URL())
+}
+
+// messageActions are the buttons that move or mark the open message.
+type messageActions struct {
+	Message  mailbox.MessageDetail
+	CSRF     string
+	Class    string
+	ReturnTo string
+}
+
+func newMessageActions(data messagePageData, class, returnTo string) messageActions {
+	return messageActions{Message: data.Message, CSRF: data.CSRF, Class: class, ReturnTo: returnTo}
 }
 
 // replyForm is the reply written under the message without leaving it.
@@ -230,7 +249,11 @@ func subjectOrNone(subject string) string {
 	return subject
 }
 
-const pulsePath = "/mail/pulse"
+const (
+	pulsePath = "/mail/pulse"
+	// pulseRefresh is how many seconds the notice waits before it asks again.
+	pulseRefresh = "60"
+)
 
 type pulsePageData struct {
 	New       int
@@ -255,7 +278,7 @@ func (s *Server) handlePulse(w http.ResponseWriter, r *http.Request) {
 		s.logger.Warn("check for new mail", "error", err)
 		data.Failed = true
 	}
-	w.Header().Set("Refresh", "60")
+	w.Header().Set("Refresh", pulseRefresh)
 	s.render(w, http.StatusOK, "pulse", data)
 }
 

@@ -187,7 +187,9 @@ func TestPreviewsShowWhatIsNewAndPulseCountsIt(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	want := []string{"Yes,  fine: at nine", "Fine. See you", "Two lines", "> only a quote", "Note: x > y"}
+	want := []string{"Tuesday it is.", "Yes,  fine: at nine", "Fine. See you", "Two lines", "> only a quote", "Note: x > y"}
+	// Answered below the quote.
+	add(owner, "archive", "On Monday, Mina wrote:\n> Shall we?\n> Tuesday?\n\nTuesday it is.\n\n-- \nLee", true, 6*time.Minute)
 	add(owner, "inbox", "Yes,  fine: at nine\r\n\r\n-- \r\nLee\r\nExample Co.", false, 5*time.Minute)
 	add(owner, "inbox", "Fine.\nSee you\n\nOn Monday, Mina wrote:\n> Shall we?", false, 4*time.Minute)
 	add(owner, "inbox", "Two\nlines\n> quoted", true, 3*time.Minute)
