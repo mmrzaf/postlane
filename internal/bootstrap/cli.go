@@ -75,6 +75,11 @@ func RunCLI(ctx context.Context, args []string, stdin *os.File, stdout, stderr i
 			if err != nil {
 				return cli.DKIMResult{}, fmt.Errorf("create DKIM private key: %w", err)
 			}
+			// Replacing a key keeps the old file's mode, which may be wider.
+			if err := file.Chmod(0o600); err != nil {
+				_ = file.Close()
+				return cli.DKIMResult{}, fmt.Errorf("restrict DKIM private key: %w", err)
+			}
 			if _, err := file.Write(privatePEM); err != nil {
 				_ = file.Close()
 				return cli.DKIMResult{}, fmt.Errorf("write DKIM private key: %w", err)
