@@ -4,6 +4,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,31 +14,41 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	mailpostgres "postlane/internal/adapters/postgres"
+	"postlane/internal/application/operations"
 	appstorage "postlane/internal/application/storage"
+	domaindelivery "postlane/internal/domain/delivery"
 	"postlane/internal/platform/config"
 	"postlane/internal/platform/database"
 )
 
-// Failure injection for the delivery queue: concurrent workers, a worker that
-// dies holding a lease, and expiry.
-func TestDeliveryQueueClaimsAreExclusiveAndRecoverFromWorkerDeath(t *testing.T) {
+func openQueueTestPool(t *testing.T) (*pgxpool.Pool, context.Context) {
+	t.Helper()
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
 		t.Fatal("TEST_DATABASE_URL is required for integration tests")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	pool, err := database.Open(ctx, config.DatabaseConfig{URL: url, MaxConns: 12, MaxConnLifetime: time.Hour, MaxConnIdleTime: time.Minute, HealthCheckPeriod: time.Minute}, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	if err := database.NewMigrator(logger).Apply(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
 	truncateAll(t, ctx, pool)
+	return pool, ctx
+}
+
+// Failure injection for the delivery queue: concurrent workers, a worker that
+// dies holding a lease, and expiry.
+func TestDeliveryQueueClaimsAreExclusiveAndRecoverFromWorkerDeath(t *testing.T) {
+	pool, ctx := openQueueTestPool(t)
 	if _, err := pool.Exec(ctx, `TRUNCATE delivery_jobs CASCADE`); err != nil {
 		t.Fatal(err)
 	}
@@ -172,5 +183,61 @@ func TestDeliveryQueueClaimsAreExclusiveAndRecoverFromWorkerDeath(t *testing.T) 
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM messages WHERE direction = 'system'`).Scan(&bounces); err != nil || bounces != 0 {
 		t.Fatalf("expiry generated %d bounce messages, %v; want none", bounces, err)
+	}
+}
+
+// A retry an operator asks for gets a full delivery lifetime, however old the
+// message is; one the queue would drop at once is refused.
+func TestManualRetryStartsANewDeliveryLifetime(t *testing.T) {
+	pool, ctx := openQueueTestPool(t)
+	raw := "From: a@example.com\r\n\r\nx\r\n"
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	old := now.Add(-30 * 24 * time.Hour)
+	var messageID string
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO messages (trace_id, direction, raw_message, size_bytes, storage_bytes, received_at)
+		VALUES ('retry-test', 'outbound', $1, $2, $2, $3) RETURNING id::text
+	`, raw, len(raw), old).Scan(&messageID); err != nil {
+		t.Fatal(err)
+	}
+	insert := func(recipient string, expiresAt *time.Time) (id string) {
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO delivery_jobs (message_id, recipient, status, attempt_count, failed_at, created_at, expires_at)
+			VALUES ($1::uuid, $2, 'failed', 9, $3, $3, $4) RETURNING id::text
+		`, messageID, recipient, old, expiresAt).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	queue := mailpostgres.NewDeliveryRepository(pool, appstorage.Limits{})
+	admin := mailpostgres.NewOperationsRepository(pool)
+
+	jobID := insert("r1@example.net", nil)
+	if err := admin.RetryQueueJob(ctx, jobID, now); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(at time.Time) domaindelivery.Job {
+		t.Helper()
+		jobs, err := queue.ClaimDue(ctx, "worker", at, 10, time.Minute)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("claimed %v, %v", jobs, err)
+		}
+		return jobs[0]
+	}
+	job := claim(now)
+	if !job.QueuedSince.Equal(now) {
+		t.Fatalf("first attempt after the retry counts from %v, want %v", job.QueuedSince, now)
+	}
+	finished := now.Add(time.Second)
+	if err := queue.FinishDeferred(ctx, job, domaindelivery.Result{Outcome: domaindelivery.OutcomeTemporary, Response: "later"}, now.Add(time.Minute), finished); err != nil {
+		t.Fatal(err)
+	}
+	if job = claim(now.Add(time.Hour)); !job.QueuedSince.Equal(finished) {
+		t.Fatalf("second attempt counts from %v, want the first attempt at %v", job.QueuedSince, finished)
+	}
+
+	past := now.Add(-time.Hour)
+	if err := admin.RetryQueueJob(ctx, insert("r2@example.net", &past), now); !errors.Is(err, operations.ErrJobExpired) {
+		t.Fatalf("retry of an expired message: %v", err)
 	}
 }

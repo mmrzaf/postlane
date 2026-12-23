@@ -37,7 +37,9 @@ type Job struct {
 	EnvelopeSender  string
 	Attempt         int
 	RetryGeneration int
-	CreatedAt       time.Time
+	// QueuedSince is when automatic delivery of this retry generation began: the
+	// submission, or the first attempt after an operator asked for a retry.
+	QueuedSince time.Time
 	// ExpiresAt is zero when the job never expires.
 	ExpiresAt time.Time
 }

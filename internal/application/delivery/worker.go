@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -154,7 +155,7 @@ func (w *Worker) Run(ctx context.Context) error {
 func (w *Worker) processSafely(ctx context.Context, job domaindelivery.Job) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			w.logger.Error("panic while processing delivery job", "job_id", job.ID, "message_id", job.MessageID, "panic", recovered)
+			w.logger.Error("panic while processing delivery job", "job_id", job.ID, "message_id", job.MessageID, "panic", recovered, "stack", string(debug.Stack()))
 		}
 	}()
 	w.process(ctx, job)
@@ -213,14 +214,25 @@ func (w *Worker) maintainLease(ctx context.Context, job domaindelivery.Job) erro
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	leaseUntil := w.now().Add(w.cfg.Lease)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
 			now := w.now()
-			if err := w.repo.RenewLease(ctx, job, w.workerID, now, now.Add(w.cfg.Lease)); err != nil {
+			err := w.repo.RenewLease(ctx, job, w.workerID, now, now.Add(w.cfg.Lease))
+			switch {
+			case err == nil:
+				leaseUntil = now.Add(w.cfg.Lease)
+			case ctx.Err() != nil:
+				return nil
+			case errors.Is(err, ErrJobNotFound) || !now.Add(interval).Before(leaseUntil):
 				return err
+			default:
+				// The lease still holds past the next attempt. Cutting off a
+				// message in transfer now would risk sending it twice.
+				w.logger.Warn("delivery lease renewal failed; will retry", "job_id", job.ID, "error", err)
 			}
 		}
 	}
@@ -254,7 +266,7 @@ func (w *Worker) finish(ctx context.Context, job domaindelivery.Job, message dom
 		w.failWithBounce(ctx, job, message, result, now)
 
 	default:
-		queueExpired := !job.CreatedAt.IsZero() && now.Sub(job.CreatedAt) >= w.cfg.MaxAge
+		queueExpired := !job.QueuedSince.IsZero() && now.Sub(job.QueuedSince) >= w.cfg.MaxAge
 		if job.Attempt >= w.cfg.MaxAttempts || queueExpired {
 			result.Outcome = domaindelivery.OutcomePermanent
 			reason := "delivery retry limit reached"

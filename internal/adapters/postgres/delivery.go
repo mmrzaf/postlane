@@ -63,7 +63,12 @@ func (r *DeliveryRepository) ClaimDue(ctx context.Context, workerID string, now 
 		    updated_at = $2
 		FROM candidates c
 		WHERE j.id = c.id
-		RETURNING j.id::text, j.message_id::text, j.recipient, j.attempt_count, j.retry_generation, j.created_at, j.expires_at
+		RETURNING j.id::text, j.message_id::text, j.recipient, j.attempt_count, j.retry_generation,
+			CASE WHEN j.retry_generation = 0 THEN j.created_at ELSE COALESCE((
+				SELECT min(a.finished_at) FROM delivery_attempts a
+				WHERE a.job_id = j.id AND a.retry_generation = j.retry_generation
+			), $2) END,
+			j.expires_at
 	`, workerID, now, limit, postgresInterval(lease))
 	if err != nil {
 		return nil, fmt.Errorf("claim delivery jobs: %w", err)
@@ -73,7 +78,7 @@ func (r *DeliveryRepository) ClaimDue(ctx context.Context, workerID string, now 
 	for rows.Next() {
 		var job domaindelivery.Job
 		var expiresAt *time.Time
-		if err := rows.Scan(&job.ID, &job.MessageID, &job.Recipient, &job.Attempt, &job.RetryGeneration, &job.CreatedAt, &expiresAt); err != nil {
+		if err := rows.Scan(&job.ID, &job.MessageID, &job.Recipient, &job.Attempt, &job.RetryGeneration, &job.QueuedSince, &expiresAt); err != nil {
 			return nil, fmt.Errorf("scan delivery job: %w", err)
 		}
 		if expiresAt != nil {

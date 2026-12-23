@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	domaindelivery "postlane/internal/domain/delivery"
@@ -169,7 +170,7 @@ func TestQueueAgeLimitTurnsTemporaryFailurePermanent(t *testing.T) {
 	repo := &deliveryRepoFake{message: domaindelivery.Message{ID: "m1", SubmitterAccountID: "a1", EnvelopeSender: "me@example.com"}}
 	result := domaindelivery.Result{Outcome: domaindelivery.OutcomeTemporary, Response: "still unavailable"}
 	w := newDeliveryWorkerForTest(t, repo, result, 30, now)
-	w.process(context.Background(), domaindelivery.Job{ID: "j1", MessageID: "m1", Recipient: "bob@example.net", Attempt: 2, CreatedAt: now.Add(-5 * 24 * time.Hour)})
+	w.process(context.Background(), domaindelivery.Job{ID: "j1", MessageID: "m1", Recipient: "bob@example.net", Attempt: 2, QueuedSince: now.Add(-5 * 24 * time.Hour)})
 	if !repo.failed {
 		t.Fatal("expected permanent failure at queue age limit")
 	}
@@ -355,5 +356,50 @@ func TestStuckDeliveryDoesNotBlockLaterJobs(t *testing.T) {
 	<-done
 	if !repo.isDelivered("slow") {
 		t.Fatal("in-flight job was dropped at shutdown instead of being recorded")
+	}
+}
+
+// leaseRepo answers lease renewals from a script; after it, renewals succeed.
+type leaseRepo struct {
+	deliveryRepoFake
+	answers []error
+	renewed int
+}
+
+func (r *leaseRepo) RenewLease(context.Context, domaindelivery.Job, string, time.Time, time.Time) error {
+	r.renewed++
+	if r.renewed <= len(r.answers) {
+		return r.answers[r.renewed-1]
+	}
+	return nil
+}
+
+func TestLeaseSurvivesABriefOutageButNotItsOwnEnd(t *testing.T) {
+	outage := errors.New("connection refused")
+	for name, tc := range map[string]struct {
+		answers []error
+		lost    error
+	}{
+		"one failed renewal":           {[]error{outage}, nil},
+		"failures until the lease end": {[]error{nil, outage, outage, outage}, outage},
+		"job taken by another worker":  {[]error{ErrJobNotFound}, ErrJobNotFound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				repo := &leaseRepo{answers: tc.answers}
+				worker := newDeliveryWorkerForTest(t, &repo.deliveryRepoFake, domaindelivery.Result{}, 3, time.Now())
+				worker.repo, worker.now = repo, time.Now
+				worker.cfg.Lease = time.Minute
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+				defer cancel()
+				started := time.Now()
+				if err := worker.maintainLease(ctx, domaindelivery.Job{ID: "job"}); !errors.Is(err, tc.lost) {
+					t.Fatalf("maintainLease = %v, want %v", err, tc.lost)
+				}
+				if held := time.Since(started); tc.lost == nil && held < 10*time.Minute {
+					t.Fatalf("gave the lease up after %v", held)
+				}
+			})
+		})
 	}
 }

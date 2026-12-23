@@ -15,6 +15,9 @@ var (
 	ErrJobNotFound     = errors.New("delivery job not found")
 	ErrJobBusy         = errors.New("delivery job is currently processing")
 	ErrJobNotRetryable = errors.New("delivery job is not retryable")
+	// ErrJobExpired refuses a retry the queue would drop at once.
+	ErrJobExpired    = errors.New("the message is past the lifetime its sender set, so it is not worth delivering any more")
+	ErrInvalidStatus = errors.New("invalid delivery status")
 )
 
 type Service struct {
@@ -90,7 +93,7 @@ func (s *Service) ListQueue(ctx context.Context, filter QueueFilter) ([]QueueJob
 		switch filter.Status {
 		case "pending", "processing", "deferred", "delivered", "failed", "expired":
 		default:
-			return nil, fmt.Errorf("invalid delivery status %q", filter.Status)
+			return nil, fmt.Errorf("%w %q", ErrInvalidStatus, filter.Status)
 		}
 	}
 	if filter.Limit <= 0 {
