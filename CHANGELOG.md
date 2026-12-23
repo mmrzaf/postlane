@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.3.0
+
+No schema change: this release needs no database reset.
+
+The webmail and the administration have a new interface. It still runs no JavaScript and loads nothing from other hosts.
+
+Mail:
+
+- folders, a button for a new message and the account are in a sidebar, which is a drawer on phones;
+- lists use the full width, are grouped by day and show about three times as many messages. Pointing at a row offers archive, delete and mark read; the avatar selects it, and the actions for a selection appear only while there is one, at the bottom on phones;
+- on wide screens the list stays beside the open message, with the open one in sight. Opening a message from a search or a later page keeps that place, so the way back and the messages above and below are the ones you came from;
+- archiving or deleting the open message goes on to the next one where the list is beside it, and back to the list where it is not;
+- a conversation is one stack: earlier messages above the open one, later ones below, the oldest of a long one folded;
+- a reply is written under the message and sends without leaving it, to the sender or to everyone; the full form takes over what was typed;
+- quoted history at the end of a message is folded, answers between quotes stay in place, and the signature is set off;
+- attached images up to 1 MB show as thumbnails and other files by type. The type comes from the file name, so a program sent as an image does not look like one;
+- the sidebar says when new mail has arrived, checked every minute, and the window title carries the unread count;
+- HTML mail that names no font is no longer shown in the browser's serif, and wide newsletters fit a phone;
+- previews leave out the signature and the quoted text;
+- the interface ships its typefaces, Inter and Vazirmatn, so Latin and Persian text look the same on every device;
+- printing a message prints the message only.
+
+Settings and administration:
+
+- settings are split into General and Security;
+- the overview starts with what is wrong, or says that nothing is;
+- accounts list their addresses and addresses list everyone who uses them; forms open in a dialog, and a refused one comes back as it was typed;
+- the delivery queue has a tab for each status, diagnostics put failures first, and the logs can be narrowed to warnings and errors;
+- tables become cards on phones.
+
+Fixed:
+
+- "last used" in the list of sessions never changed after signing in;
+- a page deep in a large folder took seconds, because the preview of every message before it was built as well: 0.05 s instead of 2.4 s for page 600 of 70,000 messages.
+
 ## 1.2.0
 
 No schema change: this release needs no database reset.
