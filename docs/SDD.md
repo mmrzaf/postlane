@@ -40,6 +40,10 @@ Text in legacy charsets is decoded with the WHATWG charset table, in bodies and 
 
 Each message stores In-Reply-To, References and a `thread_key`: the first References id, else the key of the message it replies to, else its own Message-ID. Replies carry the parent's References plus its Message-ID, keeping the root when the list is trimmed. The message view lists the other messages of the conversation; the mailbox list stays one row per message.
 
+A mailbox view is one folder, all mail, or starred mail outside Spam and Trash. Free text in a search covers sender, subject, text and recipients; `from:`, `to:`, `subject:` and `has:attachment` narrow it. Recipients other than To and Cc are found only by the account that sent the message, so a search never reveals a blind copy.
+
+The message view shows the stored authentication results. Its verdict follows DMARC, the only result about the address people see, and says that a verified sender is not a safe one. A mailing list's `List-Unsubscribe` offers a prefilled message that the user reviews and sends, or an https link the browser opens; Postlane itself never requests a sender's URL, and Spam and Trash offer neither.
+
 ## Inbound policy
 
 SPF, DKIM and DMARC establish sender-domain authentication/alignment. Optional DNSBL results and built-in deterministic heuristics add junk signals. Policy outcomes are:
@@ -63,13 +67,15 @@ Password/reset mutations revoke sessions as an application invariant rather than
 
 TOTP uses the standard 30-second/6-digit HMAC-SHA-1 profile for authenticator interoperability, accepting only the adjacent time window. MFA secrets are encrypted at rest with an installation AES-256-GCM key. One-time recovery codes carry independent high entropy and are stored as hashes.
 
-MFA setup requires password re-verification. Enabling MFA atomically revokes other web sessions while serializing against new session creation. Disabling MFA requires both the current password and a valid authenticator/recovery code and then revokes sessions.
+MFA setup requires password re-verification. Enabling MFA atomically revokes other web sessions while serializing against new session creation. Disabling MFA requires both the current password and a valid authenticator/recovery code and then revokes sessions. Ten wrong codes for one account within an hour block further codes, right or wrong, for an hour.
 
 An operator can reset a lost MFA configuration through the authenticated host CLI; this also revokes web sessions.
 
 ## Submission
 
 Webmail compose and SMTP submission share the same application service. The shared service owns sender authorization, recipient normalization, account throughput limits, message limits, DKIM signing and persistence.
+
+Webmail writes plain text and sends it as `multipart/alternative` with an HTML rendering of the same words: paragraphs, nested quotes, links and the set-off signature, with no images. The mailbox keeps showing the text. When `POSTLANE_BRAND_NAME` names the installation, the signature ends with "name · domain"; the block is part of the text being written, so the writer sees it and can change it.
 
 Application accounts (`kind='application'`) are the identity for backends: no webmail login, revocable `plk_` credentials, transactional queue priority, a per-account message lifetime, and their own sending budget. A client-chosen `Message-ID` identifies a message per account: an identical resubmission returns the original receipt, and a different message reusing the id is refused with `550 5.6.0`. Webmail compose uses the same mechanism through a per-form key, so a double click sends once.
 
@@ -81,7 +87,9 @@ Each external recipient is represented by a durable job. Workers claim due jobs 
 
 Application mail is claimed before ordinary mail. A job whose message lifetime has passed ends as `expired` without a bounce. Workers run in slots, so one slow remote does not hold back others, and outcomes are recorded even during shutdown. Backends read per-recipient results from `GET /api/v1/messages`; states describe what Postlane knows (`remotely_accepted` is the remote server's SMTP acceptance, not inbox placement).
 
-Temporary SMTP/network/DNS failures are retried. Early retries are fast for time-sensitive mail and include random jitter to avoid synchronized retry storms. Retry age and attempt counts are finite.
+Temporary SMTP/network/DNS failures are retried. Early retries are fast for time-sensitive mail and include random jitter to avoid synchronized retry storms. Retry age and attempt counts are finite. A retry from the queue page starts a new generation with a full lifetime; one whose message lifetime has passed is refused.
+
+A host that refuses the connection itself with 5xx speaks only for that host: the domain's other hosts are tried, and the message fails only when all of them refuse. A refused sender, recipient or message settles the delivery at once.
 
 The SMTP remote-accept/local-commit boundary is at-least-once. A crash in the tiny interval after the remote server accepts but before local completion commit may cause a retry/duplicate; arbitrary Internet SMTP cannot participate in a database transaction.
 

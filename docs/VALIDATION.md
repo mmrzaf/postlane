@@ -79,12 +79,17 @@ Confirm scores/reasons and Inbox/Junk/reject/defer outcomes match policy. Tune o
 - old sessions are revoked when MFA is enabled;
 - login requires TOTP afterward;
 - one recovery code works exactly once;
+- ten wrong codes, each from a different address, block the account's codes for an hour, while a session that is already signed in still works;
 - individual session revoke works;
 - sign-out-everywhere works;
 - password change revokes sessions and leaves MFA enabled;
 - `postlane account mfa-reset USERNAME` disables MFA and revokes web sessions;
 - HTML email cannot script/navigate the parent webmail origin;
-- HTML/SVG attachments download with safe disposition and cannot execute as webmail-origin content.
+- HTML/SVG attachments download with safe disposition and cannot execute as webmail-origin content;
+- a message from outside shows its sender check, and one in Spam lists the signals that put it there;
+- the downloaded `.eml` of a received message opens in another mail program;
+- a message written in webmail arrives with text and HTML forms, the signature and, when set, the brand line;
+- after sending, the notice links to the message and its delivery state.
 
 ## SMTP submission (only if enabled)
 
@@ -111,6 +116,7 @@ Verify:
 - recipient sees normal TLS/authentication results;
 - temporary remote 4xx creates a deferred job;
 - first retry occurs on the fast schedule, with jitter;
+- a 5xx greeting from one MX moves on to the next one;
 - permanent 5xx finalizes the recipient and generates the expected local DSN;
 - process kill after claim recovers the lease;
 - non-public MX destination is refused;

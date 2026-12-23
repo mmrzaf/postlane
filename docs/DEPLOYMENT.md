@@ -108,7 +108,7 @@ Webmail and administration can carry your own identity. All settings are optiona
 
 | Variable | Effect |
 | --- | --- |
-| `POSTLANE_BRAND_NAME` | Product name in the sidebar, page titles, login page and the authenticator app issuer (default `Postlane`). |
+| `POSTLANE_BRAND_NAME` | Product name in the sidebar, page titles, login page and the authenticator app issuer (default `Postlane`). Any other name also closes the signature of mail written in webmail, as "name · domain". |
 | `POSTLANE_BRAND_ACCENT` | Accent colour as `#rrggbb`. It must reach 3:1 contrast against white; the button text colour is chosen automatically. |
 | `POSTLANE_BRAND_LOGO` | Path to a logo image (up to 256 KB) shown instead of the initial. |
 | `POSTLANE_BRAND_FAVICON` | Path to a favicon (up to 128 KB). |
@@ -226,6 +226,8 @@ docker compose exec postlane postlane diagnostics
 ```
 
 Resolve every failed DNS/TLS/DKIM item before MX cutover.
+
+Two warnings need action even though mail flows. A certificate within 14 days of its end means the renewal, or its copy into `POSTLANE_TLS_DIR`, is stuck. A missing `postmaster@` address breaks RFC 5321, and other operators write there; add it under Addresses and deliver it to an account somebody reads.
 
 Then perform the end-to-end scenarios in `docs/VALIDATION.md`, including mail to/from multiple unrelated providers.
 

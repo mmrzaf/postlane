@@ -2,7 +2,7 @@
 
 Postlane accepts mail from your backend over authenticated SMTP submission and
 reports what happened to it through a small read-only HTTP endpoint. There is
-no HTTP send endpoint and there are no webhooks in 1.0.0: one ingestion path
+no HTTP send endpoint and there are no webhooks: one ingestion path
 keeps validation, abuse limits and DKIM signing in one place.
 
 ## 1. Create an application account
@@ -31,7 +31,7 @@ is worse than none.
 
 ## 2. Submit over SMTP
 
-Connect to the submission port (587, STARTTLS) or 465, authenticate with
+Connect to the submission port (587, STARTTLS), authenticate with
 `AUTH PLAIN` or `AUTH LOGIN` using the account name and the `plk_` token as the
 password, and send as normal. Application mail is queued ahead of ordinary
 user mail.

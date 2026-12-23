@@ -63,6 +63,8 @@ Mailbox/account logical storage accounting is reference-aware. Removing one proj
 
 Inbound and submission share one session engine (`adapters/smtp/session.go`) with a policy per listener: inbound routes recipients and never offers AUTH; submission requires TLS before AUTH and authorizes senders. Both advertise PIPELINING (RFC 2920): replies are buffered until the client's input is drained, and a client that pipelines commands after STARTTLS gets `554` and is disconnected, so plaintext cannot be injected into the encrypted session. A line ending in a bare LF is refused with `521 5.5.2` and the connection closed, which blocks SMTP smuggling through lenient line parsing. Certificates are reloaded from disk when they change.
 
+A connection may send 100 commands that lead to no message before it is dropped with `421`, so one held open cannot be used to probe or to tie up a slot. On shutdown an idle session gets `421`, and one in the middle of a message has 15 seconds to finish it; a message already accepted is never abandoned. Per-client limits count an IPv6 /64 as one source, because one client controls all of it.
+
 The inbound adapter performs protocol/state validation and cheap abuse admission first. Recipient routing is checked before DATA. Message persistence and final quota checks happen transactionally before the final `250` response.
 
 The application pipeline is:
@@ -90,9 +92,11 @@ Temporary authentication DNS failures can defer delivery instead of making a per
 
 ## Native junk policy
 
-Postlane keeps filtering deterministic and explainable. Authentication results and native heuristics contribute to a score. Native signals include malformed structure, local-domain impersonation without aligned DMARC, suspicious Reply-To/domain relationships, link characteristics, HTML-only mail, and risky attachment types.
+Postlane keeps filtering deterministic and explainable. Authentication results and native heuristics contribute to a score. Native signals include malformed structure, local-domain impersonation without aligned DMARC, suspicious Reply-To/domain relationships, link characteristics, HTML-only mail, risky attachment types, and a From field that does not name senders of one domain.
 
-Messages at or above the configured threshold are stored in Junk. DMARC reject policy can be enforced at SMTP time. DNSBL lookups are optional rather than a required architectural dependency.
+Messages at or above the configured threshold are stored in Junk. DMARC reject policy can be enforced at SMTP time. DNSBL lookups are optional rather than a required architectural dependency; only a listing answer (`127.0.0.0/8`) scores, and the error answers lists give to a blocked or over-quota resolver (`127.255.255.0/24`) count as no answer.
+
+Mail that is damaged but acceptable is stored with whatever could be read. Headers and bodies in legacy or undeclared charsets are decoded the way browsers do, and a header that cannot be decoded keeps its address, so the claimed sender stays visible.
 
 ## Authentication and MFA
 
@@ -104,7 +108,7 @@ Passwords use Argon2id. Expensive hashing is globally concurrency-bounded. Crede
 
 Web sessions are server-side, hashed at rest, bounded per account, and revocable.
 
-TOTP MFA secrets are encrypted with an installation master key using AES-256-GCM. Recovery codes are high-entropy one-time values stored only as SHA-256 hashes. Enabling MFA and creating web sessions synchronize on the account row so a password-only login cannot race through after MFA becomes active. Enabling MFA revokes older sessions.
+TOTP MFA secrets are encrypted with an installation master key using AES-256-GCM. Recovery codes are high-entropy one-time values stored only as SHA-256 hashes. Enabling MFA and creating web sessions synchronize on the account row so a password-only login cannot race through after MFA becomes active. Enabling MFA revokes older sessions. Wrong codes are counted in memory for the account rather than the client, because whoever reaches that step already knows the password and may use many addresses. Sign-in counts are bound to the credential version, so a new password starts afresh, and Settings counts alone, so guessing at sign-in cannot lock the owner out of a session they have.
 
 SMTP AUTH deliberately remains password-only. Therefore MFA-enabled human accounts cannot use SMTP AUTH; applications that need port 587 should use a dedicated least-privilege account with only the necessary sender assignment.
 
@@ -168,7 +172,7 @@ This keeps security properties consistent across CLI, HTTP, SMTP, and background
 
 ## Web security boundary
 
-Webmail uses server-side sessions, secure cookies, same-origin checks, CSRF tokens, bounded request bodies, restrictive response headers, and trusted-proxy parsing that only honors forwarded headers from explicitly configured proxy ranges.
+Webmail uses server-side sessions, secure cookies, same-origin checks, CSRF tokens derived from the session, bounded request bodies, restrictive response headers, and trusted-proxy parsing that only honors forwarded headers from explicitly configured proxy ranges.
 
 HTML email is not inserted into the normal webmail DOM. It is isolated in a sandboxed iframe with a restrictive CSP and navigation/network-affecting metadata stripped. The webmail pages run no JavaScript (`script-src 'none'`), so compose double-submit protection, the skip link and all navigation work server-side. Accessibility is checked in Chromium with axe (WCAG 2.2 AA) at desktop and phone widths. Remote images in HTML mail are never loaded; there is no opt-in, so opening a message cannot reveal that it was read. Attachments are served as downloads with `nosniff` rather than executed in the webmail origin.
 
