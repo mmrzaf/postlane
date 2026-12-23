@@ -142,7 +142,7 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 		len(stored.RawMessage), 0, len(stored.Parsed.TextBody)+len(stored.Parsed.DerivedText), len(stored.Parsed.HTMLBody), attachmentBytes,
 	)
 
-	var messageID string
+	var messageID, sentCopyID string
 	threadKey, threadParent := domainmail.ThreadAnchor(stored.Parsed.References, stored.Parsed.InReplyTo, stored.Parsed.InternetMessageID)
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages (
@@ -233,13 +233,14 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 	// longer send; its record is the message row and the status API, which the
 	// retention job removes once delivery history is purged.
 	if !stored.SkipSentCopy {
-		if _, err := tx.Exec(ctx, `
+		if err := tx.QueryRow(ctx, `
 			INSERT INTO mailbox_messages (
 				account_id, message_id, folder, delivery_address_id, envelope_recipient,
 				sender_address_id, is_read
 			)
 			VALUES ($1::uuid, $2::uuid, 'sent', NULL, NULL, $3::uuid, TRUE)
-		`, stored.SubmitterAccountID, messageID, stored.SenderAddressID); err != nil {
+			RETURNING id::text
+		`, stored.SubmitterAccountID, messageID, stored.SenderAddressID).Scan(&sentCopyID); err != nil {
 			return submission.SubmitResult{}, fmt.Errorf("insert sent mailbox copy: %w", err)
 		}
 	}
@@ -285,7 +286,7 @@ func (r *SubmissionRepository) StoreOutbound(ctx context.Context, stored submiss
 	if err := tx.Commit(ctx); err != nil {
 		return submission.SubmitResult{}, fmt.Errorf("commit outbound message: %w", err)
 	}
-	return submission.SubmitResult{MessageID: messageID, TraceID: stored.TraceID, RecipientCount: len(stored.EnvelopeRecipients)}, nil
+	return submission.SubmitResult{MessageID: messageID, SentCopyID: sentCopyID, TraceID: stored.TraceID, RecipientCount: len(stored.EnvelopeRecipients)}, nil
 }
 
 // findDuplicateTx answers a resubmission with the original receipt. The same
@@ -299,10 +300,12 @@ func (r *SubmissionRepository) findDuplicateTx(ctx context.Context, tx pgx.Tx, s
 	var fingerprint []byte
 	err := tx.QueryRow(ctx, `
 		SELECT m.id::text, m.trace_id, m.submission_fingerprint,
-		       (SELECT count(*) FROM message_recipients WHERE message_id = m.id AND recipient_type = 'envelope')
+		       (SELECT count(*) FROM message_recipients WHERE message_id = m.id AND recipient_type = 'envelope'),
+		       COALESCE((SELECT mm.id::text FROM mailbox_messages mm
+		                 WHERE mm.message_id = m.id AND mm.account_id = $1::uuid AND mm.folder = 'sent'), '')
 		FROM messages m
 		WHERE m.direction = 'outbound' AND m.submitted_by_account_id = $1::uuid AND m.internet_message_id = $2
-	`, stored.SubmitterAccountID, stored.Parsed.InternetMessageID).Scan(&result.MessageID, &result.TraceID, &fingerprint, &result.RecipientCount)
+	`, stored.SubmitterAccountID, stored.Parsed.InternetMessageID).Scan(&result.MessageID, &result.TraceID, &fingerprint, &result.RecipientCount, &result.SentCopyID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return submission.SubmitResult{}, false, nil
 	}

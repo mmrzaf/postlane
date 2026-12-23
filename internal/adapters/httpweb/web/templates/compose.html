@@ -25,14 +25,16 @@
             {{range .Senders}}<option value="{{.Address}}" {{if eq $.From .Address}}selected{{end}}>{{.Name}} &lt;{{.Address}}&gt;</option>{{end}}
           </select>
         </div>
-        <div class="compose-row"><label for="to">To</label><input id="to" name="to" value="{{.To}}" autocomplete="off" {{if not .To}}autofocus{{end}} required placeholder="person@example.com"></div>
+        <div class="compose-row"><label for="to">To</label><input id="to" name="to" value="{{.To}}" list="people" {{if not .To}}autofocus{{end}} required placeholder="person@example.com"></div>
         <details class="cc-toggle" {{if or .CC .BCC}}open{{end}}>
           <summary>Cc and Bcc</summary>
-          <div class="compose-row"><label for="cc">Cc</label><input id="cc" name="cc" value="{{.CC}}" autocomplete="off"></div>
-          <div class="compose-row"><label for="bcc">Bcc</label><input id="bcc" name="bcc" value="{{.BCC}}" autocomplete="off"></div>
+          <div class="compose-row"><label for="cc">Cc</label><input id="cc" name="cc" value="{{.CC}}" list="people"></div>
+          <div class="compose-row"><label for="bcc">Bcc</label><input id="bcc" name="bcc" value="{{.BCC}}" list="people"></div>
         </details>
+        <datalist id="people">{{range .People}}<option value="{{.}}"></option>{{end}}</datalist>
         <div class="compose-row"><label for="subject">Subject</label><input id="subject" name="subject" dir="auto" value="{{.Subject}}" maxlength="998"></div>
-        <div class="compose-body"><textarea name="body" dir="auto" aria-label="Message body" placeholder="Write your message" {{if .To}}autofocus{{end}}>{{.Body}}</textarea></div>
+        <div class="compose-body"><textarea name="body" dir="auto" aria-label="Message body" placeholder="Write your message" {{if .To}}autofocus{{end}}>{{/* HTML drops the first line break of a textarea. */}}
+{{.Body}}</textarea></div>
         {{if .ForwardAttachments}}<div class="forwarded-attachments"><strong>Forwarding attachments:</strong> {{range .ForwardAttachments}}<span>{{if .Filename}}{{.Filename}}{{else}}Attachment{{end}}</span>{{end}}</div>{{end}}
         <div class="compose-footer">
           <label class="attachment-picker"><span>Attachments</span><input type="file" name="attachments" multiple></label>
