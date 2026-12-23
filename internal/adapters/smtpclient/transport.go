@@ -3,6 +3,7 @@ package smtpclient
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sort"
 	"strings"
@@ -57,6 +58,11 @@ func NewDirectTransport(cfg DirectConfig, resolver dnsResolver, policyCache tran
 	return t, nil
 }
 
+// maxAddressesPerAttempt bounds the servers one attempt tries. Without it a
+// domain that lists many dead hosts holds a delivery slot for as long as they
+// take to time out. RFC 5321 section 5.1 asks for at least two.
+const maxAddressesPerAttempt = 10
+
 func (t *DirectTransport) Deliver(ctx context.Context, job domaindelivery.Job, message domaindelivery.Message) domaindelivery.Result {
 	_, domain, ok := strings.Cut(job.Recipient, "@")
 	if !ok {
@@ -80,17 +86,21 @@ func (t *DirectTransport) Deliver(ctx context.Context, job domaindelivery.Job, m
 	}
 
 	var last domaindelivery.Result
+	addressesLeft := maxAddressesPerAttempt
 	for _, host := range hosts {
+		if addressesLeft <= 0 {
+			break
+		}
 		enforce := policy.Mode == mtaSTSModeEnforce
 		if enforce && !policy.MatchesMX(host) {
 			last = temporary(host, 0, "MX host does not match recipient MTA-STS policy", errors.New("MTA-STS MX validation failed"))
 			continue
 		}
-		result := t.deliverHost(ctx, host, message.EnvelopeSender, job.Recipient, message.Raw, enforce)
-		if result.Outcome == domaindelivery.OutcomeDelivered || result.Outcome == domaindelivery.OutcomePermanent {
+		result := t.deliverHost(ctx, host, message.EnvelopeSender, job.Recipient, message.Raw, enforce, &addressesLeft)
+		if conclusive(result) {
 			return result
 		}
-		last = result
+		last = preferTemporary(last, result)
 	}
 	if last.Outcome == "" {
 		return temporary("", 0, "no usable MX hosts", errors.New("no usable MX hosts"))
@@ -136,7 +146,7 @@ func (t *DirectTransport) mxHosts(ctx context.Context, domain string) ([]string,
 	return nil, permanent(domain, 0, "recipient domain has no deliverable MX or address records", firstError(err, ipErr))
 }
 
-func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipient string, raw []byte, enforceMTASTS bool) domaindelivery.Result {
+func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipient string, raw []byte, enforceMTASTS bool, addressesLeft *int) domaindelivery.Result {
 	ips, err := publicHostIPs(ctx, t.resolver, host)
 	if err != nil {
 		if isTemporaryDNSError(err) {
@@ -147,11 +157,15 @@ func (t *DirectTransport) deliverHost(ctx context.Context, host, sender, recipie
 
 	var last domaindelivery.Result
 	for _, ip := range ips {
+		if *addressesLeft <= 0 {
+			break
+		}
+		*addressesLeft--
 		result := t.deliverAddress(ctx, host, ip, sender, recipient, raw, enforceMTASTS)
-		if result.Outcome == domaindelivery.OutcomeDelivered || result.Outcome == domaindelivery.OutcomePermanent {
+		if conclusive(result) {
 			return result
 		}
-		last = result
+		last = preferTemporary(last, result)
 	}
 	if last.Outcome == "" {
 		return temporary(host, 0, "MX has no usable public delivery address", errors.New("no usable MX address"))
@@ -180,7 +194,7 @@ func (t *DirectTransport) deliverSession(ctx context.Context, host string, ip ne
 		// STARTTLS succeeds. Do not let an unauthenticated pre-TLS 5xx banner
 		// turn an active interception into a permanent bounce.
 		if banner.code >= 500 && !enforceMTASTS {
-			return permanent(host, banner.code, banner.text(), err), false
+			return permanent(host, banner.code, banner.text(), fmt.Errorf("%w: %w", errGreetingRefused, err)), false
 		}
 		return temporary(host, banner.code, nonempty(banner.text(), "SMTP connection failed"), err), false
 	}
@@ -210,6 +224,25 @@ func (t *DirectTransport) deliverSession(ctx context.Context, host string, ip ne
 	}
 	client.quit()
 	return domaindelivery.Result{Outcome: domaindelivery.OutcomeDelivered, RemoteHost: host, SMTPCode: resp.code, Response: resp.text()}, false
+}
+
+// errGreetingRefused marks a host that answered the connection itself with 5xx.
+// It speaks for that host only, not for the recipient (RFC 5321 section 3.1), so
+// the domain's other hosts still get to answer.
+var errGreetingRefused = errors.New("SMTP server refused the connection")
+
+// conclusive reports a result no other host of the domain can change.
+func conclusive(result domaindelivery.Result) bool {
+	return result.Outcome == domaindelivery.OutcomeDelivered ||
+		result.Outcome == domaindelivery.OutcomePermanent && !errors.Is(result.Err, errGreetingRefused)
+}
+
+// preferTemporary keeps a message queued while any host may still accept it.
+func preferTemporary(last, result domaindelivery.Result) domaindelivery.Result {
+	if last.Outcome == domaindelivery.OutcomeTemporary && result.Outcome == domaindelivery.OutcomePermanent {
+		return last
+	}
+	return result
 }
 
 func classifyPreTLSHelloError(host string, resp response, err error, enforceMTASTS bool) domaindelivery.Result {
