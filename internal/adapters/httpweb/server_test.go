@@ -563,6 +563,33 @@ func TestHTMLIsolationKeepsSenderDirection(t *testing.T) {
 	}
 }
 
+// Elements that hide their content must not hide the message: an empty one
+// written the XML way ends at once, and embed and frame never have an end tag.
+func TestHTMLIsolationKeepsTheMessageAfterEmptyElements(t *testing.T) {
+	const message = `<p>Hello</p><img src="cid:logo@x">`
+	for _, tc := range []struct{ before, want string }{
+		{`<head><title/></head>`, ""},
+		{`<head><style/></head>`, "<style></style>"},
+		{`<head><script src="x"/></head>`, ""},
+		{`<iframe src="x"/>`, ""},
+		{`<textarea/>`, ""},
+		{`<svg><title/><path/></svg>`, ""},
+		{`<svg/>`, ""},
+		{`<embed src="x">`, ""},
+		{`<frame src="x">`, ""},
+	} {
+		in := tc.before + message
+		resolve := func(string) (string, bool) { return "data:image/png;base64,AAAA", true }
+		want := tc.want + `<p>Hello</p><img src="data:image/png;base64,AAAA">`
+		if got := isolateMessageHTML(in, resolve).body; got != want {
+			t.Errorf("isolate(%q) = %q, want %q", in, got, want)
+		}
+		if !inlineContentIDs(in)["logo@x"] {
+			t.Errorf("inline image of %q was not found", in)
+		}
+	}
+}
+
 func TestHTMLIsolationEmbedsOnlyResolvedInlineImages(t *testing.T) {
 	resolve := func(id string) (string, bool) {
 		if id == "logo@x" {

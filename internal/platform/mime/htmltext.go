@@ -47,7 +47,7 @@ func TextFromHTML(value string) string {
 		}
 		value = value[:cut]
 	}
-	doc, err := html.Parse(strings.NewReader(value))
+	doc, err := html.Parse(strings.NewReader(ExpandEmptyElements(value)))
 	if err != nil {
 		return ""
 	}

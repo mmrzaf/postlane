@@ -82,6 +82,8 @@ func FuzzHTMLIsolation(f *testing.F) {
 		`<a href="javascript:alert(1)" target=_top onclick=x>t</a>`, `<A HREF=" https://ok.example/ ">ok</A>`,
 		`<script>alert(1)</script><p>after</p>`, `<form action=/mail/trash/empty><button>go</button></form>`,
 		`<style>a>b{color:red}</style>`, `<svg><style><meta http-equiv=refresh content="0;url=http://evil"></style></svg>`, `<a href="/mail/trash">relative</a>`,
+		`<style/>p{color:red}`, `<style/><img src=x onerror=alert(1)></style><p>after</p>`, `<style //><p>x</p>`,
+		`<svg><title/><style/><script/>alert(1)</script></svg><embed src=x><title/><p onclick=x>after</p>`,
 	} {
 		f.Add(seed)
 	}
