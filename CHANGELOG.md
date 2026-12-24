@@ -9,7 +9,7 @@ The webmail and the administration have a new interface. It still runs no JavaSc
 Mail:
 
 - folders, a button for a new message and the account are in a sidebar, which is a drawer on phones;
-- lists use the full width, are grouped by day and show about three times as many messages. Pointing at a row offers archive, delete and mark read; the avatar selects it, and the actions for a selection appear only while there is one, at the bottom on phones;
+- lists use the full width, are grouped by day and show nearly twice as many messages. Pointing at a row offers archive, delete and mark read; the avatar selects it, and the actions for a selection appear only while there is one, at the bottom on phones;
 - on wide screens the list stays beside the open message, with the open one in sight. Opening a message from a search or a later page keeps that place, so the way back and the messages above and below are the ones you came from;
 - archiving or deleting the open message goes on to the next one where the list is beside it, and back to the list where it is not;
 - a conversation is one stack: earlier messages above the open one, later ones below, the oldest of a long one folded;
