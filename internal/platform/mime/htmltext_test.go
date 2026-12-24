@@ -24,6 +24,10 @@ func TestTextFromHTML(t *testing.T) {
 		{"unclosed head", `<html><head><title>T</title><body><p>Visible</p>`, "Visible"},
 		{"unclosed svg", `<svg><circle/>`, ""},
 		{"unclosed title", `<title>Subject line`, ""},
+		// XML serializers write empty elements this way, and mean them empty.
+		{"self-closed title", `<head><title/></head><body><p>Hello</p></body>`, "Hello"},
+		{"self-closed style and script", `<head><style/><script src="x"/></head><body><p>Hello</p></body>`, "Hello"},
+		{"self-closed object", `<p>before</p><object data="x"/><p>after</p>`, "before\nafter"},
 		{"text after unclosed object", `<p>before</p><object><p>after`, "before"},
 	}
 	for _, tc := range cases {

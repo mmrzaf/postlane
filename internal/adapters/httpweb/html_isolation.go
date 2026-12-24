@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"golang.org/x/net/html"
+
+	"postlane/internal/platform/mime"
 )
 
 // The CSP sandbox served with message HTML is the primary security boundary:
@@ -18,7 +20,7 @@ import (
 
 // dropWithContent elements are removed together with everything inside them.
 var dropWithContent = map[string]bool{
-	"script": true, "iframe": true, "frame": true, "frameset": true, "object": true, "embed": true,
+	"script": true, "iframe": true, "frameset": true, "object": true,
 	"applet": true, "noscript": true, "template": true, "title": true,
 	// Legacy raw-text elements: their content would re-parse differently.
 	"xmp": true, "plaintext": true, "noembed": true, "noframes": true,
@@ -28,8 +30,10 @@ var dropWithContent = map[string]bool{
 	"svg": true, "math": true,
 }
 
-// dropTag elements are removed but their text content is kept.
+// dropTag elements are removed but their text content is kept. Embed and frame
+// have no end tag: what follows them is the message, not their content.
 var dropTag = map[string]bool{
+	"embed": true, "frame": true,
 	"meta": true, "base": true, "link": true, "form": true, "input": true, "button": true,
 	"select": true, "textarea": true, "head": true, "html": true, "body": true,
 }
@@ -47,7 +51,7 @@ type isolatedMessage struct{ dir, lang, body string }
 func isolateMessageHTML(value string, resolve inlineImageResolver) isolatedMessage {
 	var out strings.Builder
 	var dir, lang string
-	z := html.NewTokenizer(strings.NewReader(value))
+	z := html.NewTokenizer(strings.NewReader(mime.ExpandEmptyElements(value)))
 	skipUntil := ""
 	skipDepth := 0 // nesting of skipUntil elements, so an inner close does not end the skip early
 	inStyle := false
@@ -285,7 +289,7 @@ func safeAttributeName(name string) bool {
 // attachments.
 func inlineContentIDs(value string) map[string]bool {
 	ids := make(map[string]bool)
-	z := html.NewTokenizer(strings.NewReader(value))
+	z := html.NewTokenizer(strings.NewReader(mime.ExpandEmptyElements(value)))
 	for {
 		tt := z.Next()
 		if tt == html.ErrorToken {
