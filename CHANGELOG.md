@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.1
+
+No schema change: this release needs no database reset.
+
+Fixed:
+
+- HTML mail that writes an empty element the XML way, such as `<title/>` or `<style/>`, is readable. It was shown as HTML source or as a blank page, and its text was missing from the preview and from search. Preview and search text are made on arrival, so those are right for new mail only;
+- a message keeps the text that follows an `<embed>` or a `<frame>`.
+
 ## 1.3.0
 
 No schema change: this release needs no database reset.
